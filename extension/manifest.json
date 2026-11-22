@@ -2,9 +2,9 @@
   "name": "bioroffice",
   "display_name": "BiorOffice",
   "description": "Microsoft Office automation for BioRouter — create, read, and edit Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) documents through the bundled OfficeCLI engine. Self-contained: no Microsoft Office installation required.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "entry_point": "bioroffice",
-  "repository": "https://github.com/Broccolito/BiorOffice",
+  "repository": "https://github.com/BaranziniLab/BiorOffice",
   "tools_count": 1,
   "env_vars": [
     {
@@ -13,14 +13,6 @@
       "auto_propagate": true,
       "default": "",
       "description": "Optional absolute path to an officecli binary. Leave empty to use the binary bundled with the extension (auto-downloaded if missing for your platform).",
-      "secret": false
-    },
-    {
-      "key": "OFFICECLI_SKIP_UPDATE",
-      "required": false,
-      "auto_propagate": true,
-      "default": "1",
-      "description": "Set to 1 (default) to disable OfficeCLI's background self-update so the engine version stays pinned and deterministic.",
       "secret": false
     }
   ],

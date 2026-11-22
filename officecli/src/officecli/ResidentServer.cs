@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.IO.Pipes;
@@ -20,6 +20,12 @@ public class ResidentServer : IDisposable
     // subsequent reopen sites (view-screenshot, page-count, refresh) use
     // the promoted mode rather than reverting to the ctor's editable=false.
     private bool _editable;
+    // True when in-memory mutations have not yet been flushed to disk.
+    // PromoteToEditable() (the shared prelude of every mutating command and
+    // of batch) latches it true; ExecuteSave() and the idle-autosave clear it
+    // after a successful _handler.Save(). The idle-autosave watchdog uses it
+    // to skip flushing when nothing changed since the last save.
+    private volatile bool _dirty;
     // Stderr captured during DocumentHandlerFactory.Open (i.e. while the
     // constructor was building _handler). At that point there's no
     // per-command Console.SetError scope, so warnings written by plugin
@@ -54,6 +60,18 @@ public class ResidentServer : IDisposable
     private long _idleTimeoutTicks = ResolveIdleTimeout().Ticks;
     private TimeSpan CurrentIdleTimeout => TimeSpan.FromTicks(Volatile.Read(ref _idleTimeoutTicks));
     private CancellationTokenSource _idleCts = new();
+    // Two independent idle timers, both reset by command activity (ResetIdleTimer):
+    //   - _idleCts (CurrentIdleTimeout, default 12min / 60s auto-start): on
+    //     elapse the resident shuts down — flush + release the file ("close").
+    //   - _autosaveCts (CurrentAutosaveInterval, adaptive 2s–10s by default):
+    //     on elapse, if the DOM is dirty, flush to disk but KEEP the resident
+    //     running ("save"). This makes edits visible to third-party readers
+    //     shortly after going idle without paying the O(n) reopen cost a
+    //     shutdown+restart would incur. Not started in off/each flush modes.
+    // The shorter autosave fires first; if the session stays idle the longer
+    // idle-shutdown follows. Autosave firing does NOT reset the shutdown timer,
+    // so the resident still exits the configured time after the last command.
+    private CancellationTokenSource _autosaveCts = new();
     private bool _disposed;
 
     // Safe stderr logging: the parent process may have redirected our stderr
@@ -88,6 +106,65 @@ public class ResidentServer : IDisposable
             return TimeSpan.FromSeconds(secs);
         }
         return DefaultIdleTimeout;
+    }
+
+    // Flush policy: when a dirty in-memory DOM is written to disk so a
+    // third-party tool that opens the file directly (python-docx, openpyxl,
+    // Word, a renderer) sees recent edits without an explicit `save`/`close`.
+    // One knob, four modes (see Core/ResidentFlushPolicy.cs):
+    //   each — flush before every mutation command returns (deterministic)
+    //   auto — idle-debounced, interval adapts to measured save cost (default):
+    //          clamp(4 × EMA(save duration), 2s, 10s). Typical documents hug
+    //          the 2s floor; a data-heavy workbook whose save takes seconds
+    //          backs off automatically so background saves never eat more
+    //          than ~25% of wall-clock in a busy session.
+    //   <N>  — idle-debounced, fixed N seconds (the pre-adaptive behavior)
+    //   off  — flush only on save/close/shutdown
+    // Read from OFFICECLI_RESIDENT_FLUSH; the legacy
+    // OFFICECLI_RESIDENT_IDLE_SAVE_SECONDS (integer seconds / 0 / "off") is
+    // honored when the new variable is unset. Paired with
+    // OFFICECLI_RESIDENT_IDLE_SECONDS (idle→close); idle modes are bounded
+    // the same way.
+    private static readonly ResidentFlushMode FlushMode;
+    private static readonly TimeSpan FixedFlushInterval;
+    static ResidentServer()
+    {
+        foreach (var env in new[] { "OFFICECLI_RESIDENT_FLUSH", "OFFICECLI_RESIDENT_IDLE_SAVE_SECONDS" })
+        {
+            if (ResidentFlushPolicy.TryParse(Environment.GetEnvironmentVariable(env),
+                    MinIdleSeconds, MaxIdleSeconds, out var mode, out var fixedInterval))
+            {
+                FlushMode = mode;
+                FixedFlushInterval = fixedInterval;
+                return;
+            }
+        }
+        FlushMode = ResidentFlushMode.Auto;
+    }
+
+    // Adaptive-interval state (auto mode): EMA of measured save durations and
+    // the derived debounce, both stored as atomically-readable primitives
+    // (CONSISTENCY(volatile-ticks): same pattern as _idleTimeoutTicks — the
+    // watchdog task reads them concurrently with command-thread writes).
+    // -1 bits = no sample yet. Writers all run under _commandLock.
+    private long _saveEmaMillis = -1;
+    private long _adaptiveIntervalTicks = ResidentFlushPolicy.MinAdaptiveInterval.Ticks;
+
+    private TimeSpan CurrentAutosaveInterval => FlushMode == ResidentFlushMode.Fixed
+        ? FixedFlushInterval
+        : TimeSpan.FromTicks(Volatile.Read(ref _adaptiveIntervalTicks));
+
+    // Fold one measured save duration into the adaptive debounce. Called after
+    // every successful _handler.Save() regardless of mode — the sample is
+    // cheap to record and keeps the estimate warm across mode-irrelevant
+    // saves (explicit `save`, each-mode flushes).
+    private void RecordSaveDuration(TimeSpan elapsed)
+    {
+        var prev = Volatile.Read(ref _saveEmaMillis);
+        var ema = ResidentFlushPolicy.NextEmaSeconds(
+            prev < 0 ? -1 : prev / 1000.0, elapsed.TotalSeconds);
+        Volatile.Write(ref _saveEmaMillis, (long)(ema * 1000));
+        Volatile.Write(ref _adaptiveIntervalTicks, ResidentFlushPolicy.IntervalForEma(ema).Ticks);
     }
 
     // Runtime upgrade path for the idle timeout. Called from the ping
@@ -133,8 +210,25 @@ public class ResidentServer : IDisposable
     // PromoteToEditable(); the promotion is sticky for the resident's
     // lifetime, matching the pre-existing reopen pattern used by
     // view-screenshot/page-count/refresh.
+    // When this resident started — written into the dirty marker so a later
+    // reader can tell a dead owner from a reused pid.
+    private readonly DateTime _startedUtc = DateTime.UtcNow;
+
+    /// <summary>
+    /// Single writer for <see cref="_dirty"/>: the clean→dirty edge writes the
+    /// on-disk marker, every clean edge removes it (issue #328).
+    /// </summary>
+    private void SetDirty(bool dirty)
+    {
+        var was = _dirty;
+        _dirty = dirty;
+        if (dirty && !was) ResidentDirtyMarker.Write(_filePath, _startedUtc);
+        else if (!dirty && was) ResidentDirtyMarker.Clear(_filePath);
+    }
+
     public ResidentServer(string filePath, bool editable = false)
     {
+        ResidentDirtyMarker.SweepStale();
         _filePath = Path.GetFullPath(filePath);
         _pipeName = GetPipeName(_filePath);
         _editable = editable;
@@ -156,7 +250,10 @@ public class ResidentServer : IDisposable
 
     public static string GetPipeName(string filePath)
     {
-        var fullPath = Path.GetFullPath(filePath);
+        // CONSISTENCY(path-identity): symlink-resolved so two path forms of the
+        // same file reach the SAME resident (see PathIdentity) — a second
+        // resident on the same document duplicates in-memory edits.
+        var fullPath = PathIdentity.Canonical(filePath);
         if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
             fullPath = fullPath.ToUpperInvariant();
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fullPath)))[..16];
@@ -226,6 +323,12 @@ public class ResidentServer : IDisposable
         // Start idle watchdog
         var idleTask = RunIdleWatchdogAsync(pingToken);
 
+        // Start idle-autosave watchdog (flush-to-disk without shutdown). Skipped
+        // when auto-flush is disabled (off) or handled inline per command (each).
+        var autosaveTask = FlushMode is ResidentFlushMode.Off or ResidentFlushMode.Each
+            ? Task.CompletedTask
+            : RunAutosaveWatchdogAsync(pingToken);
+
         // Main command loop - accept connections concurrently, serialize
         // command execution. CONSISTENCY(pipe-precreate): same pre-create
         // pattern as RunPingResponderAsync (see BUG-FUZZER-R6-B-01). Creating
@@ -281,6 +384,7 @@ public class ResidentServer : IDisposable
 
         try { await pingTask; } catch (OperationCanceledException) { }
         try { await idleTask; } catch (OperationCanceledException) { }
+        try { await autosaveTask; } catch (OperationCanceledException) { }
 
         AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
         foreach (var reg in signalRegs)
@@ -293,6 +397,10 @@ public class ResidentServer : IDisposable
         // RunIdleWatchdogAsync may race between Volatile.Read and .Token access.
         var oldCts = Interlocked.Exchange(ref _idleCts, new CancellationTokenSource());
         oldCts.Cancel();
+        // Command activity also restarts the idle-autosave countdown so autosave
+        // only fires when the session is genuinely idle, never mid-workflow.
+        var oldAuto = Interlocked.Exchange(ref _autosaveCts, new CancellationTokenSource());
+        oldAuto.Cancel();
     }
 
     private async Task RunIdleWatchdogAsync(CancellationToken token)
@@ -311,6 +419,24 @@ public class ResidentServer : IDisposable
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(idleCts.Token, token);
                 await Task.Delay(currentTimeout, linked.Token);
 
+                // The clock says idle — but "time since the last command
+                // boundary" is not the same as "nothing is running now". A single
+                // command that runs longer than the idle window (e.g. a large
+                // batch) produces no boundary event for its whole duration, so the
+                // countdown armed when it started expires while it is still in
+                // flight. Level-check the in-flight count before committing to
+                // shutdown: a command waiting on or holding the command lock keeps
+                // _pendingClients > 0 for its entire duration, so re-arm and wait
+                // again instead of tearing the resident down mid-command. Shutting
+                // down here would cancel the command's in-progress reply (the
+                // client then reports "not delivered") while the exit-time flush
+                // still writes the applied result to disk — a false failure over a
+                // silently persisted change. When the command finishes it resets
+                // the timer, so the next expiry counts a full window from
+                // completion and shuts down cleanly only when truly idle.
+                if (Volatile.Read(ref _pendingClients) > 0)
+                    continue;
+
                 // Reached here = idle timeout elapsed without reset.
                 // Kick off the ordered shutdown path instead of raw-
                 // cancelling _mainCts / _pingCts, so the "ping liveness ⇔
@@ -324,6 +450,99 @@ public class ResidentServer : IDisposable
             {
                 // _idleCts was cancelled (timer reset), loop and wait again
             }
+        }
+    }
+
+    // Idle-autosave watchdog: mirrors RunIdleWatchdogAsync but, instead of
+    // shutting the resident down, flushes a dirty DOM to disk and keeps running.
+    // Disabled (never started) when the flush policy is off/each.
+    private async Task RunAutosaveWatchdogAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                var autoCts = Volatile.Read(ref _autosaveCts);
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(autoCts.Token, token);
+                // Re-read every iteration: in auto mode RecordSaveDuration
+                // adjusts the interval after each measured save. An in-flight
+                // delay keeps the old value until the next pass (same accepted
+                // lag as TrySetIdleTimeout's in-flight Task.Delay).
+                await Task.Delay(CurrentAutosaveInterval, linked.Token);
+                // Reached here = idle for the autosave interval without a reset.
+                await TryAutosaveAsync(token);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                // _autosaveCts was cancelled (command activity reset the timer);
+                // loop and wait again.
+            }
+        }
+    }
+
+    // Flush a dirty DOM to disk without stopping the resident. Serialized
+    // against commands via _commandLock so it never races a mutation. The
+    // under-lock _mainCts check makes it safe against shutdown: DoShutdownAsync
+    // cancels _mainCts BEFORE it drains the command lock, so if shutdown has
+    // begun we observe the cancellation here and skip the save (the shutdown
+    // Dispose flushes instead).
+    private async Task TryAutosaveAsync(CancellationToken token)
+    {
+        if (!_dirty || !_editable || _disposed) return;
+        SemaphoreSlim? acquired = null;
+        try
+        {
+            if (!await _commandLock.WaitAsync(TimeSpan.FromSeconds(5), token))
+                return; // a command is running; its exit resets the timer, retry next round
+            acquired = _commandLock;
+
+            if (_disposed || _mainCts.IsCancellationRequested) return;
+            if (!_dirty || !_editable) return;
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            // Idle flush runs while nobody waits, so the xlsx formula-cache sweep
+            // may take a generous budget — provided it yields the moment a client
+            // connects and starts waiting on _commandLock (an aborted sweep falls
+            // back to fullCalcOnLoad exactly like budget exhaustion, so this only
+            // trades sweep completeness for command latency, never correctness).
+            var xlsx = _handler as ExcelHandler;
+            if (xlsx != null)
+            {
+                xlsx.SweepBudgetOverride = TimeSpan.FromSeconds(60);
+                xlsx.SweepYieldRequested = () => Volatile.Read(ref _pendingClients) > 0;
+            }
+            try { _handler.Save(); }
+            finally
+            {
+                if (xlsx != null) { xlsx.SweepBudgetOverride = null; xlsx.SweepYieldRequested = null; }
+            }
+            sw.Stop();
+            RecordSaveDuration(sw.Elapsed);
+            // A sweep interrupted by a command leaves formula caches partially
+            // refreshed on disk. Keeping _dirty=true makes the next idle window
+            // save again — that re-runs the sweep (the handler's Modified gate
+            // stays open for the whole session), so the file converges to fully
+            // swept once an idle window survives uninterrupted. Budget-exhausted
+            // sweeps do NOT retry (fullCalcOnLoad already covers them).
+            if (xlsx?.LastSweepTruncatedByYield == true)
+            {
+                LogStderr($"Autosaved {Path.GetFileName(_filePath)} (formula sweep yielded to a command; will re-sweep next idle window).");
+            }
+            else
+            {
+                SetDirty(false);
+                LogStderr($"Autosaved {Path.GetFileName(_filePath)} (idle flush, resident still running).");
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { /* shutdown disposed _mainCts/_commandLock under us */ }
+        catch (Exception ex)
+        {
+            LogStderr($"Autosave error: {ex.Message}");
+        }
+        finally
+        {
+            if (acquired != null) { try { acquired.Release(); } catch { } }
         }
     }
 
@@ -402,7 +621,11 @@ public class ResidentServer : IDisposable
 
             if (request.Command == "__ping__")
             {
-                var response = MakeResponse(0, _filePath, "");
+                // The ack carries this resident's binary version so a client built
+                // from a newer binary (after an in-place auto-update) retires it
+                // instead of talking to a process whose bundle was replaced
+                // underneath it (issue #489).
+                var response = MakeResponse(0, _filePath, Core.UpdateChecker.GetCurrentVersionPublic() ?? "");
                 await WriteLineToPipeAsync(accepted, response, token);
                 return;
             }
@@ -456,9 +679,9 @@ public class ResidentServer : IDisposable
                         $"save failed during shutdown — data may be lost: {_filePath}");
                 else if (_shutdownFileVanishedAfterDispose)
                     response = MakeResponse(0, "Closing resident.",
-                        $"WARNING: backing file is missing at the original path: {_filePath}. " +
-                        "If you renamed/moved it, your changes were saved to the new location. " +
-                        "If you deleted it, your changes are lost.");
+                        $"WARNING: the backing file was missing at its original path during save: {_filePath}. " +
+                        "It was deleted or moved externally; your changes were rebuilt at that path. " +
+                        "If you renamed/moved it, a separate copy also exists at the new location.");
                 else
                     response = MakeResponse(0, "Closing resident.", "");
                 // ShutdownAsync cancelled the ping token; write on a
@@ -479,8 +702,14 @@ public class ResidentServer : IDisposable
         }
     }
 
+    // Number of accepted business clients not yet finished. Autosave's formula
+    // sweep polls this (via the handler's SweepYieldRequested hook) so a command
+    // arriving mid-sweep interrupts it instead of waiting out the sweep budget.
+    private int _pendingClients;
+
     private async Task HandleClientWithLockAsync(NamedPipeServerStream server, CancellationToken token)
     {
+        Interlocked.Increment(ref _pendingClients);
         try
         {
             await _commandLock.WaitAsync(token);
@@ -502,6 +731,7 @@ public class ResidentServer : IDisposable
         }
         finally
         {
+            Interlocked.Decrement(ref _pendingClients);
             await server.DisposeAsync();
         }
     }
@@ -547,7 +777,13 @@ public class ResidentServer : IDisposable
 
     private string ProcessRequest(string requestLine)
     {
+        // Per-request verdict state. Cleared on entry, not after the command:
+        // a request that set it and then aborted (e.g. the each-mode flush
+        // threw) must not hand its exit code to the next request.
+        _lastCommandExitCode = null;
+        _lastRawMutationHadValidationCaveats = false;
         ResidentRequest? request = null;
+        StringWriter? capturedErr = null; // the command's stderr, kept for the error path
         try
         {
             request = System.Text.Json.JsonSerializer.Deserialize<ResidentRequest>(requestLine, ResidentJsonContext.Default.ResidentRequest);
@@ -557,6 +793,7 @@ public class ResidentServer : IDisposable
             // Capture stdout/stderr (safe: _commandLock serializes all commands)
             var stdoutWriter = new StringWriter();
             var stderrWriter = new StringWriter();
+            capturedErr = stderrWriter;
             var origOut = Console.Out;
             var origErr = Console.Error;
             Console.SetOut(stdoutWriter);
@@ -573,14 +810,38 @@ public class ResidentServer : IDisposable
                 _startupStderr = null;
             }
 
+            // --json: collect handler warnings (code + suggestion) exactly as
+            // the CLI front-end does, instead of lifting stderr lines.
+            List<CliWarning>? contextWarnings = null;
+            if (request.Json) OfficeCli.Core.WarningContext.Begin();
             try
             {
                 ExecuteCommand(request);
+                // each mode: flush before the response is written so the
+                // command's success implies the change is on disk — the
+                // deterministic barrier for callers whose next step is an
+                // external reader. A Save failure here throws and surfaces as
+                // this command's error (exit != 0), never a silent stale disk.
+                // Inside a batch the per-item DeferSave still applies; this
+                // single flush at command granularity keeps batch O(n).
+                if (FlushMode == ResidentFlushMode.Each && _dirty && _editable)
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    _handler.Save();
+                    sw.Stop();
+                    SetDirty(false);
+                    RecordSaveDuration(sw.Elapsed);
+                }
             }
             finally
             {
                 Console.SetOut(origOut);
                 Console.SetError(origErr);
+                // Warnings a command queued but did not wrap itself (add, remove,
+                // move, swap print plain text) are merged into the envelope built
+                // below; a command that wrapped its own envelope has already
+                // drained them.
+                contextWarnings = OfficeCli.Core.WarningContext.End();
             }
 
             var stdout = stdoutWriter.ToString().TrimEnd('\r', '\n');
@@ -593,6 +854,15 @@ public class ResidentServer : IDisposable
             // _lastBatchHadFailure; promote it to a non-zero exit here.
             var isBatch = request.Command.Equals("batch", StringComparison.OrdinalIgnoreCase);
             var batchFailure = isBatch && _lastBatchHadFailure;
+
+            // A failed refresh writes its reason to stderr and returns; the
+            // generic stderr inspection below finds no token in it, so text
+            // mode used to answer exit 0 for a refresh that did not happen.
+            // ExecuteRefresh records the verdict in _lastRefreshFailed (reset
+            // at the start of every refresh), so both modes agree with the
+            // one-shot path — see the field's declaration.
+            var isRefresh = request.Command.Equals("refresh", StringComparison.OrdinalIgnoreCase);
+            var refreshFailure = isRefresh && _lastRefreshFailed;
 
             // BUG-INTERVIEW-EDIT-R2: batch text-mode envelope is written by
             // the client via Console.Write (not WriteLine) to avoid double-
@@ -608,13 +878,26 @@ public class ResidentServer : IDisposable
             var isValidate = request.Command.Equals("validate", StringComparison.OrdinalIgnoreCase);
             var validateFailure = isValidate && _lastValidateErrorCount > 0;
             if (isValidate) _lastValidateErrorCount = 0;
+            // raw-set / add-part applied but introduced validator errors:
+            // "applied with caveats" → exit 2, alongside UNSUPPORTED. Read and
+            // clear per request so a caveat never leaks into the next command.
+            var rawCaveats = _lastRawMutationHadValidationCaveats;
+            _lastRawMutationHadValidationCaveats = false;
+            var coreCaveats = _lastCommandExitCode == 2;
+            _lastCommandExitCode = null;
 
             if (request.Json)
             {
                 // JSON mode: server builds the envelope so client just passes through
                 var warnings = BuildWarnings(stderr);
+                if (contextWarnings is { Count: > 0 })
+                {
+                    warnings ??= new List<CliWarning>();
+                    warnings.AddRange(contextWarnings);
+                }
                 var isFailure = string.IsNullOrEmpty(stdout) && warnings is { Count: > 0 }
-                    || stdout.StartsWith("No properties applied", StringComparison.Ordinal);
+                    || stdout.StartsWith("No properties applied", StringComparison.Ordinal)
+                    || stdout.StartsWith("Error: No properties applied", StringComparison.Ordinal);
                 // JSON Envelope contract: propagate judgment-command verdicts
                 // (batch / validate) into envelope.success so it agrees with
                 // exit code on line below. Without this the resident path
@@ -648,19 +931,31 @@ public class ResidentServer : IDisposable
                 //   - envelope success:false                        -> 1
                 //   - stderr contains UNSUPPORTED (unsupported_property) -> 2
                 //   - otherwise                                      -> 0
+                // Batch/validate verdict failures OUTRANK applied-with-caveats
+                // markers, mirroring the non-resident batch path — an
+                // atomically rolled-back batch whose only green item carried a
+                // LaTeX warning must not report exit 2, which would claim
+                // something was applied when nothing was. Single-command
+                // marker precedence (all-unsupported set → 2) is unchanged.
                 int jsonExitCode = 0;
-                if (stderr.Contains("UNSUPPORTED"))
+                if (batchFailure || validateFailure || refreshFailure)
+                    jsonExitCode = 1;
+                else if (coreCaveats || rawCaveats || stderr.Contains("UNSUPPORTED") || stderr.Contains(UnrecognizedLatexMarker))
                     jsonExitCode = 2;
-                else if (!EnvelopeSuccess(envelope) || batchFailure || validateFailure || stderr.Contains("VALIDATION:"))
+                else if (!EnvelopeSuccess(envelope))
                     jsonExitCode = 1;
                 return MakeResponse(jsonExitCode, envelope, "");
             }
 
-            // BUG-DUMP12-01: surface stderr "VALIDATION:" token (emitted by
-            // ExecuteRawSet / ExecuteAddPart when the SDK validator gains new
-            // errors) as exit 1 so callers can detect rejected raw mutations.
-            int exitCode = stderr.Contains("UNSUPPORTED") ? 2
-                : ((batchFailure || validateFailure || stderr.Contains("VALIDATION:")) ? 1 : 0);
+            // Text mode: batch/validate verdict failures (1) outrank the
+            // applied-with-caveats markers (2): UNSUPPORTED, unrecognized
+            // LaTeX, and a raw-set / add-part that introduced validator
+            // errors (rawCaveats — the mutation is applied, see
+            // ReportRawMutationOutcome; exit 1 here made callers retry and
+            // duplicate content, issue #374).
+            int exitCode = (batchFailure || validateFailure || refreshFailure) ? 1
+                : ((coreCaveats || rawCaveats || stderr.Contains("UNSUPPORTED") || stderr.Contains(UnrecognizedLatexMarker)) ? 2
+                : 0);
             return MakeResponse(exitCode, stdout, stderr);
         }
         catch (Exception ex)
@@ -674,6 +969,23 @@ public class ResidentServer : IDisposable
                     $"Malformed XML in document part: {xe.Message} " +
                     $"(the file appears to have a corrupted OOXML part).", xe)
                 : ex;
+            // A part that failed to parse leaves the SDK package in a half-loaded
+            // state: every later command on this resident then failed with an
+            // unrelated "Specified argument was out of the range (Parameter 'id')"
+            // instead of the corruption message the direct path gives each time.
+            // Reload the document from disk so each command reports the real
+            // error; skipped when unsaved edits would be lost.
+            if (ex is System.Xml.XmlException && !_dirty)
+            {
+                try { _handler.Dispose(); } catch { /* already unusable */ }
+                try { _handler = OfficeCli.Handlers.DocumentHandlerFactory.Open(_filePath, _editable); }
+                catch
+                {
+                    // The file may be gone or unreadable right now: retry on the
+                    // next command instead of serving a disposed handler forever.
+                    _handlerNeedsReopen = true;
+                }
+            }
             if (request?.Json == true)
             {
                 // JSON mode: wrap error in envelope
@@ -684,7 +996,11 @@ public class ResidentServer : IDisposable
             // non-resident CLI path (WriteError in Program.cs). Without
             // this, clients diffing stderr across modes would mis-detect
             // failures.
-            return MakeResponse(1, "", $"Error: {OfficeCli.Core.MsysPathHint.AugmentMessage(rendered.Message)}");
+            // Keep what the command had already written to stderr (e.g. a
+            // selector warning) ahead of the error, as the direct path does.
+            var priorErr = capturedErr?.ToString().TrimEnd('\r', '\n') ?? "";
+            var errLine = $"Error: {OfficeCli.Core.MsysPathHint.AugmentMessage(rendered.Message)}";
+            return MakeResponse(1, "", priorErr.Length > 0 ? priorErr + "\n" + errLine : errLine);
         }
     }
 
@@ -743,6 +1059,10 @@ public class ResidentServer : IDisposable
     {
         try
         {
+            // Nothing to merge: forward the sub-command's envelope byte for byte.
+            // Re-serialising it escaped every non-ASCII character and apostrophe
+            // (\u2190, \u0027) that the direct path emits verbatim.
+            if (!forceFailure && extraWarnings is not { Count: > 0 }) return envelopeJson;
             var node = System.Text.Json.Nodes.JsonNode.Parse(envelopeJson);
             if (node is not System.Text.Json.Nodes.JsonObject obj) return envelopeJson;
             if (forceFailure) obj["success"] = false;
@@ -758,7 +1078,7 @@ public class ResidentServer : IDisposable
                     obj["warnings"] = System.Text.Json.JsonSerializer.SerializeToNode(extraWarnings, AppJsonContext.Default.ListCliWarning);
                 }
             }
-            return obj.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+            return obj.ToJsonString(OutputFormatter.PublicJsonOptions);
         }
         catch
         {
@@ -766,7 +1086,7 @@ public class ResidentServer : IDisposable
         }
     }
 
-    private static List<CliWarning>? BuildWarnings(string stderr)
+    internal static List<CliWarning>? BuildWarnings(string stderr)
     {
         if (string.IsNullOrEmpty(stderr)) return null;
         var lines = stderr.Split('\n', StringSplitOptions.RemoveEmptyEntries);
@@ -774,12 +1094,30 @@ public class ResidentServer : IDisposable
         return lines.Select(line =>
         {
             var warning = new CliWarning { Message = line.Trim() };
-            if (line.Contains("UNSUPPORTED")) warning.Code = "unsupported_property";
+            if (line.Contains(UnrecognizedLatexMarker))
+            {
+                warning.Code = "unrecognized_latex_command";
+                // Strip any "WARNING:" prefix so the envelope message matches the
+                // one-shot CLI's form ("unrecognized_latex_command: \foo").
+                var idx = line.IndexOf(UnrecognizedLatexMarker, StringComparison.Ordinal);
+                warning.Message = line.Substring(idx).Trim();
+            }
+            else if (line.Contains("UNSUPPORTED")) warning.Code = "unsupported_property";
             else if (line.Contains("VALIDATION")) warning.Code = "validation_error";
             // CONSISTENCY(dump-warning-code): mirror the
             // unsupported_element code emitted by CommandBuilder.Dump.cs so
             // resident-routed and direct dump callers see the same envelope.
             else if (line.StartsWith("warning: skipped ", StringComparison.Ordinal)) warning.Code = "unsupported_element";
+            // CONSISTENCY(numfmt-warning): mirror the invalid_number_format
+            // code the one-shot --json path emits via WarningContext (see
+            // ExcelStyleManager.GetOrCreateNumFmt), so resident-routed and
+            // direct callers see the same envelope. Strip the "Warning: "
+            // prefix to match the one-shot message form.
+            else if (line.StartsWith("Warning: number format ", StringComparison.Ordinal))
+            {
+                warning.Code = "invalid_number_format";
+                warning.Message = line.Substring("Warning: ".Length).Trim();
+            }
             else warning.Code = "warning";
             return warning;
         }).ToList();
@@ -804,20 +1142,34 @@ public class ResidentServer : IDisposable
             _handler = OfficeCli.Handlers.DocumentHandlerFactory.Open(_filePath, editable: true);
             _editable = true;
         }
-        // Resident keeps the document in memory and only flushes to disk on
-        // save/close, so per-mutation Document.Save() (an O(n) re-serialize
-        // each) is pure waste — and over a long editing session it compounds to
-        // O(n²). Defer it for the resident's whole life. save/close go through
-        // _doc.Save() directly, bypassing the flag, so they still flush. This is
+        // Resident keeps the document in memory and flushes to disk only on
+        // save/close/idle-autosave, so per-mutation Document.Save() (an O(n)
+        // re-serialize each) is pure waste — and over a long editing session it
+        // compounds to O(n²). Defer it for the resident's whole life. save/close
+        // and the idle-autosave go through _handler.Save() directly, bypassing
+        // the flag, so they still flush. This is
         // the shared prelude of every mutation command, so it also re-applies
         // after a handler reopen (screenshot / page-count / refresh reset
         // _handler). The non-resident batch path sets DeferSave on its own.
         if (_handler is OfficeCli.Handlers.WordHandler wh) wh.DeferSave = true;
+        // Mark the in-memory DOM as having unflushed changes. Cleared by the
+        // next save/close/idle-autosave. Set here (the shared mutation prelude)
+        // so single commands and batch alike are tracked.
+        SetDirty(true);
     }
+
+    // Set when a reload after a corrupt-part error could not reopen the file;
+    // the next command retries the open (and reports its error if it fails).
+    private bool _handlerNeedsReopen;
 
     private void ExecuteCommand(ResidentRequest request)
     {
         var format = request.Json ? OutputFormat.Json : OutputFormat.Text;
+        if (_handlerNeedsReopen)
+        {
+            _handler = OfficeCli.Handlers.DocumentHandlerFactory.Open(_filePath, _editable);
+            _handlerNeedsReopen = false;
+        }
 
         switch (request.Command)
         {
@@ -831,6 +1183,10 @@ public class ResidentServer : IDisposable
                 ExecuteQuery(request, format);
                 break;
             case "set":
+                // Reject missing Excel sheets before promotion latches _dirty;
+                // otherwise save/idle-autosave can rewrite an untouched file.
+                if (_handler is ExcelHandler excel)
+                    excel.ValidateSetSheet(request.GetArg("path"));
                 PromoteToEditable();
                 ExecuteSet(request);
                 NotifyWatchSlideChanged(request.GetArg("path"));
@@ -894,7 +1250,10 @@ public class ResidentServer : IDisposable
                 ExecuteSave();
                 break;
             case "batch":
-                PromoteToEditable();
+                // Promotion happens INSIDE ExecuteBatch: the atomic flush
+                // barrier must read the pre-batch _dirty state, and
+                // PromoteToEditable latches _dirty=true — promoting here would
+                // make every batch look dirty and pay a full serialize.
                 ExecuteBatch(request);
                 break;
             case "dump":
@@ -911,12 +1270,26 @@ public class ResidentServer : IDisposable
         }
     }
 
+    // Exit code decided by a shared command core (RunSet: 2 = applied with
+    // unsupported props / unrecognised LaTeX). Consumed once per request.
+    private int? _lastCommandExitCode;
+
     // BUG-R40-B10: track whether the most recent ExecuteBatch saw any
     // failures so ProcessRequest can surface a non-zero exit code.
     // Without this, a batch where every item fails returned exit 0 because
     // the wrapper at the bottom of ProcessRequest only inspected stderr
     // (and batch failure rows are written to stdout).
     private bool _lastBatchHadFailure;
+
+    // Batch verbs that never mutate the DOM. ExecuteBatch notifies any live
+    // watch session after applying the items — parity with the per-verb
+    // NotifyWatch* calls in ExecuteCommand (issue #169). A batch made up
+    // entirely of these read-only verbs skips the full-refresh to avoid a
+    // needless re-render + SSE push, skips the editable promotion, and skips
+    // the atomic machinery. Fail-open contract and the canonical verb list
+    // live in CommandBuilder.ReadOnlyBatchVerbs (shared with the non-resident
+    // atomic-copy decision).
+    private static HashSet<string> ReadOnlyBatchVerbs => CommandBuilder.ReadOnlyBatchVerbs;
 
     private void ExecuteBatch(ResidentRequest request)
     {
@@ -936,6 +1309,9 @@ public class ResidentServer : IDisposable
 
         var items = System.Text.Json.JsonSerializer.Deserialize<List<BatchItem>>(
             batchJson, BatchJsonContext.Default.ListBatchItem) ?? new();
+        // NEWLINE-SEMANTICS-V2: strip meta items; rewrite legacy (\n = soft
+        // break) docx dumps to the v2 encoding before execution.
+        OfficeCli.Core.BatchCompat.PrepareForReplay(items, _filePath);
 
         // BUG-R40-B11: parity with the non-resident path —
         // CommandBuilder.Batch.cs already rejects null entries, but
@@ -950,7 +1326,8 @@ public class ResidentServer : IDisposable
 
         // Document-protection gate, evaluated against the resident's in-memory
         // DOM (not the on-disk file, which may lag uncommitted protection
-        // changes — the resident flushes only on save/close). Mirrors the
+        // changes — the resident flushes only on save/close/idle-autosave).
+        // Mirrors the
         // non-resident batch path; honors --force. Throw so the command's
         // exception handler maps it to a non-zero exit with the message.
         if (!force && _handler is OfficeCli.Handlers.WordHandler)
@@ -960,49 +1337,110 @@ public class ResidentServer : IDisposable
                 throw new CliException(protBlock) { Code = "document_protected" };
         }
 
-        var results = new List<BatchResult>();
+        var bestEffort = request.GetArg("bestEffort", "false")
+            .Equals("true", StringComparison.OrdinalIgnoreCase);
+        var hasMutating = items.Any(it => !ReadOnlyBatchVerbs.Contains(it.Command ?? ""));
+        var atomic = !bestEffort && hasMutating;
+
+        // Atomic flush barrier: make the on-disk file identical to the
+        // pre-batch in-memory tree, so a failed batch can roll back by simply
+        // discarding the poisoned DOM and reloading. Reads the TRUE pre-batch
+        // _dirty state (PromoteToEditable below latches it), so a batch on an
+        // already-flushed session pays nothing — the serialize below only
+        // happens when a flush was owed anyway, just earlier than the idle
+        // debounce would have run it. Ordered before promotion: mutations
+        // cannot exist while !_editable, so the not-yet-promoted case needs no
+        // barrier.
+        if (atomic && _editable && _dirty)
+        {
+            // FLUSH=off promises "disk writes only on explicit save/close/
+            // shutdown" — the barrier's implicit Save would break that
+            // contract, and skipping it would make a rollback reload lose
+            // the unflushed pre-batch edits. Fail closed with the two ways
+            // out instead of silently picking either.
+            if (FlushMode == ResidentFlushMode.Off)
+                throw new CliException(
+                    "atomic batch needs the pre-batch state on disk as its rollback point, " +
+                    "but OFFICECLI_RESIDENT_FLUSH=off is holding unflushed changes in memory. " +
+                    "Run 'save' first, or use 'batch --best-effort'.")
+                { Code = "flush_policy_conflict", Suggestion = "officecli save <file> before the batch, or batch --best-effort" };
+            var swBarrier = System.Diagnostics.Stopwatch.StartNew();
+            _handler.Save();
+            swBarrier.Stop();
+            SetDirty(false);
+            RecordSaveDuration(swBarrier.Elapsed);
+        }
+        if (hasMutating) PromoteToEditable();
+
         // Defer per-mutation Document.Save() across the whole batch so N resident
         // mutations serialize once (at the next save/close) instead of N times —
         // the per-op Save was an O(N²) re-serialize of the growing part. Mirrors
         // the non-resident batch path. get/query inside the batch still read the
         // live in-memory DOM, so they observe every just-added element; the
-        // resident only flushes to disk on `save`/`close`, which go through
-        // _doc.Save() directly (bypassing the deferred SaveDoc()).
+        // resident flushes to disk only on `save`/`close`/idle-autosave, which
+        // go through _handler.Save() directly (bypassing the deferred SaveDoc()).
+        //
+        // Unlike the dispose-based CLI/MCP surfaces (which leave DeferSave on and
+        // let Dispose finalize), the resident handler is long-lived: it must
+        // restore the previous DeferSave and run ReconcileGlobalIds (below)
+        // explicitly. The replay loop itself is shared via ApplyBatchItems;
+        // skipResidentOnlyCommands drops in-batch open/close that would conflict
+        // with the already-open file.
         var deferHandler = _handler as OfficeCli.Handlers.WordHandler;
         var prevDefer = deferHandler?.DeferSave ?? false;
         if (deferHandler != null) deferHandler.DeferSave = true;
+        // Staged docProps whole-part payloads live outside the flush barrier
+        // (they land on disk only at a non-discard Dispose), so a rollback
+        // must restore this pre-batch snapshot into the replacement handler —
+        // otherwise confirmed pre-batch raw-set edits vanish with the
+        // poisoned DOM. Taken before the batch so batch-staged entries roll
+        // back too.
+        var preBatchWholeParts = atomic ? deferHandler?.SnapshotPendingWholeParts() : null;
+        List<BatchResult> results;
+        // BUG-BT2: collect per-item unrecognized-LaTeX tokens across the whole
+        // batch so the resident surfaces the same unrecognized_latex_command
+        // warning + exit 2 the one-shot path does (the handler resets
+        // LastUnrecognizedLatex per item, so a post-loop read would only see
+        // the last item's tokens).
+        var batchUnrecognizedLatex = new List<string>();
         try
         {
-        for (int bi = 0; bi < items.Count; bi++)
-        {
-            var item = items[bi];
-            // Skip open/close commands inside batch — the resident already
-            // holds the file open; issuing open/close would conflict.
-            var cmd = (item.Command ?? "").ToLowerInvariant();
-            if (cmd is "open" or "close")
-            {
-                results.Add(new BatchResult { Index = bi, Success = true, Output = $"Skipped '{cmd}' (resident mode)" });
-                continue;
-            }
-            try
-            {
-                var output = CommandBuilder.ExecuteBatchItem(_handler, item, json);
-                results.Add(new BatchResult { Index = bi, Success = true, Output = output });
-            }
-            catch (Exception ex)
-            {
-                results.Add(new BatchResult
-                {
-                    Index = bi, Success = false, Item = item,
-                    Error = ex.Message
-                });
-                if (stopOnError) break;
-            }
-        }
+            results = CommandBuilder.ApplyBatchItems(_handler, items, stopOnError, json,
+                skipResidentOnlyCommands: true, unrecognizedLatex: batchUnrecognizedLatex);
         }
         finally
         {
             if (deferHandler != null) deferHandler.DeferSave = prevDefer;
+        }
+
+        // Atomic rollback: any failed item discards the WHOLE batch. The
+        // barrier above guaranteed disk == pre-batch state, and nothing
+        // flushed mid-batch (DeferSave + _commandLock keeps the autosave
+        // watchdog out), so rolling back is: drop the poisoned in-memory DOM
+        // without serializing it (DiscardOnDispose) and reload the pre-batch
+        // file. The reload pays one parse — only on the failure path.
+        var anyFailed = results.Any(r => !r.Success);
+        var rolledBack = false;
+        if (atomic && anyFailed)
+        {
+            switch (_handler)
+            {
+                case OfficeCli.Handlers.WordHandler w: w.DiscardOnDispose = true; break;
+                case OfficeCli.Handlers.ExcelHandler x: x.DiscardOnDispose = true; break;
+                case OfficeCli.Handlers.PowerPointHandler p: p.DiscardOnDispose = true; break;
+            }
+            try { _handler.Dispose(); } catch { /* discard path */ }
+            _handler = OfficeCli.Handlers.DocumentHandlerFactory.Open(_filePath, editable: true);
+            // Re-establish the resident's long-lived handler invariants
+            // (mirrors PromoteToEditable's post-open state): _editable stays
+            // latched, deferral re-applies, and memory now equals disk.
+            if (_handler is OfficeCli.Handlers.WordHandler wh2)
+            {
+                wh2.DeferSave = true;
+                wh2.AdoptPendingWholeParts(preBatchWholeParts);
+            }
+            SetDirty(false);
+            rolledBack = true;
         }
 
         // BUG-R7B(BUG2): reconcile document-wide ids (wp:docPr, paraId, sdt)
@@ -1012,16 +1450,35 @@ public class ResidentServer : IDisposable
         // save/close. Run the same document-scoped passes here so a `validate`
         // (or watch render) issued before the eventual save sees the same clean
         // state save/close would write. Mirrors the non-resident path, where
-        // Dispose-time FinalizeDeferredIds already does this.
-        deferHandler?.ReconcileGlobalIds();
+        // Dispose-time FinalizeDeferredIds already does this. Skipped after a
+        // rollback — the batch's changes no longer exist and deferHandler
+        // points at the disposed pre-rollback handler.
+        if (!rolledBack) deferHandler?.ReconcileGlobalIds();
 
         // Judgment contract: batch is classified as a judgment command (root
-        // CLAUDE.md "Judgment: any batch step failed -> outer false"). The
+        // the project conventions "Judgment: any batch step failed -> outer false"). The
         // verdict flips to failure as soon as ANY step is rejected. Keeps
         // envelope.success / exit code in lockstep with the non-resident
         // path.
-        _lastBatchHadFailure = results.Any(r => !r.Success);
-        CommandBuilder.PrintBatchResults(results, json, items.Count);
+        _lastBatchHadFailure = anyFailed;
+        // Results, envelope, warnings and exit code are the front-end's
+        // (CommandBuilder.FinishBatch); the resident only records the code.
+        _lastCommandExitCode = CommandBuilder.FinishBatch(results, items.Count, json, batchUnrecognizedLatex, rolledBack);
+
+        // Notify any live watch session so the preview reflects the batch.
+        // Single add/set/move/remove/etc. each call a NotifyWatch* helper in
+        // ExecuteCommand; batch applied its items directly above and must do
+        // the same, otherwise the watched DOM stays stale until the watch is
+        // manually restarted (issue #169). A batch can span many
+        // slides/sheets/pages with mixed verbs, so a targeted per-slide patch
+        // isn't derivable — a full refresh mirrors swap / refresh / raw-set /
+        // add-part. Skip only provably read-only batches to avoid a needless
+        // re-render; unknown verbs fail open to notify. An atomic rollback
+        // also skips: the document is byte-identical to what the preview
+        // already shows, so pushing a frame would be a lie about a change
+        // that never landed.
+        if (hasMutating && !rolledBack)
+            NotifyWatchFullRefresh();
     }
 
     // ==================== Watch notification helpers ====================
@@ -1046,13 +1503,13 @@ public class ResidentServer : IDisposable
                 var idx = excel.GetSheetIndex(sheetName);
                 if (idx >= 0) scrollTo = $".sheet-content[data-sheet=\"{idx}\"]";
             }
-            WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "full", FullHtml = excel.ViewAsHtml(), ScrollTo = scrollTo });
+            WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "full", FullHtml = CommandBuilder.RenderViaRegistry(excel, "xlsx", new OfficeCli.Core.Rendering.RenderOptions()), ScrollTo = scrollTo });
             return;
         }
         if (_handler is OfficeCli.Handlers.WordHandler word)
         {
             var scrollTo = WatchMessage.ExtractWordScrollTarget(changedPath);
-            WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "full", FullHtml = word.ViewAsHtml(), ScrollTo = scrollTo });
+            WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "full", FullHtml = CommandBuilder.RenderViaRegistry(word, "docx", new OfficeCli.Core.Rendering.RenderOptions()), ScrollTo = scrollTo });
             return;
         }
         if (_handler is not OfficeCli.Handlers.PowerPointHandler ppt) return;
@@ -1075,7 +1532,7 @@ public class ResidentServer : IDisposable
 
         if (_handler is OfficeCli.Handlers.WordHandler word)
         {
-            var html = word.ViewAsHtml();
+            var html = CommandBuilder.RenderViaRegistry(word, "docx", new OfficeCli.Core.Rendering.RenderOptions())!;
             var pageCount = System.Text.RegularExpressions.Regex.Matches(html, @"data-page=""\d+""").Count;
             var scrollTo = pageCount > 0 ? $".page[data-page=\"{pageCount}\"]" : null;
             WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "full", FullHtml = html, ScrollTo = scrollTo });
@@ -1083,7 +1540,7 @@ public class ResidentServer : IDisposable
         }
         if (_handler is OfficeCli.Handlers.ExcelHandler excel)
         {
-            WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "full", FullHtml = excel.ViewAsHtml() });
+            WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "full", FullHtml = CommandBuilder.RenderViaRegistry(excel, "xlsx", new OfficeCli.Core.Rendering.RenderOptions()) });
             return;
         }
         if (_handler is not OfficeCli.Handlers.PowerPointHandler ppt) return;
@@ -1093,16 +1550,16 @@ public class ResidentServer : IDisposable
             var html = ppt.RenderSlideHtml(newCount);
             if (html != null)
             {
-                WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "add", Slide = newCount, Html = html, FullHtml = ppt.ViewAsHtml() });
+                WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "add", Slide = newCount, Html = html, FullHtml = CommandBuilder.RenderViaRegistry(ppt, "pptx", new OfficeCli.Core.Rendering.RenderOptions()) });
                 return;
             }
         }
         else if (newCount < oldSlideCount)
         {
-            WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "remove", Slide = oldSlideCount, FullHtml = ppt.ViewAsHtml() });
+            WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "remove", Slide = oldSlideCount, FullHtml = CommandBuilder.RenderViaRegistry(ppt, "pptx", new OfficeCli.Core.Rendering.RenderOptions()) });
             return;
         }
-        WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "full", FullHtml = ppt.ViewAsHtml() });
+        WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "full", FullHtml = CommandBuilder.RenderViaRegistry(ppt, "pptx", new OfficeCli.Core.Rendering.RenderOptions()) });
     }
 
     private void NotifyWatchFullRefresh()
@@ -1111,332 +1568,64 @@ public class ResidentServer : IDisposable
 
         string? fullHtml = null;
         if (_handler is OfficeCli.Handlers.PowerPointHandler ppt)
-            fullHtml = ppt.ViewAsHtml();
+            fullHtml = CommandBuilder.RenderViaRegistry(ppt, "pptx", new OfficeCli.Core.Rendering.RenderOptions());
         else if (_handler is OfficeCli.Handlers.ExcelHandler excel)
-            fullHtml = excel.ViewAsHtml();
+            fullHtml = CommandBuilder.RenderViaRegistry(excel, "xlsx", new OfficeCli.Core.Rendering.RenderOptions());
         else if (_handler is OfficeCli.Handlers.WordHandler word)
-            fullHtml = word.ViewAsHtml();
+            fullHtml = CommandBuilder.RenderViaRegistry(word, "docx", new OfficeCli.Core.Rendering.RenderOptions());
         if (fullHtml != null)
             WatchNotifier.NotifyIfWatching(_filePath, new WatchMessage { Action = "full", FullHtml = fullHtml });
     }
 
     private void ExecuteView(ResidentRequest req, OutputFormat format)
     {
-        var mode = req.GetArg("mode", "text")!;
-        var start = req.GetIntArg("start");
-        var end = req.GetIntArg("end");
-        var maxLines = req.GetIntArg("max-lines");
-        // Resident parity with CLI front-end: reject typos / unknown subtypes
-        // here too so a `--type foo` call doesn't get a silent count:0 just
-        // because the request came over the pipe instead of through argv.
-        // Validate also trims and normalises empty/whitespace to null.
-        var issueType = OfficeCli.Core.IssueSubtypes.Validate(req.GetArgOrNull("type"));
-        var limit = req.GetIntArg("limit");
-        var cols = req.GetCols("cols");
-        var pageFilter = req.GetArgOrNull("page");
-
-        if (mode!.ToLowerInvariant() is "html" or "h")
+        // The command itself lives in CommandBuilder.RunView, shared with the
+        // CLI front-end; this method only maps the request to ViewArgs and
+        // supplies the write-lock release/reopen a native render needs.
+        var browser = req.GetArgOrNull("browser");
+        var args = new ViewArgs(
+            Mode: req.GetArg("mode", "text")!,
+            Start: req.GetIntArg("start"),
+            End: req.GetIntArg("end"),
+            MaxLines: req.GetIntArg("max-lines"),
+            // Resident parity with the CLI front-end: reject typos / unknown
+            // subtypes here too (Validate also normalises empty to null).
+            IssueType: OfficeCli.Core.IssueSubtypes.Validate(req.GetArgOrNull("type")),
+            Limit: req.GetIntArg("limit"),
+            ColsStr: req.GetArgOrNull("cols"),
+            PageFilter: req.GetArgOrNull("page"),
+            Browser: browser != null && (browser == "true" || browser == "1"),
+            OutArg: req.GetArgOrNull("out"),
+            ClipArg: req.GetArgOrNull("range"),
+            ScreenshotWidth: req.GetIntArg("screenshot-width") ?? 1600,
+            ScreenshotHeight: req.GetIntArg("screenshot-height") ?? 1200,
+            GridCols: req.GetIntArg("grid") ?? 0,
+            RenderMode: (req.GetArgOrNull("render") ?? "auto").ToLowerInvariant(),
+            WithPages: req.GetArgOrNull("page-count") == "true",
+            Json: req.Json);
+        var nativeLock = new NativeRenderLock
         {
-            string? html = null;
-            if (_handler is OfficeCli.Handlers.PowerPointHandler pptHandler)
-            {
-                // BUG-R36-B7: honor --page on pptx html with strict bounds.
-                var (pStart, pEnd) = ResolvePptHtmlPage(pageFilter, start, end, pptHandler);
-                html = pptHandler.ViewAsHtml(pStart, pEnd);
-            }
-            else if (_handler is OfficeCli.Handlers.ExcelHandler excelHandler)
-                html = excelHandler.ViewAsHtml();
-            else if (_handler is OfficeCli.Handlers.WordHandler wordHandler)
-                html = wordHandler.ViewAsHtml(pageFilter);
-            else if (_handler is OfficeCli.Core.Plugins.FormatHandlerProxy proxy)
-                html = proxy.ViewAsHtml(int.TryParse(pageFilter, out var pp) ? pp : (int?)null);
-
-            if (html != null)
-            {
-                // CONSISTENCY(view-html-stdout): mirror CommandBuilder.View.cs — default
-                // mode writes HTML to stdout so `officecli view file html > out.html`
-                // captures actual content. Only --browser writes a temp file and opens it.
-                var browser = req.GetArgOrNull("browser");
-                var wantBrowser = browser != null && (browser == "true" || browser == "1");
-                if (wantBrowser)
-                {
-                    // SECURITY: include a random token so the preview path is not predictable.
-                    // Without it, a predictable path enables a symlink pre-placement attack that
-                    // causes File.WriteAllText to clobber an arbitrary victim file. See
-                    // CommandBuilder.View.cs for the same fix.
-                    var htmlPath = Path.Combine(Path.GetTempPath(), $"officecli_preview_{Path.GetFileNameWithoutExtension(_filePath)}_{DateTime.Now:HHmmss}_{Guid.NewGuid():N}.html");
-                    File.WriteAllText(htmlPath, html);
-                    Console.WriteLine(htmlPath);
-                    try
-                    {
-                        var psi = new System.Diagnostics.ProcessStartInfo(htmlPath) { UseShellExecute = true };
-                        System.Diagnostics.Process.Start(psi);
-                    }
-                    catch { /* silently ignore if browser can't be opened */ }
-                }
-                else
-                {
-                    Console.Write(html);
-                }
-            }
-            else
-            {
-                Console.Error.WriteLine("HTML preview is only supported for .pptx, .xlsx, and .docx files.");
-            }
-            return;
-        }
-
-        if (mode!.ToLowerInvariant() is "screenshot" or "p")
-        {
-            string? html = null;
-            byte[]? directPng = null;
-            var gridCols = req.GetIntArg("grid") ?? 0;
-            // CONSISTENCY(screenshot-default-first-page): mirror CommandBuilder.View.cs —
-            // screenshot mode defaults to a single bounded visual unit (pptx → slide 1,
-            // docx → page 1, xlsx → active sheet via CSS). Without this, multi-page docs
-            // render the full HTML stacked vertically and get silently cropped by the
-            // viewport height. Caller can opt into more via --page / --grid.
-            if (_handler is OfficeCli.Handlers.PowerPointHandler pptShotHandler)
-            {
-                var effectiveFilter = pageFilter;
-                if (string.IsNullOrEmpty(effectiveFilter) && start is null && end is null && gridCols == 0)
-                    effectiveFilter = "1";
-                var (pStart, pEnd) = ResolvePptHtmlPage(effectiveFilter, start, end, pptShotHandler);
-                html = pptShotHandler.ViewAsHtml(pStart, pEnd, gridCols, req.GetIntArg("screenshot-width") ?? 1600);
-            }
-            else if (_handler is OfficeCli.Handlers.ExcelHandler excelShotHandler)
-                html = excelShotHandler.ViewAsHtml();
-            else if (_handler is OfficeCli.Handlers.WordHandler wordShotHandler)
-            {
-                var effectiveFilter = string.IsNullOrEmpty(pageFilter) ? "1" : pageFilter;
-                var renderMode = (req.GetArgOrNull("render") ?? "auto").ToLowerInvariant();
-                if (renderMode != "html" && OperatingSystem.IsWindows())
-                {
-                    _handler.Dispose();
-                    try { directPng = OfficeCli.Core.WordPdfBackend.Render(_filePath, effectiveFilter); } catch { directPng = null; }
-                    _handler = OfficeCli.Handlers.DocumentHandlerFactory.Open(_filePath, _editable);
-                    wordShotHandler = (OfficeCli.Handlers.WordHandler)_handler;
-                }
-                if (renderMode == "native" && directPng == null)
-                {
-                    Console.Error.WriteLine("--render native requires Windows with Microsoft Word installed.");
-                    return;
-                }
-                if (directPng == null) html = wordShotHandler.ViewAsHtml(effectiveFilter);
-            }
-            if (html == null && directPng == null)
-            {
-                Console.Error.WriteLine("Screenshot mode is only supported for .pptx, .xlsx, and .docx files.");
-                return;
-            }
-            var sw = req.GetIntArg("screenshot-width") ?? 1600;
-            var sh = req.GetIntArg("screenshot-height") ?? 1200;
-            var pngPath = req.GetArgOrNull("out") ?? Path.Combine(Path.GetTempPath(), $"officecli_screenshot_{Path.GetFileNameWithoutExtension(_filePath)}_{DateTime.Now:HHmmss}_{Guid.NewGuid():N}.png");
-            if (directPng != null)
-            {
-                File.WriteAllBytes(pngPath, directPng);
-            }
-            else
-            {
-                var tmpHtml = Path.Combine(Path.GetTempPath(), $"officecli_preview_{Path.GetFileNameWithoutExtension(_filePath)}_{DateTime.Now:HHmmss}_{Guid.NewGuid():N}.html");
-                File.WriteAllText(tmpHtml, html!);
-                var rs = OfficeCli.Core.HtmlScreenshot.Capture(tmpHtml, pngPath, sw, sh);
-                try { File.Delete(tmpHtml); } catch { /* ignore */ }
-                if (!rs.Ok)
-                {
-                    Console.Error.WriteLine("No headless browser available. Install Chrome/Edge/Chromium or Firefox, or `pip install playwright && playwright install chromium`."
-                        + (rs.Error != null ? $" Last error: {rs.Error}" : ""));
-                    return;
-                }
-            }
-            Console.WriteLine(Path.GetFullPath(pngPath));
-            if (_handler is OfficeCli.Handlers.PowerPointHandler pptCnt)
-                Console.Error.WriteLine($"[pages] total={pptCnt.GetSlideCount()}");
-            if (req.GetArgOrNull("browser") == "true")
-            {
-                try
-                {
-                    var psi = new System.Diagnostics.ProcessStartInfo(pngPath) { UseShellExecute = true };
-                    System.Diagnostics.Process.Start(psi);
-                }
-                catch { /* silently ignore */ }
-            }
-            return;
-        }
-
-        if (mode!.ToLowerInvariant() is "svg" or "g")
-        {
-            if (_handler is OfficeCli.Handlers.PowerPointHandler pptSvgHandler)
-            {
-                // CONSISTENCY(view-page): SVG mode honors --page like html mode; --page wins over --start.
-                int slideNum = 1;
-                if (!string.IsNullOrEmpty(pageFilter))
-                {
-                    var firstTok = pageFilter.Split(',')[0].Split('-')[0].Trim();
-                    // CONSISTENCY(strict-page): mirror CommandBuilder.View.cs
-                    // — reject non-positive --page values rather than
-                    // silently rendering slide 1.
-                    if (!int.TryParse(firstTok, out var p))
-                        throw new ArgumentException(
-                            $"Invalid --page value '{pageFilter}': expected a positive slide number.");
-                    if (p <= 0)
-                        throw new ArgumentException(
-                            $"Invalid --page value '{pageFilter}': slide number must be >= 1.");
-                    slideNum = p;
-                }
-                else if (start.HasValue && start.Value > 0)
-                {
-                    slideNum = start.Value;
-                }
-                var svg = pptSvgHandler.ViewAsSvg(slideNum);
-                Console.Write(svg);
-            }
-            else if (_handler is OfficeCli.Core.Plugins.FormatHandlerProxy svgProxy)
-            {
-                int? svgPage = null;
-                if (!string.IsNullOrEmpty(pageFilter)
-                    && int.TryParse(pageFilter.Split(',')[0].Split('-')[0].Trim(), out var sp))
-                    svgPage = sp;
-                var svg = svgProxy.ViewAsSvg(svgPage);
-                if (svg is null)
-                    Console.Error.WriteLine("SVG preview is not supported by the format-handler plugin.");
-                else
-                    Console.Write(svg);
-            }
-            else
-            {
-                Console.Error.WriteLine("SVG preview is only supported for .pptx files.");
-            }
-            return;
-        }
-
-        int? pageCountValue = null;
-        if (req.GetArgOrNull("page-count") == "true" && (mode!.ToLowerInvariant() is "stats" or "s") && _handler is OfficeCli.Handlers.WordHandler whForCount)
-        {
-            if (OperatingSystem.IsWindows())
-            {
-                _handler.Dispose();
-                try { pageCountValue = OfficeCli.Core.WordPdfBackend.GetPageCount(_filePath); } catch { pageCountValue = null; }
-                _handler = OfficeCli.Handlers.DocumentHandlerFactory.Open(_filePath, _editable);
-                whForCount = (OfficeCli.Handlers.WordHandler)_handler;
-            }
-            if (pageCountValue == null)
-            {
-                var tmpHtml = Path.Combine(Path.GetTempPath(), $"officecli_pc_{Path.GetFileNameWithoutExtension(_filePath)}_{Guid.NewGuid():N}.html");
-                try
-                {
-                    File.WriteAllText(tmpHtml, whForCount.ViewAsHtml(null));
-                    pageCountValue = OfficeCli.Core.HtmlScreenshot.GetPageCountFromDom(tmpHtml);
-                }
-                finally { try { File.Delete(tmpHtml); } catch { } }
-            }
-            if (pageCountValue == null)
-            {
-                Console.Error.WriteLine("--page-count: failed to get page count (Word backend and HTML fallback both unavailable).");
-                return;
-            }
-        }
-
-        if (req.Json)
-        {
-            var modeKey = mode!.ToLowerInvariant();
-            if (modeKey is "stats" or "s")
-            {
-                var statsJson = _handler.ViewAsStatsJson();
-                if (pageCountValue.HasValue) statsJson["pages"] = pageCountValue.Value;
-                Console.WriteLine(statsJson.ToJsonString(OutputFormatter.PublicJsonOptions));
-            }
-            else if (modeKey is "outline" or "o")
-                Console.WriteLine(_handler.ViewAsOutlineJson().ToJsonString(OutputFormatter.PublicJsonOptions));
-            else if (modeKey is "text" or "t")
-                Console.WriteLine(_handler.ViewAsTextJson(start, end, maxLines, cols).ToJsonString(OutputFormatter.PublicJsonOptions));
-            else if (modeKey is "annotated" or "a")
-                Console.WriteLine(OutputFormatter.FormatView(mode, _handler.ViewAsAnnotated(start, end, maxLines, cols), format));
-            else if (modeKey is "issues" or "i")
-                Console.WriteLine(OutputFormatter.FormatIssues(_handler.ViewAsIssues(issueType, limit), format));
-            else if (modeKey is "forms" or "f")
-            {
-                if (_handler is OfficeCli.Handlers.WordHandler wordFormsHandler)
-                    Console.WriteLine(wordFormsHandler.ViewAsFormsJson().ToJsonString(OutputFormatter.PublicJsonOptions));
-                else if (_handler is OfficeCli.Core.Plugins.FormatHandlerProxy formsProxy)
-                {
-                    var formsJson = formsProxy.ViewAsFormsJson();
-                    if (formsJson is null)
-                        Console.Error.WriteLine($"Forms view is not supported by the format-handler plugin.");
-                    else
-                        Console.WriteLine(formsJson.ToJsonString(OutputFormatter.PublicJsonOptions));
-                }
-                else
-                    Console.Error.WriteLine("Forms view is only supported for .docx files.");
-            }
-            else
-                // Unknown mode is a caller bug, not a successful view: throw
-                // the same CliException CommandBuilder.View.cs raises in the
-                // direct-mode path so the envelope reports success=false /
-                // code=invalid_value instead of stdout-ing the error message
-                // as the view payload.
-                throw new OfficeCli.Core.CliException($"Unknown mode: {mode}. Available: text, annotated, outline, stats, issues, html, svg, screenshot, forms")
-                {
-                    Code = "invalid_value",
-                    ValidValues = ["text", "annotated", "outline", "stats", "issues", "html", "svg", "screenshot", "pdf", "forms"]
-                };
-        }
-        else
-        {
-            var modeKey = mode!.ToLowerInvariant();
-            string output;
-            switch (modeKey)
-            {
-                case "text" or "t":
-                    output = _handler.ViewAsText(start, end, maxLines, cols); break;
-                case "annotated" or "a":
-                    output = _handler.ViewAsAnnotated(start, end, maxLines, cols); break;
-                case "outline" or "o":
-                    output = _handler.ViewAsOutline(); break;
-                case "stats" or "s":
-                    output = pageCountValue.HasValue
-                        ? $"Pages: {pageCountValue}\n" + _handler.ViewAsStats()
-                        : _handler.ViewAsStats(); break;
-                case "issues" or "i":
-                    output = OutputFormatter.FormatIssues(_handler.ViewAsIssues(issueType, limit), format); break;
-                case "forms" or "f":
-                    output = _handler switch
-                    {
-                        OfficeCli.Handlers.WordHandler wfh => wfh.ViewAsForms(),
-                        OfficeCli.Core.Plugins.FormatHandlerProxy fp
-                            => fp.ViewAsFormsJson()?.ToJsonString(OutputFormatter.PublicJsonOptions)
-                               ?? throw new OfficeCli.Core.CliException("Forms view is not supported by the format-handler plugin.")
-                                   { Code = "unsupported_type" },
-                        _ => throw new OfficeCli.Core.CliException("Forms view is only supported for .docx files.")
-                        {
-                            Code = "unsupported_type",
-                            ValidValues = ["text", "annotated", "outline", "stats", "issues", "html", "svg", "screenshot", "pdf", "forms"]
-                        }
-                    };
-                    break;
-                default:
-                    throw new OfficeCli.Core.CliException($"Unknown mode: {mode}. Available: text, annotated, outline, stats, issues, html, svg, screenshot, forms")
-                    {
-                        Code = "invalid_value",
-                        ValidValues = ["text", "annotated", "outline", "stats", "issues", "html", "svg", "screenshot", "pdf", "forms"]
-                    };
-            }
-            Console.WriteLine(output);
-        }
+            // A read-only handler holds only read access with FileShare.ReadWrite,
+            // so the Office app can open the file concurrently; an editable handler
+            // holds a write handle that blocks it, so release and reopen that one.
+            Release = () => { if (_editable) _handler.Dispose(); },
+            Reopen = () => { if (_editable) _handler = OfficeCli.Handlers.DocumentHandlerFactory.Open(_filePath, _editable); return _handler; },
+        };
+        CommandBuilder.RunView(_handler, _filePath, args, nativeLock);
     }
 
     private void ExecuteGet(ResidentRequest req, OutputFormat format)
     {
         var path = req.GetArg("path", "/");
         var depth = req.GetIntArg("depth") ?? 1;
-        var node = _handler.Get(path, depth);
+        var node = CommandBuilder.GetNodeAtDepth(_handler, path, depth);
 
         // CONSISTENCY(get-not-found-exit): mirror CommandBuilder.GetQuery.cs.
         // Some handler Get paths surface "not found" via Type="error" rather
         // than throwing. Convert to a real exception so the resident response
         // exits non-zero, matching the direct-mode CLI behavior.
         if (string.Equals(node.Type, "error", StringComparison.Ordinal))
-            throw new ArgumentException(node.Text ?? $"Path not found: {path}");
+            throw new OfficeCli.Core.CliException(node.Text ?? $"Path not found: {path}") { Code = "not_found" };
 
         // CONSISTENCY(get-save): mirror CommandBuilder.GetQuery.cs lines 59-74.
         // Direct-mode `get --save` extracts the binary payload backing an
@@ -1446,8 +1635,8 @@ public class ResidentServer : IDisposable
         if (!string.IsNullOrEmpty(savePath))
         {
             if (!_handler.TryExtractBinary(path, savePath, out var contentType, out var byteCount))
-                throw new InvalidOperationException(
-                    $"Node at '{path}' has no binary payload to extract (only ole/picture/media/embedded nodes can be saved).");
+                throw new OfficeCli.Core.CliException($"Node at '{path}' has no binary payload to extract (only ole/picture/media/embedded nodes can be saved).")
+                { Code = "unsupported_type", Suggestion = "Point --save at a picture, media, ole or embedded node (see `query picture`)." };
             node.Format["savedTo"] = savePath;
             node.Format["savedBytes"] = byteCount;
             if (!string.IsNullOrEmpty(contentType))
@@ -1461,7 +1650,7 @@ public class ResidentServer : IDisposable
         if (format == OutputFormat.Json)
             Console.WriteLine(OutputFormatter.FormatNodes(new List<DocumentNode> { node }, format));
         else
-            Console.WriteLine(OutputFormatter.FormatNode(node, format));
+            Console.WriteLine(OutputFormatter.FormatNode(node, format).TrimEnd('\r', '\n'));
     }
 
     // BUG-DUMP-R6-01: dump used to bypass the resident and open its own
@@ -1509,11 +1698,24 @@ public class ResidentServer : IDisposable
                     Console.Error.WriteLine($"warning: skipped {w.Element} on {w.SlidePath}: {w.Reason}");
             }
         }
+        else if (_handler is OfficeCli.Handlers.ExcelHandler xl)
+        {
+            var (xItems, xWarnings) = OfficeCli.Handlers.ExcelBatchEmitter.EmitExcel(xl, path);
+            items = xItems;
+            // CONSISTENCY(dump-text-clean-output): see docx branch above.
+            if (warnToStderr)
+            {
+                foreach (var w in xWarnings)
+                    Console.Error.WriteLine($"warning: skipped {w.Element} at {w.Path}: {w.Reason}");
+            }
+        }
         else
         {
-            throw new CliException("dump currently supports .docx and .pptx only")
+            throw new CliException("dump currently supports .docx, .pptx and .xlsx only")
                 { Code = "unsupported_format" };
         }
+        // NEWLINE-SEMANTICS-V2: same version stamp as the non-resident dump.
+        items.Insert(0, OfficeCli.Core.BatchCompat.MetaItem());
         var output = System.Text.Json.JsonSerializer.Serialize(items, BatchJsonContext.Default.ListBatchItem);
 
         if (outPath == "-") outPath = null;
@@ -1537,13 +1739,31 @@ public class ResidentServer : IDisposable
         }
         else
         {
+            // A dump streamed back to stdout rides the resident pipe as a single
+            // message. Past the pipe ceiling it cannot be delivered, so instead of
+            // letting the transport fail with an opaque error, steer the caller to
+            // the on-disk path: with --out the resident writes the file directly
+            // and only the path crosses the pipe. (Reuses the pipe's own ceiling so
+            // the two limits never drift apart.)
+            var bytes = Encoding.UTF8.GetByteCount(output);
+            if (bytes > MaxMessageLength)
+                throw new CliException(
+                    $"dump produced {bytes / (1024 * 1024)} MB of output, too large to return over the resident pipe. " +
+                    "Re-run with --out <file> to write it directly to disk (only the file path is returned).")
+                    { Code = "output_too_large" };
             Console.WriteLine(output);
         }
     }
 
     private void ExecuteQuery(ResidentRequest req, OutputFormat format)
     {
-        var selector = req.GetArg("selector", "");
+        // `path` aliases `selector` (batch items routed here carry whichever
+        // field the caller wrote); an empty selector would silently match
+        // every node — mirror CommandBuilder's batch-query guard.
+        var selector = req.GetArgOrNull("selector") ?? req.GetArgOrNull("path") ?? "";
+        if (string.IsNullOrEmpty(selector))
+            throw new OfficeCli.Core.CliException("'query' requires a selector (e.g. paragraph, shape, row[Score>80]).")
+            { Code = "invalid_input", Suggestion = "Run 'officecli query --help' for selector syntax." };
         // CONSISTENCY(cell-selector-alias): mirror the direct-mode normalization +
         // boolean engine in CommandBuilder.GetQuery.cs — without alias normalization,
         // resident-mode Excel cell queries with short aliases (bold, size, ...)
@@ -1556,27 +1776,20 @@ public class ResidentServer : IDisposable
         var textFilter = req.GetArgOrNull("find");
         if (!string.IsNullOrEmpty(textFilter))
             results = results.Where(n => n.Text != null && AttributeFilter.MatchesTextFilter(n.Text, textFilter)).ToList();
+        // --compact: same line renderer as direct mode (CommandBuilder owns the
+        // format contract); short-circuits before JSON hydration.
+        if (req.GetArgOrNull("compact") == "true")
+        {
+            foreach (var w2 in warnings) Console.Error.WriteLine(w2.Message);
+            Console.WriteLine(CommandBuilder.FormatNodesCompact(_handler, results, req.GetArgOrNull("fields")));
+            return;
+        }
         // CONSISTENCY(query-json-children): hydrate Children from Get(path, depth=1)
         // for JSON output so consumers see the same shape as `get --json`. Mirrors
         // the post-processing in CommandBuilder.GetQuery.cs.
-        if (format == OutputFormat.Json)
-        {
-            foreach (var n in results)
-            {
-                if (n.ChildCount > 0 && n.Children.Count == 0 && !string.IsNullOrEmpty(n.Path))
-                {
-                    try
-                    {
-                        var hydrated = _handler.Get(n.Path, depth: 1);
-                        if (hydrated?.Children != null && hydrated.Children.Count > 0)
-                            n.Children.AddRange(hydrated.Children);
-                    }
-                    catch { /* path may not be Get-resolvable; leave empty */ }
-                }
-            }
-        }
-        foreach (var w in warnings) Console.Error.WriteLine(w);
-        Console.WriteLine(OutputFormatter.FormatNodes(results, format));
+        // Printing (children hydration, envelope with selector warnings,
+        // "No matches" hint) is the front-end's — CommandBuilder.PrintQueryResults.
+        CommandBuilder.PrintQueryResults(_handler, results, warnings, req.Json, Path.GetExtension(_filePath), req.GetArgOrNull("fields"));
     }
 
     private void ExecuteSet(ResidentRequest req)
@@ -1590,130 +1803,58 @@ public class ResidentServer : IDisposable
         // The handler selector branch throws on an empty match, so no silent no-op.
         // Agent-safety: reject a bare unscoped selector (mirrors CommandBuilder).
         OfficeCli.Core.MutationSelectorGuard.EnsureScoped(path, "set");
-        var unsupported = _handler.Set(path, properties);
-        // CONSISTENCY(unsupported-key-extract): mirrored in CommandBuilder.Set.cs.
-        // Handler entries may be "key (reason)" or "key=value (reason)" (e.g.
-        // geometry=invalid_preset). Trim trailing help text, then strip the
-        // optional "=value" so the membership test below matches the raw
-        // property key in `properties`.
-        var unsupportedKeys = unsupported
-            .Select(u =>
-            {
-                var head = u.Contains(' ') ? u[..u.IndexOf(' ')] : u;
-                var eq = head.IndexOf('=');
-                return eq >= 0 ? head[..eq] : head;
-            })
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var applied = properties.Where(kv => !unsupportedKeys.Contains(kv.Key)).ToList();
-
-        // CONSISTENCY(find-match-count): mirrored in CommandBuilder.Set.cs.
-        // The resident path is hit whenever a resident process is open
-        // (which `create` does by default), so both sites must surface
-        // findMatchCount + zero_matches warning identically.
-        int? findMatchCount = null;
-        if (properties.ContainsKey("find"))
-        {
-            findMatchCount = _handler switch
-            {
-                WordHandler wh => wh.LastFindMatchCount,
-                PowerPointHandler ph => ph.LastFindMatchCount,
-                ExcelHandler eh => eh.LastFindMatchCount,
-                _ => null
-            };
-        }
-
-        // CONSISTENCY(selector-set): echo how many elements a multi-match selector
-        // set touched, so a Sheet1!row[工资>5000]-style mutation makes its scope
-        // visible. Single-target paths (count 1) stay quiet.
-        int? selectorCount = null;
-        if (!string.IsNullOrEmpty(path) && !path.StartsWith("/"))
-            selectorCount = _handler switch
-            {
-                WordHandler wh => wh.LastSelectorSetCount,
-                PowerPointHandler ph => ph.LastSelectorSetCount,
-                ExcelHandler eh => eh.LastSelectorSetCount,
-                _ => null
-            };
-
-        var message = applied.Count > 0
-            ? $"Updated {path}: {string.Join(", ", applied.Select(kv => $"{kv.Key}={kv.Value}"))}"
-              + (findMatchCount.HasValue ? $" ({findMatchCount.Value} matched)" : "")
-              + (selectorCount > 1 ? $" ({selectorCount} elements matched)" : "")
-            : (unsupported.Count > 0 ? $"No properties applied to {path}" : $"Updated {path}");
-
-        var warnings = new List<OfficeCli.Core.CliWarning>();
-        if (findMatchCount is 0)
-        {
-            warnings.Add(new OfficeCli.Core.CliWarning
-            {
-                Message = $"find pattern matched 0 occurrences at {path} — original text may have been edited or the path is wrong",
-                Code = "zero_matches",
-                Suggestion = "verify the path still resolves and the find text is current"
-            });
-        }
-        var overflow = CommandBuilder.CheckTextOverflow(_handler, path);
-        if (overflow != null)
-        {
-            warnings.Add(new OfficeCli.Core.CliWarning
-            {
-                Message = overflow,
-                Code = "text_overflow",
-                Suggestion = "Increase shape height/width, reduce font size, or shorten text"
-            });
-        }
-        if (_handler is WordHandler setWhWarn)
-        {
-            foreach (var w in setWhWarn.LastSetWarnings)
-                warnings.Add(new OfficeCli.Core.CliWarning { Message = w, Code = "advisory" });
-        }
-
-        if (req.Json)
-        {
-            bool allFailed = applied.Count == 0 && unsupported.Count > 0;
-            Console.WriteLine(allFailed
-                ? OutputFormatter.WrapEnvelopeError(message, warnings.Count > 0 ? warnings : null)
-                : OutputFormatter.WrapEnvelopeText(message, warnings.Count > 0 ? warnings : null, findMatchCount));
-        }
-        else
-        {
-            if (applied.Count > 0 || unsupported.Count > 0) Console.WriteLine(message);
-            if (findMatchCount is 0)
-                Console.Error.WriteLine($"WARNING: find pattern matched 0 occurrences at {path}");
-            if (overflow != null)
-                Console.Error.WriteLine($"  WARNING: {overflow}");
-            if (_handler is WordHandler setWhWarnPlain)
-            {
-                foreach (var w in setWhWarnPlain.LastSetWarnings)
-                    Console.Error.WriteLine($"  WARNING: {w}");
-            }
-        }
-
-        if (unsupported.Count > 0)
-        {
-            // /styles/<id> on Word: targeted curated hints, no raw-set push.
-            // See StyleUnsupportedHints + matching branch in CommandBuilder.
-            if (_handler is WordHandler
-                && path.StartsWith("/styles/", StringComparison.Ordinal))
-            {
-                var styleHint = OfficeCli.Core.StyleUnsupportedHints.Format(unsupported);
-                if (styleHint != null) Console.Error.WriteLine(styleHint);
-            }
-            else
-            {
-                Console.Error.WriteLine(FormatUnsupportedLine(unsupported));
-            }
-        }
+        // The command itself is CommandBuilder.RunSet, shared with the CLI
+        // front-end; only the exit-code plumbing is the resident's.
+        var outcome = CommandBuilder.RunSet(_handler, _filePath, path, properties, req.Json,
+            isSelectorSet: !string.IsNullOrEmpty(path) && !path.StartsWith("/"));
+        _lastCommandExitCode = outcome.ExitCode;
     }
 
     // When the handler already attached a parenthetical hint naming the valid
     // alternative props (e.g. "fill (valid slide props: background, ...)"), the
     // generic "use raw-set instead" prefix misdirects the user away from the
     // real fix. Drop the prefix in that case and let the handler hint stand.
-    private static string FormatUnsupportedLine(List<string> unsupported)
+    // Stderr marker for unrecognized LaTeX commands/environments. Doubles as
+    // the user-facing warning text (same string the one-shot CLI emits) AND
+    // the token the dispatcher keys off (alongside UNSUPPORTED) to set exit 2
+    // and that BuildWarnings maps to the unrecognized_latex_command envelope
+    // code — keeping the resident path's UX identical to CommandBuilder.Add/Set.
+    internal const string UnrecognizedLatexMarker = "unrecognized_latex_command:";
+
+    private static void EmitUnrecognizedLatex(IDocumentHandler handler)
+    {
+        var tokens = handler switch
+        {
+            WordHandler wlx => wlx.LastUnrecognizedLatex,
+            PowerPointHandler plx => plx.LastUnrecognizedLatex,
+            _ => null,
+        };
+        if (tokens is not { Count: > 0 }) return;
+        foreach (var tok in tokens)
+            Console.Error.WriteLine($"  WARNING: {UnrecognizedLatexMarker} {tok}");
+    }
+
+    private static string FormatUnsupportedLine(List<string> unsupported, string? scope = null)
     {
         bool hasNamedAlternative = unsupported.Any(u => u.Contains("(valid ", StringComparison.Ordinal));
-        var prefix = hasNamedAlternative ? "UNSUPPORTED props" : "UNSUPPORTED props (use raw-set instead)";
-        return $"{prefix}: {string.Join(", ", unsupported)}";
+        // Attach per-key "did you mean" suggestions (mirrors the non-resident
+        // CommandBuilder.FormatUnsupported path) so guidance like the 1-based
+        // cell-key hint for a 0-based r0c0 reaches resident-mode users too.
+        var parts = unsupported.Select(u =>
+        {
+            if (u.Contains('(')) return u; // handler already embedded a hint (valid props / no such column / …)
+            var s = CommandBuilder.SuggestPropertyScoped(u, scope);
+            return s != null ? $"{u} (did you mean: {s}?)" : u;
+        });
+        var body = $"UNSUPPORTED props: {string.Join(", ", parts)}";
+        // When the handler already named the valid alternative, that specific
+        // hint beats generic guidance. Otherwise point at help (prop discovery)
+        // first and raw-set (escape hatch) second — mirrors the non-resident
+        // CommandBuilder.FormatUnsupported message so both paths steer the user
+        // to discover the real prop instead of reaching for raw XML.
+        return hasNamedAlternative
+            ? body
+            : $"{body}. Run 'officecli help <format> <element>' to see valid props, or raw-set for raw XML.";
     }
 
     private void ExecuteAdd(ResidentRequest req)
@@ -1751,6 +1892,12 @@ public class ResidentServer : IDisposable
                     Console.Error.WriteLine($"  WARNING: {w}");
             }
 
+            // Unrecognized LaTeX commands/environments from an equation parse.
+            // Emit a distinctive stderr line so the dispatcher maps it to
+            // exit 2 and the envelope to the unrecognized_latex_command code,
+            // mirroring the one-shot CLI path (CommandBuilder.Add).
+            EmitUnrecognizedLatex(_handler);
+
             if (allUnsupported.Count > 0)
             {
                 if (_handler is WordHandler)
@@ -1761,7 +1908,14 @@ public class ResidentServer : IDisposable
                 }
                 else
                 {
-                    Console.Error.WriteLine(FormatUnsupportedLine(allUnsupported));
+                    string? scope = _handler switch
+                    {
+                        ExcelHandler => "excel",
+                        WordHandler => "word",
+                        PowerPointHandler => "pptx",
+                        _ => null,
+                    };
+                    Console.Error.WriteLine(FormatUnsupportedLine(allUnsupported, scope));
                 }
             }
         }
@@ -1798,10 +1952,21 @@ public class ResidentServer : IDisposable
         Console.WriteLine($"Moved to {resultPath}");
     }
 
+    // A refresh that fails reports the failure on stderr and returns — it does
+    // not throw, because the handler is reopened either way and the resident
+    // has to stay usable. None of that text is a token the generic stderr
+    // inspection in ProcessRequest looks for, so text mode answered exit 0 for
+    // a refresh that failed (the one-shot path and the JSON envelope both say
+    // 1). Record the verdict here; ProcessRequest reads it and promotes it to a
+    // non-zero exit, exactly as ExecuteBatch / ExecuteValidate do.
+    private bool _lastRefreshFailed;
+
     private void ExecuteRefresh(ResidentRequest req)
     {
+        _lastRefreshFailed = false;
         if (_handler is not OfficeCli.Handlers.WordHandler)
         {
+            _lastRefreshFailed = true;
             Console.Error.WriteLine("refresh currently only supports .docx files.");
             return;
         }
@@ -1821,6 +1986,7 @@ public class ResidentServer : IDisposable
         _handler = OfficeCli.Handlers.DocumentHandlerFactory.Open(_filePath, _editable);
         if (!ok)
         {
+            _lastRefreshFailed = true;
             Console.Error.WriteLine("refresh failed (Word backend unavailable and HTML fallback failed).");
             return;
         }
@@ -1872,23 +2038,7 @@ public class ResidentServer : IDisposable
 
         var errorsBefore = _handler.Validate().Select(e => e.Description).ToHashSet();
         _handler.RawSet(partPath, xpath, action, xml);
-
-        var errorsAfter = _handler.Validate();
-        var newErrors = errorsAfter.Where(e => !errorsBefore.Contains(e.Description)).ToList();
-        if (newErrors.Count > 0)
-        {
-            // BUG-DUMP12-01: emit VALIDATION report to stderr (not stdout) so the
-            // ProcessRequest exit-code logic — which checks stderr for failure
-            // tokens — promotes the request to a non-zero exit code. Writing to
-            // stdout also corrupted batch --json output (BUG-R5-01 rationale).
-            Console.Error.WriteLine($"VALIDATION: {newErrors.Count} new error(s) introduced:");
-            foreach (var err in newErrors)
-            {
-                Console.Error.WriteLine($"  [{err.ErrorType}] {err.Description}");
-                if (err.Path != null) Console.Error.WriteLine($"    Path: {err.Path}");
-                if (err.Part != null) Console.Error.WriteLine($"    Part: {err.Part}");
-            }
-        }
+        ReportRawMutationOutcome(req, $"raw-set applied: {action} at {xpath}", errorsBefore);
     }
 
     private void ExecuteAddPart(ResidentRequest req)
@@ -1897,23 +2047,38 @@ public class ResidentServer : IDisposable
         var type = req.GetArg("type", "");
         var errorsBefore = _handler.Validate().Select(e => e.Description).ToHashSet();
         var (relId, partPath) = _handler.AddPart(parent, type);
-        Console.WriteLine($"Created {type} part: relId={relId} path={partPath}");
+        ReportRawMutationOutcome(req, $"Created {type} part: relId={relId} path={partPath}", errorsBefore);
+    }
 
-        var errorsAfter = _handler.Validate();
-        var newErrors = errorsAfter.Where(e => !errorsBefore.Contains(e.Description)).ToList();
-        if (newErrors.Count > 0)
+    // Shared tail of raw-set / add-part. Mirrors CommandBuilder.Raw.cs so the
+    // resident and one-shot paths emit the same envelope for the same outcome:
+    // the mutation is APPLIED even when the SDK validator gains new errors
+    // (the validator is advisory — it flags element order Word itself opens
+    // fine — and raw-set is the escape hatch, so it never rolls back). The
+    // caveat rides as validation_error warnings on a success:true envelope
+    // and the request exits 2 ("applied with caveats", the unsupported_property
+    // code). Issue #374: this path used to leave stdout empty and print the
+    // report to stderr, which the dispatcher turned into success:false / exit 1
+    // — a retry signal — so callers re-issued the write and duplicated content.
+    private void ReportRawMutationOutcome(ResidentRequest req, string message, HashSet<string> errorsBefore)
+    {
+        var warnings = CommandBuilder.ReportNewErrorsAsWarnings(_handler, errorsBefore);
+        if (warnings is { Count: > 0 }) _lastRawMutationHadValidationCaveats = true;
+        if (req.Json)
         {
-            // BUG-DUMP12-01: route VALIDATION report to stderr — see ExecuteRawSet
-            // for rationale (mirrors CommandBuilder.ReportNewErrors and lets the
-            // ProcessRequest exit-code logic promote the request to exit 1).
-            Console.Error.WriteLine($"VALIDATION: {newErrors.Count} new error(s) introduced:");
-            foreach (var err in newErrors)
-            {
-                Console.Error.WriteLine($"  [{err.ErrorType}] {err.Description}");
-                if (err.Path != null) Console.Error.WriteLine($"    Path: {err.Path}");
-                if (err.Part != null) Console.Error.WriteLine($"    Part: {err.Part}");
-            }
+            // Full envelope here; nothing on stderr, or the dispatcher's
+            // BuildWarnings would merge a second copy of every line.
+            Console.WriteLine(OutputFormatter.WrapEnvelopeText(message, warnings));
+            return;
         }
+        Console.WriteLine(message);
+        if (warnings is not { Count: > 0 }) return;
+        // Text mode keeps the report on stderr (BUG-DUMP12-01: stdout would
+        // corrupt batch --json output); exit 2 comes from the flag, not from
+        // the dispatcher grepping this text.
+        Console.Error.WriteLine($"VALIDATION: {warnings.Count} new error(s) introduced:");
+        foreach (var w in warnings)
+            Console.Error.WriteLine($"  {w.Message}");
     }
 
     // R7-bt-3 / R7-bt-4: validate exit code & stream destination.
@@ -1924,6 +2089,11 @@ public class ResidentServer : IDisposable
     // to a non-zero exit code, and write the failure report to stderr —
     // mirrors the standard convention for diagnostic / lint tools.
     private int _lastValidateErrorCount;
+
+    // Set by ReportRawMutationOutcome when raw-set / add-part applied but the
+    // SDK validator gained new errors; ProcessRequest reads+clears it and maps
+    // the request to exit 2 (applied with caveats), never 1.
+    private bool _lastRawMutationHadValidationCaveats;
 
     private void ExecuteValidate()
     {
@@ -1956,7 +2126,22 @@ public class ResidentServer : IDisposable
             Console.WriteLine($"No pending changes for {Path.GetFileName(_filePath)}");
             return;
         }
+        // Clean-skip: disk already matches the in-memory tree (a prior
+        // save/autosave/each-mode flush cleared _dirty and every mutation
+        // re-latches it via PromoteToEditable). Skipping the O(n) re-serialize
+        // makes a defensive `save` before external reads effectively free.
+        // Same message and exit code as the editable no-op above so callers
+        // scripting on `save` see an unchanged success contract.
+        if (!_dirty)
+        {
+            Console.WriteLine($"No pending changes for {Path.GetFileName(_filePath)}");
+            return;
+        }
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         _handler.Save();
+        sw.Stop();
+        SetDirty(false);
+        RecordSaveDuration(sw.Elapsed);
         Console.WriteLine($"Saved {Path.GetFileName(_filePath)}");
     }
 
@@ -1972,7 +2157,11 @@ public class ResidentServer : IDisposable
     // preview.  Raw byte I/O avoids the issue.
     // On Linux/macOS, StreamReader/StreamWriter work fine and are faster.
 
-    private const int MaxLineLength = 1_048_576; // 1 MB safety limit
+    // Generous upper bound on a single pipe message (see ResidentClient for the
+    // rationale): bounds memory against a runaway/garbage stream while never
+    // silently truncating a real request, which would surface up the stack as a
+    // bogus "command not delivered".
+    private const int MaxMessageLength = 512 * 1024 * 1024; // 512 MB
 
     private static async Task<string?> ReadLineFromPipeAsync(Stream pipe, CancellationToken token)
     {
@@ -1990,22 +2179,45 @@ public class ResidentServer : IDisposable
             using var reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
             return await reader.ReadLineAsync(token);
         }
-        var buffer = new byte[1];
-        var lineBytes = new List<byte>(256);
+        // Windows: read in whole chunks until the newline terminator. The request
+        // is a single line of compact JSON (no embedded raw newlines) and nothing
+        // follows it on a one-command-per-connection pipe, so the first '\n' ends
+        // the message. The newline is located with a vectorized span scan and
+        // chunks are appended in bulk — no per-byte work. A request that fits in
+        // one read is decoded straight from the read buffer with zero intermediate
+        // allocation. There is no length cap that silently drops an over-size
+        // request; a generous ceiling only guards against a runaway stream.
+        var chunk = new byte[65536];
+        List<byte>? acc = null; // allocated only when a request spans multiple reads
         while (true)
         {
-            var bytesRead = await pipe.ReadAsync(buffer.AsMemory(0, 1), token);
-            if (bytesRead == 0) return lineBytes.Count > 0 ? Encoding.UTF8.GetString(lineBytes.ToArray()) : null;
-            if (buffer[0] == (byte)'\n')
+            var bytesRead = await pipe.ReadAsync(chunk.AsMemory(0, chunk.Length), token);
+            if (bytesRead == 0)
+                return acc is { Count: > 0 } ? DecodeLine(CollectionsMarshal.AsSpan(acc)) : null;
+
+            var span = chunk.AsSpan(0, bytesRead);
+            var nl = span.IndexOf((byte)'\n');
+            if (nl >= 0)
             {
-                if (lineBytes.Count > 0 && lineBytes[^1] == (byte)'\r')
-                    lineBytes.RemoveAt(lineBytes.Count - 1);
-                return Encoding.UTF8.GetString(lineBytes.ToArray());
+                var tail = span[..nl];
+                if (acc is null || acc.Count == 0)
+                    return DecodeLine(tail); // single-read fast path: no List, no copy
+                acc.AddRange(tail);
+                return DecodeLine(CollectionsMarshal.AsSpan(acc));
             }
-            if (lineBytes.Count >= MaxLineLength)
-                return null;
-            lineBytes.Add(buffer[0]);
+
+            acc ??= new List<byte>(bytesRead * 2);
+            acc.AddRange(span);
+            if (acc.Count > MaxMessageLength)
+                throw new IOException($"Resident pipe message exceeded {MaxMessageLength} bytes.");
         }
+    }
+
+    private static string DecodeLine(ReadOnlySpan<byte> line)
+    {
+        if (line.Length > 0 && line[^1] == (byte)'\r')
+            line = line[..^1];
+        return Encoding.UTF8.GetString(line);
     }
 
     private static async Task WriteLineToPipeAsync(Stream pipe, string line, CancellationToken token)
@@ -2048,6 +2260,7 @@ public class ResidentServer : IDisposable
         try { _mainCts.Dispose(); } catch { }
         try { _pingCts.Dispose(); } catch { }
         try { _idleCts.Dispose(); } catch { }
+        try { _autosaveCts.Dispose(); } catch { }
     }
 
     /// <summary>
@@ -2113,6 +2326,13 @@ public class ResidentServer : IDisposable
         //    disk and closes the file handle). The ping pipe is still
         //    live right now, so any TryResident caller will correctly
         //    conclude "resident still owns the file".
+        // Capture whether the backing file was already gone BEFORE the flush.
+        // The atomic writer now recreates a missing target (File.Move fallback,
+        // so a delete/rename mid-session no longer loses the edits), which means
+        // the post-dispose File.Exists check below can no longer see the
+        // vanish — the file is back. Sample it here instead so the close still
+        // reports that the file had been removed and was rebuilt.
+        bool backingMissingBeforeFlush = !File.Exists(_filePath);
         bool disposeFailed = false;
         try { _handler.Dispose(); }
         catch (Exception ex)
@@ -2120,6 +2340,10 @@ public class ResidentServer : IDisposable
             disposeFailed = true;
             LogStderr($"Warning: handler dispose error: {ex.Message}");
         }
+        // The final flush landed (or nothing was pending): the dirty marker
+        // has served its purpose. Left in place only when the flush itself
+        // failed — then the edits really may be gone.
+        if (!disposeFailed) SetDirty(false);
 
         // BUG-BT-R26-2 / BUG-R43: detect data loss. The original probe used
         // File.Exists(_filePath) post-Dispose — but on macOS, renaming the
@@ -2135,24 +2359,21 @@ public class ResidentServer : IDisposable
             _shutdownFileMissing = true;
             LogStderr($"ERROR: save failed during shutdown — data may be lost: {_filePath}");
         }
-        // BUG-INTERVIEW-EDIT-R10-B: even when Dispose succeeds, an unlinked
-        // backing file (rm/Trash, no rename target) means the bytes the SDK
-        // just wrote went to a now-orphaned inode and disappear when the FD
-        // closes. We can't reliably distinguish rename (data safe at new
-        // path) from unlink (data lost) without P/Invoke fstat — so the
-        // warning carefully lists both possibilities rather than claiming
-        // certain data loss. This preserves the false-positive fix above
-        // while still alerting the user when the file vanished from its
-        // original path. Goes to stderr only — no _shutdownFileMissing flag,
-        // so exit code stays 0 and existing rename-then-close flows are
-        // unchanged.
-        else if (!File.Exists(_filePath))
+        // BUG-INTERVIEW-EDIT-R10-B: the backing file was removed from its
+        // original path during the session (rm/Trash, or an external
+        // rename/mv). The atomic writer's move-fallback has now recreated it
+        // at that path with the in-memory edits, so the bytes are NOT lost —
+        // but the removal is still worth surfacing: the user deleted or moved
+        // the file and we brought it back, which is surprising if unannounced,
+        // and in the rename case a stale copy also exists at the new path.
+        // stderr only — no _shutdownFileMissing flag, so the exit code stays 0.
+        else if (backingMissingBeforeFlush)
         {
             _shutdownFileVanishedAfterDispose = true;
             LogStderr(
-                $"WARNING: backing file is missing at the original path: {_filePath}. " +
-                "If you renamed/moved it, your changes were saved to the new location. " +
-                "If you deleted it, your changes are lost.");
+                $"WARNING: the backing file was missing at its original path during save: {_filePath}. " +
+                "It was deleted or moved externally; your changes were rebuilt at that path. " +
+                "If you renamed/moved it, a separate copy also exists at the new location.");
         }
 
         // 5. NOW cancel ping + idle. Clients observing the ping pipe from
@@ -2174,36 +2395,6 @@ public class ResidentServer : IDisposable
         catch { }
     }
 
-    /// <summary>
-    /// BUG-R36-B7 helper. Mirror of CommandBuilder.View.ParsePptHtmlPage —
-    /// validate --page against slide count and reject silent fallbacks.
-    /// </summary>
-    private static (int? start, int? end) ResolvePptHtmlPage(
-        string? pageFilter, int? start, int? end,
-        OfficeCli.Handlers.PowerPointHandler pptHandler)
-    {
-        if (string.IsNullOrEmpty(pageFilter)) return (start, end);
-        var slideCount = pptHandler.Query("slide").Count;
-        var firstTok = pageFilter.Split(',')[0].Trim();
-        if (firstTok.Contains('-'))
-        {
-            var parts = firstTok.Split('-', 2);
-            if (!int.TryParse(parts[0], out var ps) || !int.TryParse(parts[1], out var pe))
-                throw new ArgumentException($"Invalid --page value '{pageFilter}': expected N or M-N or comma list.");
-            if (ps <= 0 || pe <= 0)
-                throw new ArgumentException($"Invalid --page value '{pageFilter}': slide number must be >= 1.");
-            if (ps > slideCount)
-                throw new ArgumentException($"--page {ps} out of range (total slides: {slideCount}).");
-            return (ps, Math.Min(pe, slideCount));
-        }
-        if (!int.TryParse(firstTok, out var p))
-            throw new ArgumentException($"Invalid --page value '{pageFilter}': expected a positive slide number.");
-        if (p <= 0)
-            throw new ArgumentException($"Invalid --page value '{pageFilter}': slide number must be >= 1.");
-        if (p > slideCount)
-            throw new ArgumentException($"--page {p} out of range (total slides: {slideCount}).");
-        return (p, p);
-    }
 }
 
 public class ResidentRequest

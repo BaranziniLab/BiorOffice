@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text.Json;
@@ -349,10 +349,7 @@ internal static class SchemaHelpLoader
     /// </summary>
     internal static string TruncateForError(string s, int maxChars)
     {
-        if (s.Length <= maxChars) return s;
-        var cut = maxChars;
-        if (cut > 0 && char.IsHighSurrogate(s[cut - 1])) cut--;
-        return s[..cut] + "…";
+        return OfficeCli.Core.DisplayText.Truncate(s, maxChars);
     }
 
     /// <summary>
@@ -684,6 +681,43 @@ internal static class SchemaHelpLoader
     }
 
     /// <summary>
+    /// Return the schema-declared property names for (format, element) that are
+    /// usable with <paramref name="verb"/> (e.g. "set"), sorted. Used to build the
+    /// dynamic "valid props: …" guidance hint so it never drifts from the schema
+    /// (which is itself kept in sync with the handler via schema-verify tooling).
+    /// Lenient on unknown format/element (returns empty).
+    /// </summary>
+    internal static IReadOnlyList<string> ListProperties(string format, string element, string verb)
+    {
+        if (string.IsNullOrEmpty(format) || string.IsNullOrEmpty(element))
+            return Array.Empty<string>();
+
+        JsonDocument doc;
+        try { doc = LoadSchema(NormalizeFormat(format), element); }
+        catch { return Array.Empty<string>(); }
+
+        using (doc)
+        {
+            if (!doc.RootElement.TryGetProperty("properties", out var propsEl)
+                || propsEl.ValueKind != JsonValueKind.Object)
+                return Array.Empty<string>();
+
+            var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var prop in propsEl.EnumerateObject())
+            {
+                // Skip read-only / computed props (effective.*, evaluated, …) — the
+                // schema marks them with the verb flag set to false.
+                if (prop.Value.ValueKind == JsonValueKind.Object
+                    && prop.Value.TryGetProperty(verb, out var verbFlag)
+                    && verbFlag.ValueKind == JsonValueKind.False)
+                    continue;
+                names.Add(prop.Name);
+            }
+            return names.ToList();
+        }
+    }
+
+    /// <summary>
     /// Phase-1 schema/handler parity helper. Given a set of keys (e.g.
     /// the <c>DocumentNode.Format</c> keys returned by a handler's Get),
     /// return those that the schema doesn't declare as valid for
@@ -744,7 +778,7 @@ internal static class SchemaHelpLoader
         int bestDist = int.MaxValue;
         foreach (var c in candidates)
         {
-            var dist = LevenshteinDistance(lower, c.ToLowerInvariant());
+            var dist = OfficeCli.Core.EditDistance.Damerau(lower, c.ToLowerInvariant());
             // Accept distance up to max(2, len/3) — same rule CommandBuilder uses.
             var maxDist = Math.Max(2, lower.Length / 3);
             if (dist <= maxDist && dist < bestDist)
@@ -755,28 +789,5 @@ internal static class SchemaHelpLoader
         }
 
         return best ?? substringHit;
-    }
-
-    private static int LevenshteinDistance(string s, string t)
-    {
-        if (s.Length == 0) return t.Length;
-        if (t.Length == 0) return s.Length;
-
-        var d = new int[s.Length + 1, t.Length + 1];
-        for (int i = 0; i <= s.Length; i++) d[i, 0] = i;
-        for (int j = 0; j <= t.Length; j++) d[0, j] = j;
-
-        for (int i = 1; i <= s.Length; i++)
-        {
-            for (int j = 1; j <= t.Length; j++)
-            {
-                int cost = s[i - 1] == t[j - 1] ? 0 : 1;
-                d[i, j] = Math.Min(
-                    Math.Min(d[i - 1, j] + 1, d[i, j - 1] + 1),
-                    d[i - 1, j - 1] + cost);
-            }
-        }
-
-        return d[s.Length, t.Length];
     }
 }

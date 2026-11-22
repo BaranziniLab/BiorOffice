@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text;
@@ -105,6 +105,8 @@ public partial class PowerPointHandler
 
         foreach (var element in shapeTree.ChildElements)
         {
+            // <p:cNvPr hidden="1"> — PowerPoint does not draw the shape (issue #466).
+            if (SlideComposition.IsHidden(element)) continue;
             switch (element)
             {
                 case Shape shape:
@@ -125,7 +127,60 @@ public partial class PowerPointHandler
                 case GroupShape grp:
                     RenderGroupSvg(sb, defs, ref defId, grp, slidePart, themeColors);
                     break;
+                default:
+                    // mc:AlternateContent (e.g. an a14 math text box) — render the
+                    // shapes inside mc:Choice/mc:Fallback instead of dropping the
+                    // whole element (#228, same drop as the HTML preview had).
+                    if (element.LocalName == "AlternateContent")
+                        RenderAltContentSvg(sb, defs, ref defId, element, slidePart, themeColors);
+                    break;
                 // TODO: Chart
+            }
+        }
+    }
+
+    // Shapes wrapped in mc:AlternateContent. Prefer mc:Choice (full-fidelity
+    // content) over mc:Fallback; route each inner element through the normal
+    // SVG dispatch. overrideOffScale carries the enclosing group's child
+    // coordinate projection (CONSISTENCY(group-child-pos)); null at slide level.
+    private void RenderAltContentSvg(StringBuilder sb, StringBuilder defs, ref int defId,
+        OpenXmlElement acElement, SlidePart slidePart, Dictionary<string, string> themeColors,
+        (long offX, long offY, double scaleX, double scaleY)? overrideOffScale = null)
+    {
+        var altChild = acElement.ChildElements.FirstOrDefault(e => e.LocalName == "Choice")
+                    ?? acElement.ChildElements.FirstOrDefault(e => e.LocalName == "Fallback");
+        if (altChild == null) return;
+        foreach (var inner in altChild.ChildElements)
+        {
+            // CONSISTENCY(mc-alt-coerce): see CoerceAltContentChild — untyped
+            // inside groups, typed at spTree level.
+            switch (CoerceAltContentChild(inner))
+            {
+                case Shape shape:
+                {
+                    (long x, long y, long cx, long cy)? pos = null;
+                    if (overrideOffScale is (var ox, var oy, var sx, var sy))
+                    {
+                        pos = CalcGroupChildPos(shape.ShapeProperties?.Transform2D, ox, oy, sx, sy);
+                        if (!pos.HasValue) break;
+                    }
+                    RenderShapeSvg(sb, defs, ref defId, shape, slidePart, themeColors, pos);
+                    break;
+                }
+                case Picture pic:
+                {
+                    (long x, long y, long cx, long cy)? pos = null;
+                    if (overrideOffScale is (var ox, var oy, var sx, var sy))
+                    {
+                        pos = CalcGroupChildPos(pic.ShapeProperties?.Transform2D, ox, oy, sx, sy);
+                        if (!pos.HasValue) break;
+                    }
+                    RenderPictureSvg(sb, defs, ref defId, pic, slidePart, themeColors, pos);
+                    break;
+                }
+                case ConnectionShape cxn:
+                    RenderConnectorSvg(sb, defs, ref defId, cxn, themeColors);
+                    break;
             }
         }
     }
@@ -146,15 +201,23 @@ public partial class PowerPointHandler
             }
         }
 
+        foreach (var key in SlideComposition.HiddenMetadataSlotKeys(slidePart))
+            slidePlaceholders.Add(key);
+
+        // CONSISTENCY(layer-paint-order): master first, layout second — SVG paints
+        // in document order, so this is what puts master decoration at the bottom
+        // of the stack, the way PowerPoint composes the slide (issue #466,
+        // symptom 3). See PowerPointHandler.HtmlPreview.cs for the HTML twin.
         var layoutPart = slidePart.SlideLayoutPart;
+        var masterPart = layoutPart?.SlideMasterPart;
+
+        if (masterPart != null && SlideComposition.ShowMasterShapes(slidePart))
+            RenderInheritedShapesSvg(sb, defs, ref defId, masterPart.SlideMaster?.CommonSlideData?.ShapeTree,
+                masterPart, slidePlaceholders, themeColors);
+
         if (layoutPart != null)
             RenderInheritedShapesSvg(sb, defs, ref defId, layoutPart.SlideLayout?.CommonSlideData?.ShapeTree,
                 layoutPart, slidePlaceholders, themeColors);
-
-        var masterPart = layoutPart?.SlideMasterPart;
-        if (masterPart != null)
-            RenderInheritedShapesSvg(sb, defs, ref defId, masterPart.SlideMaster?.CommonSlideData?.ShapeTree,
-                masterPart, slidePlaceholders, themeColors);
     }
 
     private void RenderInheritedShapesSvg(StringBuilder sb, StringBuilder defs, ref int defId,
@@ -165,6 +228,10 @@ public partial class PowerPointHandler
 
         foreach (var element in shapeTree.ChildElements)
         {
+            // CONSISTENCY(hidden-gate): a decoration marked hidden stays hidden in the
+            // composition too — <p:cNvPr hidden="1"> means the shape is not drawn,
+            // wherever it lives, so this pass must not paint it onto the slide.
+            if (SlideComposition.IsHidden(element)) continue;
             if (element is not Shape shape) continue;
 
             var ph = shape.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties
@@ -206,7 +273,7 @@ public partial class PowerPointHandler
         }
         else
         {
-            var resolved = ResolveInheritedPosition(shape, part);
+            var resolved = SlideComposition.ResolveInheritedPosition(shape, part);
             if (resolved == null)
             {
                 if (string.IsNullOrWhiteSpace(GetShapeText(shape))) return;
@@ -440,6 +507,11 @@ public partial class PowerPointHandler
             double tIns = EmuToPx(bodyPr?.TopInset?.Value ?? 45720);
             double rIns = EmuToPx(bodyPr?.RightInset?.Value ?? 91440);
             double bIns = EmuToPx(bodyPr?.BottomInset?.Value ?? 45720);
+            // Same preset text rectangle as the HTML preview (see PresetTextRectInsets).
+            if (PresetTextRectInsets(presetGeom, w, h) is { } textRect)
+            {
+                lIns += textRect.L; tIns += textRect.T; rIns += textRect.R; bIns += textRect.B;
+            }
 
             var valign = "top";
             if (bodyPr?.Anchor?.HasValue == true)
@@ -590,10 +662,13 @@ public partial class PowerPointHandler
                 };
             }
 
-            // Line spacing
-            double lineHeight = 1.0; // PowerPoint default is single spacing
-            var lsPct = pProps?.GetFirstChild<Drawing.LineSpacing>()?.GetFirstChild<Drawing.SpacingPercent>()?.Val?.Value;
-            if (lsPct.HasValue) lineHeight = lsPct.Value / 100000.0;
+            // Line spacing. Issue #236 (same defect as the HTML preview):
+            // PowerPoint single/percent spacing is relative to the font's line
+            // pitch (~1.2× Latin, ~1.32× CJK), not 1.0× the font size.
+            double svgPitch = SingleSpacingPitch(rp);
+            double lineHeight = svgPitch; // PowerPoint default is single spacing
+            var lsPct = pProps?.GetFirstChild<Drawing.LineSpacing>()?.GetFirstChild<Drawing.SpacingPercent>().PercentVal();
+            if (lsPct.HasValue) lineHeight = lsPct.Value / 100000.0 * svgPitch;
             var lsPts = pProps?.GetFirstChild<Drawing.LineSpacing>()?.GetFirstChild<Drawing.SpacingPoints>()?.Val?.Value;
             if (lsPts.HasValue) lineHeight = lsPts.Value / 100.0 / fontSizePt; // convert pt spacing to ratio
 
@@ -830,12 +905,29 @@ public partial class PowerPointHandler
         (long x, long y, long cx, long cy)? overridePos = null)
     {
         var xfrm = pic.ShapeProperties?.Transform2D;
-        if (xfrm?.Offset == null || xfrm?.Extents == null) return;
+        // Same frame rule as the HTML renderer: a picture filled into a picture
+        // placeholder carries <p:ph> and an empty spPr, so its frame comes from
+        // the layout/master slot via SlideComposition.
+        var pos = overridePos;
+        if (pos == null)
+        {
+            if (xfrm?.Offset != null && xfrm.Extents != null)
+                pos = (xfrm.Offset.X?.Value ?? 0, xfrm.Offset.Y?.Value ?? 0,
+                    xfrm.Extents.Cx?.Value ?? 0, xfrm.Extents.Cy?.Value ?? 0);
+            else
+            {
+                var picPh = pic.NonVisualPictureProperties?.ApplicationNonVisualDrawingProperties
+                    ?.GetFirstChild<PlaceholderShape>();
+                var inherited = SlideComposition.ResolveInheritedFrame(picPh, slidePart);
+                if (inherited != null) pos = (inherited.X, inherited.Y, inherited.Cx, inherited.Cy);
+            }
+        }
+        if (pos == null) return;
 
-        double px = EmuToPx(overridePos?.x ?? xfrm.Offset.X?.Value ?? 0);
-        double py = EmuToPx(overridePos?.y ?? xfrm.Offset.Y?.Value ?? 0);
-        double pw = EmuToPx(overridePos?.cx ?? xfrm.Extents.Cx?.Value ?? 0);
-        double ph = EmuToPx(overridePos?.cy ?? xfrm.Extents.Cy?.Value ?? 0);
+        double px = EmuToPx(pos.Value.x);
+        double py = EmuToPx(pos.Value.y);
+        double pw = EmuToPx(pos.Value.cx);
+        double ph = EmuToPx(pos.Value.cy);
         if (pw <= 0 || ph <= 0) return;
 
         // Extract image
@@ -860,7 +952,7 @@ public partial class PowerPointHandler
 
         // Transform
         var transforms = new List<string> { $"translate({px:0.##},{py:0.##})" };
-        if (xfrm.Rotation != null && xfrm.Rotation.Value != 0)
+        if (xfrm?.Rotation != null && xfrm.Rotation.Value != 0)
             transforms.Add($"rotate({xfrm.Rotation.Value / 60000.0:0.##},{pw / 2:0.##},{ph / 2:0.##})");
 
         // Clip for crop
@@ -912,6 +1004,8 @@ public partial class PowerPointHandler
 
         foreach (var child in grp.ChildElements)
         {
+            // <p:cNvPr hidden="1"> — a hidden member stays hidden inside its group.
+            if (SlideComposition.IsHidden(child)) continue;
             switch (child)
             {
                 case Shape shape:
@@ -930,6 +1024,12 @@ public partial class PowerPointHandler
                 }
                 case ConnectionShape cxn:
                     RenderConnectorSvg(sb, defs, ref defId, cxn, themeColors);
+                    break;
+                default:
+                    // mc:AlternateContent inside a group — see slide-level branch (#228).
+                    if (child.LocalName == "AlternateContent")
+                        RenderAltContentSvg(sb, defs, ref defId, child, slidePart, themeColors,
+                            (offX, offY, scaleX, scaleY));
                     break;
             }
         }
@@ -1186,6 +1286,26 @@ public partial class PowerPointHandler
 
             var pProps = para.ParagraphProperties;
 
+            // Issue #236 (same defect as the HTML preview): the paragraph div
+            // owns line-height, so give it a font-size matching its tallest run
+            // — otherwise the CSS strut resolves against the inherited root
+            // size and small-text line boxes balloon to the root font size.
+            int? foDefaultFontSize = null;
+            if (placeholderShape != null && placeholderPart != null)
+            {
+                int level = para.ParagraphProperties?.Level?.Value ?? 0;
+                foDefaultFontSize = ResolvePlaceholderFontSize(placeholderShape, placeholderPart, level);
+            }
+            int foMaxFontHundredths = 0;
+            foreach (var r0 in para.Elements<Drawing.Run>())
+            {
+                int sz = r0.RunProperties?.FontSize?.Value ?? foDefaultFontSize ?? 1800;
+                if (sz > foMaxFontHundredths) foMaxFontHundredths = sz;
+            }
+            if (foMaxFontHundredths == 0) foMaxFontHundredths = foDefaultFontSize ?? 1800;
+            paraStyles.Add($"font-size:{foMaxFontHundredths / 100.0:0.##}pt");
+            double foPitch = SingleSpacingPitch(para.Elements<Drawing.Run>().FirstOrDefault()?.RunProperties);
+
             // Alignment
             if (pProps?.Alignment?.HasValue == true)
             {
@@ -1206,11 +1326,13 @@ public partial class PowerPointHandler
             var saPts = pProps?.GetFirstChild<Drawing.SpaceAfter>()?.GetFirstChild<Drawing.SpacingPoints>()?.Val?.Value;
             if (saPts.HasValue) paraStyles.Add($"margin-bottom:{saPts.Value / 100.0:0.##}pt");
 
-            // Line spacing
-            var lsPct = pProps?.GetFirstChild<Drawing.LineSpacing>()?.GetFirstChild<Drawing.SpacingPercent>()?.Val?.Value;
-            if (lsPct.HasValue) paraStyles.Add($"line-height:{lsPct.Value / 100000.0:0.##}");
+            // Line spacing — unitless multipliers scale by the single-spacing
+            // pitch (issue #236); fixed-pt stays absolute.
+            var lsPct = pProps?.GetFirstChild<Drawing.LineSpacing>()?.GetFirstChild<Drawing.SpacingPercent>().PercentVal();
+            if (lsPct.HasValue) paraStyles.Add($"line-height:{lsPct.Value / 100000.0 * foPitch:0.##}");
             var lsPts = pProps?.GetFirstChild<Drawing.LineSpacing>()?.GetFirstChild<Drawing.SpacingPoints>()?.Val?.Value;
             if (lsPts.HasValue) paraStyles.Add($"line-height:{lsPts.Value / 100.0:0.##}pt");
+            else if (!lsPct.HasValue) paraStyles.Add($"line-height:{foPitch:0.##}");
 
             // Indent
             if (pProps?.Indent?.HasValue == true)
@@ -1361,6 +1483,9 @@ public partial class PowerPointHandler
     /// </summary>
     private static string? GetPresetPolygonPoints(string preset, double w, double h, Drawing.PresetGeometry? presetGeom = null)
     {
+        var callout = WedgeCalloutOutline(preset, w, h, presetGeom);
+        if (callout != null)
+            return string.Join(" ", callout.Select(p => $"{p.X:0.##},{p.Y:0.##}"));
         return preset switch
         {
             // Triangles
@@ -1371,12 +1496,12 @@ public partial class PowerPointHandler
             "diamond" => $"{w / 2:0.##},0 {w:0.##},{h / 2:0.##} {w / 2:0.##},{h:0.##} 0,{h / 2:0.##}",
 
             // Parallelogram
-            "parallelogram" => $"{w * 0.25:0.##},0 {w:0.##},0 {w * 0.75:0.##},{h:0.##} 0,{h:0.##}",
-            "trapezoid" => $"{w * 0.2:0.##},0 {w * 0.8:0.##},0 {w:0.##},{h:0.##} 0,{h:0.##}",
+            "parallelogram" => ShortSideInset(presetGeom, 25000, 1.0, w, h) is var pa ? $"{pa:0.##},0 {w:0.##},0 {w - pa:0.##},{h:0.##} 0,{h:0.##}" : null,
+            "trapezoid" => ShortSideInset(presetGeom, 25000, 0.5, w, h) is var ta ? $"{ta:0.##},0 {w - ta:0.##},0 {w:0.##},{h:0.##} 0,{h:0.##}" : null,
 
             // Pentagon, Hexagon, etc.
             "pentagon" => BuildRegularPolygon(5, w, h),
-            "hexagon" => BuildRegularPolygon(6, w, h),
+            "hexagon" => ShortSideInset(presetGeom, 25000, 0.5, w, h) is var ha ? $"{ha:0.##},0 {w - ha:0.##},0 {w:0.##},{h / 2:0.##} {w - ha:0.##},{h:0.##} {ha:0.##},{h:0.##} 0,{h / 2:0.##}" : null,
             "heptagon" => BuildRegularPolygon(7, w, h),
             "octagon" => BuildRegularPolygon(8, w, h),
             "decagon" => BuildRegularPolygon(10, w, h),
@@ -1399,8 +1524,9 @@ public partial class PowerPointHandler
             "downArrow" => $"{w * 0.25:0.##},0 {w * 0.75:0.##},0 {w * 0.75:0.##},{h * 0.7:0.##} {w:0.##},{h * 0.7:0.##} {w / 2:0.##},{h:0.##} 0,{h * 0.7:0.##} {w * 0.25:0.##},{h * 0.7:0.##}",
 
             // Chevron
-            "chevron" => $"0,0 {w * 0.8:0.##},0 {w:0.##},{h / 2:0.##} {w * 0.8:0.##},{h:0.##} 0,{h:0.##} {w * 0.2:0.##},{h / 2:0.##}",
-            "homePlate" => $"0,0 {w * 0.85:0.##},0 {w:0.##},{h / 2:0.##} {w * 0.85:0.##},{h:0.##} 0,{h:0.##}",
+            "chevron" => ShortSideInset(presetGeom, 50000, 1.0, w, h) is var ca ? $"0,0 {w - ca:0.##},0 {w:0.##},{h / 2:0.##} {w - ca:0.##},{h:0.##} 0,{h:0.##} {ca:0.##},{h / 2:0.##}" : null,
+            // adj = point depth fraction of width (default 25000 = 25%); body = (1-adj)*w.
+            "homePlate" => ShortSideInset(presetGeom, 50000, 1.0, w, h) is var hp ? $"0,0 {w - hp:0.##},0 {w:0.##},{h / 2:0.##} {w - hp:0.##},{h:0.##} 0,{h:0.##}" : null,
 
             // Cross / Plus
             "plus" or "cross" => $"{w * 0.33:0.##},0 {w * 0.67:0.##},0 {w * 0.67:0.##},{h * 0.33:0.##} {w:0.##},{h * 0.33:0.##} {w:0.##},{h * 0.67:0.##} {w * 0.67:0.##},{h * 0.67:0.##} {w * 0.67:0.##},{h:0.##} {w * 0.33:0.##},{h:0.##} {w * 0.33:0.##},{h * 0.67:0.##} 0,{h * 0.67:0.##} 0,{h * 0.33:0.##} {w * 0.33:0.##},{h * 0.33:0.##}",
@@ -1449,9 +1575,6 @@ public partial class PowerPointHandler
             "cloud" or "cloudCallout" => BuildCloudPath(w, h),
 
             // Callout shapes with tail
-            "wedgeRectCallout" => $"0,0 {w:0.##},0 {w:0.##},{h * 0.75:0.##} {w * 0.55:0.##},{h * 0.75:0.##} {w * 0.35:0.##},{h:0.##} {w * 0.4:0.##},{h * 0.75:0.##} 0,{h * 0.75:0.##}",
-            "wedgeRoundRectCallout" => $"{w * 0.08:0.##},0 {w * 0.92:0.##},0 {w:0.##},{h * 0.08:0.##} {w:0.##},{h * 0.67:0.##} {w * 0.92:0.##},{h * 0.75:0.##} {w * 0.55:0.##},{h * 0.75:0.##} {w * 0.35:0.##},{h:0.##} {w * 0.4:0.##},{h * 0.75:0.##} {w * 0.08:0.##},{h * 0.75:0.##} 0,{h * 0.67:0.##} 0,{h * 0.08:0.##}",
-            "wedgeEllipseCallout" => BuildEllipseCalloutPath(w, h),
 
             _ => null
         };
@@ -1595,29 +1718,6 @@ public partial class PowerPointHandler
         return string.Join(" ", points);
     }
 
-    private static string BuildEllipseCalloutPath(double w, double h)
-    {
-        var points = new List<string>();
-        // Main ellipse (75% height)
-        int n = 24;
-        double eh = h * 0.75;
-        for (int i = 0; i <= n; i++)
-        {
-            var angle = 2 * Math.PI * i / n;
-            // Insert tail at bottom (~6 o'clock position)
-            if (i == n * 3 / 8) // ~135 degrees
-            {
-                points.Add($"{w * 0.55:0.##},{eh / 2 + eh / 2 * Math.Sin(angle):0.##}");
-                points.Add($"{w * 0.35:0.##},{h:0.##}"); // tail tip
-                points.Add($"{w * 0.4:0.##},{eh / 2 + eh / 2 * Math.Sin(angle):0.##}");
-            }
-            var px = w / 2 + w / 2 * Math.Cos(angle);
-            var py = eh / 2 + eh / 2 * Math.Sin(angle);
-            points.Add($"{px:0.##},{py:0.##}");
-        }
-        return string.Join(" ", points);
-    }
-
     private static string BuildCloudPath(double w, double h)
     {
         // Cloud shape approximated with overlapping circles as polygon
@@ -1735,7 +1835,8 @@ public partial class PowerPointHandler
         var shadow = effectList.GetFirstChild<Drawing.OuterShadow>();
         if (shadow == null) return null;
 
-        var alpha = shadow.Descendants<Drawing.Alpha>().FirstOrDefault()?.Val?.Value ?? 50000;
+        // Absent <a:alpha> => fully opaque (OOXML default), matching PowerPoint.
+        var alpha = shadow.Descendants<Drawing.Alpha>().FirstOrDefault()?.Val?.Value ?? 100000;
         var opacity = alpha / 100000.0;
 
         var rgb = shadow.GetFirstChild<Drawing.RgbColorModelHex>()?.Val?.Value;
@@ -2020,6 +2121,28 @@ public partial class PowerPointHandler
             }
         }
     }
+
+    /// <summary>
+    /// PowerPoint single-spacing line pitch for a resolved typeface: the bare
+    /// ascent+descent(+lineGap) ratio (~1.2× Latin faces, ~1.32× CJK faces
+    /// like Microsoft YaHei — issue #236). Unresolvable/unlocatable fonts fall
+    /// back to the 1.2 Latin norm (GetPitchRatio returns 1.0 on failure, which
+    /// is never a real line pitch).
+    /// </summary>
+    internal static double SingleSpacingPitch(string? typeface)
+    {
+        if (typeface != null && !typeface.StartsWith("+", StringComparison.Ordinal))
+        {
+            var r = FontMetricsReader.GetPitchRatio(typeface);
+            if (r > 1.0) return r;
+        }
+        return 1.2;
+    }
+
+    /// <summary>Pitch from a run's explicit latin/ea typeface (theme tokens fall back to 1.2).</summary>
+    internal static double SingleSpacingPitch(Drawing.RunProperties? rp)
+        => SingleSpacingPitch(rp?.GetFirstChild<Drawing.LatinFont>()?.Typeface?.Value
+            ?? rp?.GetFirstChild<Drawing.EastAsianFont>()?.Typeface?.Value);
 
     private static string SvgEncode(string text)
     {

@@ -19,13 +19,18 @@ after bumping the pinned OfficeCLI engine.
       `src/bioroffice/cli.py` match `extension/bin/SHA256SUMS`
 - [ ] Bundled binary checksum verifies:
       `cd extension/bin && shasum -a 256 -c <(grep mac-arm64 SHA256SUMS)`
-- [ ] Bundled binary runs: `OFFICECLI_SKIP_UPDATE=1 extension/bin/officecli-mac-arm64 --version`
+- [ ] Bundled binary runs, with a throwaway home so OfficeCLI cannot touch your own:
+      `HOME=$(mktemp -d) OFFICECLI_SKIP_UPDATE=1 extension/bin/officecli-mac-arm64 --version`
+      (without `OFFICECLI_SKIP_UPDATE=1` any officecli command line rewrites the
+      officecli skill files it finds installed for other agents in the home folder)
 - [ ] Each `skills/<slug>/SKILL.md` starts with `---` YAML frontmatter
       containing single-line `name:` and `description:`
 - [ ] `scripts/build_brxt.sh` succeeds and prints `BRXT structure OK`
 - [ ] The `.brxt` zip has `manifest.json`, `README.md`, `pyproject.toml` at
       the archive **root** and a `src/` directory (BioRouter rejects it otherwise)
 - [ ] `.venv/`, `__pycache__/`, `uv.lock`, `.DS_Store` are **not** in the zip
+- [ ] `LICENSE`, `NOTICE` and `licenses/OfficeCLI/{LICENSE,NOTICE,THIRD-PARTY-NOTICES.txt}`
+      **are** in the zip (`unzip -l dist/bioroffice.brxt`)
 - [ ] Bundle size is sane (~11–12 MB compressed)
 
 ## 2. Install simulation (before touching a real BioRouter)
@@ -43,8 +48,10 @@ after bumping the pinned OfficeCLI engine.
         pinned version
   - [ ] `tools/list` returns the `officecli` tool
   - [ ] A `tools/call` `create` writes a real file
-- [ ] Functional suite passes (24 checks):
+- [ ] Functional suite passes (27 checks):
       `python3 scripts/functional_test.py <temp-dir>`
+- [ ] Every bundled skill example runs:
+      `python3 scripts/check_skill_examples.py <temp-dir>`
 
 ## 3. Real BioRouter installation (GUI + state)
 
@@ -53,8 +60,8 @@ after bumping the pinned OfficeCLI engine.
       (`ENABLE_PLAYWRIGHT=true`, CDP port; or `just dev-ui-playwright`)
 - [ ] Extensions tab → **Add Extension** opens the .brxt modal
 - [ ] Selecting `bioroffice.brxt` shows the manifest preview card
-      (BiorOffice, 1.0.0) and **Skills included** listing all 4 skills
-- [ ] Configure step shows the two **optional** env vars; **Install
+      (BiorOffice, 1.1.0) and **Skills included** listing all 4 skills
+- [ ] Configure step shows the one **optional** env var; **Install
       Extension** is enabled without entering anything
 - [ ] Install completes: modal closes, toast "Extension installed and enabled",
       no error banner
@@ -100,8 +107,26 @@ after bumping the pinned OfficeCLI engine.
 
 | Checklist | Automated by |
 | --- | --- |
-| 1 + 2 | `scripts/build_brxt.sh` (structure) + `scripts/functional_test.py` (24 checks: dynamic skills, PPTX, DOCX, XLSX with formula readback, OpenXML validation) |
+| 1 + 2 | `scripts/build_brxt.sh` (structure, versions, pins, notices) + `scripts/functional_test.py` (27 checks: tool surface, dynamic skills, PPTX, DOCX, XLSX with formula readback, OpenXML validation, no `~/.officecli` state) + `scripts/check_skill_examples.py` (every skill example) |
 | 3 + 4 | `e2e/bioroffice-install.spec.ts` (Playwright, 9 tests: GUI install, disk/config assertions, skills tab, live agent chat creating a .pptx) |
+
+## Verification record — v1.1.0 (2026-11-22)
+
+Run against the bundle built from this tree (OfficeCLI v1.0.163), each with a
+throwaway `HOME` and `BIOROUTER_PATH_ROOT`:
+
+- `build_brxt.sh` OK (versions agree, the bundled binary matches its pin, the
+  five notice files are in `unzip -l`).
+- `functional_test.py`: **27/27 checks passed**, and the engine wrote no
+  `~/.officecli` state.
+- `check_skill_examples.py`: **63 examples, 0 failed**; the one screenshot
+  example is skipped on a machine with no headless browser.
+- Live Biorouter run (CLI install into a fresh profile, Versa gpt-5.5,
+  autonomous mode): the model loaded the `word` skill, created, batched, saved
+  and read back a .docx; the file holds a `Heading1` paragraph and the body text.
+- Redirect check before the `manifest.repository` change:
+  `gh api repos/Broccolito/BiorOffice/releases/latest` answers with the
+  BaranziniLab release (HTTP 301 to `repositories/1264708040`, then 200).
 
 ## Verification record — v1.0.0 (2026-06-09)
 
@@ -127,7 +152,8 @@ All four checklists were executed against BioRouter dev (v1.80.1, macOS arm64):
   verification.
 - BioRouter's zip extraction does not preserve the executable bit — the
   launcher restores it on every start (also covers manual unzips).
-- `OFFICECLI_SKIP_UPDATE=1` (manifest default) keeps the engine pinned;
-  set it to `0` in extension settings to allow self-update.
+- The launcher always sets `OFFICECLI_SKIP_UPDATE=1` and
+  `OFFICECLI_NO_AUTO_INSTALL=1`: the engine is pinned and never updates or
+  installs itself.
 - `view screenshot` requires a headless browser on the host (Playwright /
   Chrome / Firefox); `view html` has no such dependency.

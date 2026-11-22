@@ -2,6 +2,7 @@
   "$schema": "../_schema.json",
   "format": "docx",
   "element": "picture",
+  "elementAliases": ["image", "img"],
   "parent": "paragraph",
   "operations": {
     "add": true,
@@ -22,6 +23,18 @@
     "_shared/picture.docx-xlsx"
   ],
   "properties": {
+    "decorative": {
+      "type": "bool",
+      "description": "Mark the picture as decorative for accessibility. Stored as an adec:decorative extension under <wp:docPr> (uri {C183D7F6-DF14-4A22-8298-3B9A5F5C6C3B}). Screen readers skip decorative images; Word treats their alt text as absent.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop decorative=true"
+      ],
+      "readback": "true (only when the decorative ext is present)",
+      "enforcement": "report"
+    },
     "crop": {
       "type": "string",
       "description": "Crop rectangle in percent (0-100), 1 or 4 comma-separated values (left,top,right,bottom). Stored as <a:srcRect> inside <a:blipFill> (1000ths-of-a-percent). Get emits the canonical 4-value form (e.g. 12,6,18,9); the per-side keys (cropLeft/cropTop/cropRight/cropBottom) are accepted on add/set only.",
@@ -136,7 +149,7 @@
       "add": true,
       "set": true,
       "get": true,
-      "description": "absolute horizontal anchor position in cm (positionH/posOffset).",
+      "description": "absolute horizontal anchor position (positionH/posOffset). Always pass a unit (cm/in/pt) — a bare number is interpreted as raw EMU (914400 per inch), so hPosition=3 is a 3-EMU offset.",
       "examples": [
         "--prop hPosition=3cm"
       ],
@@ -148,7 +161,7 @@
       "add": true,
       "set": true,
       "get": true,
-      "description": "absolute vertical anchor position in cm (positionV/posOffset).",
+      "description": "absolute vertical anchor position (positionV/posOffset). Always pass a unit (cm/in/pt) — a bare number is interpreted as raw EMU (914400 per inch), so vPosition=4 is a 4-EMU offset.",
       "examples": [
         "--prop vPosition=4cm"
       ],
@@ -197,32 +210,44 @@
       "readback": "OOXML positionV/align keyword",
       "enforcement": "report"
     },
+    "link": {
+      "type": "string",
+      "add": true,
+      "set": false,
+      "get": true,
+      "description": "click-hyperlink target for the image, making it clickable (<a:hlinkClick> on pic:cNvPr). An absolute URL or relative target round-trips as a TargetMode=External relationship; a '#anchor' or bare bookmark name round-trips as an internal anchor.",
+      "examples": [
+        "--prop src=logo.png --prop link=https://example.com"
+      ],
+      "readback": "resolved external URL, or internal anchor name",
+      "enforcement": "report"
+    },
     "width": {
       "type": "length",
-      "description": "width — cm length (extent.Cy/Cx in EMU formatted to cm).",
+      "description": "width (extent.Cx). Always pass a unit (cm/in/pt) — a bare number is interpreted as raw EMU (914400 per inch), so width=5 renders an effectively invisible 5-EMU image.",
       "aliases": ["w"],
       "add": true,
       "set": true,
       "get": true,
       "examples": [
-        "--prop width=5",
+        "--prop width=5cm",
         "--prop width=3in",
-        "--prop w=3in"
+        "--prop w=120pt"
       ],
       "readback": "length string",
       "enforcement": "report"
     },
     "height": {
       "type": "length",
-      "description": "height — cm length (extent.Cy/Cx in EMU formatted to cm).",
+      "description": "height (extent.Cy). Always pass a unit (cm/in/pt) — a bare number is interpreted as raw EMU (914400 per inch), so height=5 renders an effectively invisible 5-EMU image.",
       "aliases": ["h"],
       "add": true,
       "set": true,
       "get": true,
       "examples": [
-        "--prop height=5",
+        "--prop height=4cm",
         "--prop height=2in",
-        "--prop h=2in"
+        "--prop h=90pt"
       ],
       "readback": "length string",
       "enforcement": "report"

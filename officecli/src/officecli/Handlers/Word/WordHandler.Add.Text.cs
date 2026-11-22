@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using DocumentFormat.OpenXml;
@@ -12,6 +12,37 @@ public partial class WordHandler
 {
     private string AddParagraph(OpenXmlElement parent, string parentPath, int? index, Dictionary<string, string> properties)
     {
+        // NEWLINE-SEMANTICS-V2: at this block-level surface '\n' is a
+        // PARAGRAPH boundary (matching pptx and the Google Docs API); the
+        // soft line break <w:br/> is written as '\v'. A text containing
+        // '\n' therefore creates one paragraph per line, every line
+        // inheriting the same style/format props — Word's Enter key, N
+        // times. The properties dictionary is mutated in place per line and
+        // restored afterwards (never copied) so TrackingPropertyDictionary
+        // keeps recording handler reads for unsupported_property detection.
+        if (properties.TryGetValue("text", out var rawParaText) && rawParaText != null)
+        {
+            var normalized = rawParaText.Replace("\r\n", "\n").Replace("\r", "\n");
+            if (normalized.IndexOf('\n') >= 0)
+            {
+                var lines = normalized.Split('\n');
+                string firstPath = "";
+                try
+                {
+                    for (int li = 0; li < lines.Length; li++)
+                    {
+                        properties["text"] = lines[li];
+                        var p = AddParagraph(parent, parentPath, index.HasValue ? index + li : null, properties);
+                        if (li == 0) firstPath = p;
+                    }
+                }
+                finally
+                {
+                    properties["text"] = rawParaText;
+                }
+                return firstPath;
+            }
+        }
         // See RejectBareRevisionKey: the bare `revision=` literal was retired
         // when creation/action split into revision.type / revision.action.
         RejectBareRevisionKey(properties);
@@ -32,8 +63,13 @@ public partial class WordHandler
             // CONSISTENCY(style-warn): mirror SetParagraph (Set.cs:642) —
             // warn (advisory, non-fatal) when the style id is not defined
             // in the styles part; still store the ref (lenient-input).
-            if (!StyleIdExists(style))
-                LastAddWarnings.Add($"style '{style}' not found in styles part — will be referenced as-is");
+            // A built-in id (Heading1, Title, …) that the part does not define
+            // yet is materialized with Word's own definition — a dangling
+            // reference would be body text to Word (issue #407).
+            if (TryMaterializeBuiltInStyle(style))
+                LastAddWarnings.Add($"style '{style}' was not defined in the styles part; added Word's built-in definition ('{BuiltInStyleName(style)}')");
+            else if (!StyleIdExists(style))
+                LastAddWarnings.Add(StyleNotFoundWarning(style));
             pProps.ParagraphStyleId = new ParagraphStyleId { Val = style };
         }
         else if (properties.TryGetValue("styleName", out var styleName)
@@ -57,13 +93,65 @@ public partial class WordHandler
                 LastAddWarnings.Add($"styleName '{styleName}' not found in styles part and contains spaces — skipped (OOXML styleId disallows spaces)");
             }
         }
-        if (properties.TryGetValue("align", out var alignment) || properties.TryGetValue("alignment", out alignment))
+        if (properties.TryGetValue("align", out var alignment) || properties.TryGetValue("alignment", out alignment) || properties.TryGetValue("jc", out alignment))
             pProps.Justification = new Justification { Val = ParseJustification(alignment) };
+        // textAlignment (ST_TextAlignment) is the vertical baseline alignment.
+        // Curate here so invalid values like "justified" throw upfront rather
+        // than slipping through TypedAttributeFallback as schema-invalid XML.
+        // Mirrors the Set case (Set.cs:1110).
+        if (properties.TryGetValue("textAlignment", out var txtAlign)
+            || properties.TryGetValue("textalignment", out txtAlign))
+        {
+            pProps.TextAlignment = new TextAlignment
+            {
+                Val = txtAlign.ToLowerInvariant() switch
+                {
+                    "auto"     => VerticalTextAlignmentValues.Auto,
+                    "top"      => VerticalTextAlignmentValues.Top,
+                    "center"   => VerticalTextAlignmentValues.Center,
+                    "baseline" => VerticalTextAlignmentValues.Baseline,
+                    "bottom"   => VerticalTextAlignmentValues.Bottom,
+                    _ => throw new ArgumentException($"Invalid 'textAlignment' value: '{txtAlign}'. Valid: auto, top, center, baseline, bottom."),
+                },
+            };
+        }
+        // textboxTightWrap (ST_TextboxTightWrap): controls how text wraps
+        // around the floating textbox. Curate so invalid input throws
+        // upfront (the generic TypedAttributeFallback would silently store
+        // a bogus string as an extension attribute).
+        if (properties.TryGetValue("textboxTightWrap", out var tbtw)
+            || properties.TryGetValue("textboxtightwrap", out tbtw))
+        {
+            pProps.TextBoxTightWrap = new TextBoxTightWrap
+            {
+                Val = tbtw.ToLowerInvariant() switch
+                {
+                    "none"             => TextBoxTightWrapValues.None,
+                    "alllines"         => TextBoxTightWrapValues.AllLines,
+                    "firstandlastline" => TextBoxTightWrapValues.FirstAndLastLine,
+                    "firstlineonly"    => TextBoxTightWrapValues.FirstLineOnly,
+                    "lastlineonly"     => TextBoxTightWrapValues.LastLineOnly,
+                    _ => throw new ArgumentException($"Invalid 'textboxTightWrap' value: '{tbtw}'. Valid: none, allLines, firstAndLastLine, firstLineOnly, lastLineOnly."),
+                },
+            };
+        }
         // Reading direction (Arabic / Hebrew). 'rtl' enables <w:bidi/> AND
         // writes <w:rtl/> on the paragraph mark (so any later runs added
         // via Set inherit the run-level direction without a separate flag).
         // CONSISTENCY(rtl-cascade): mirrors SetElementParagraph — direction
         // is a paragraph-scope shorthand for "this paragraph is fully RTL".
+        // BUG-DUMP-MARKRPR-RTL-OVERSTAMP: when the dump forwards the whole ¶-mark
+        // <w:rPr> verbatim (markRPr.xml), that subtree is the authoritative mark —
+        // it already carries the source's exact mark-rtl state (present or absent).
+        // The direction=rtl / rtl=true convenience cascade below must NOT also
+        // inject <w:rtl/> into the mark, or a bidi paragraph whose source mark had
+        // no <w:rtl/> (only <w:lang w:bidi=…/>) gains a spurious mark rtl that
+        // changes the empty paragraph's line metrics and reflows the page. pPr
+        // <w:bidi/> is still set (it is the paragraph direction, separate from the
+        // mark and not carried in markRPr.xml). Mirrors the markRPrVerbatimApplied
+        // guard on the dotted markRPr.* keys further down.
+        bool hasVerbatimMarkRPr = properties.ContainsKey("markRPr.xml")
+            || properties.ContainsKey("markrpr.xml");
         bool? paraRtl = null;
         if (properties.TryGetValue("direction", out var dirRaw)
             || properties.TryGetValue("dir", out dirRaw)
@@ -72,9 +160,18 @@ public partial class WordHandler
             paraRtl = ParseDirectionRtl(dirRaw);
             if (paraRtl.Value)
             {
+                // direction/dir/bidi sets ONLY the paragraph-direction flag
+                // (pPr <w:bidi/>) — it must NOT inject <w:rtl/> into the ¶-mark
+                // rPr. The mark glyph's rtl is an independent property: a bidi
+                // paragraph whose source mark legitimately lacks <w:rtl/> (only
+                // <w:lang w:bidi=…/>) otherwise gained a spurious mark rtl on
+                // dump→batch replay, changing the empty paragraph's line metrics
+                // and reflowing the page below it. The dump always carries the
+                // mark's true rtl state explicitly (a dotted markRPr.rtl key or
+                // the verbatim markRPr.xml subtree), so the mark round-trips
+                // faithfully without this coupling. `rtl=true` below stays the
+                // explicit "make the mark rtl too" request.
                 pProps.BiDi = new BiDi();
-                var markRPr = pProps.ParagraphMarkRunProperties ?? pProps.AppendChild(new ParagraphMarkRunProperties());
-                ApplyRunFormatting(markRPr, "rtl", "true");
             }
             else
             {
@@ -109,8 +206,11 @@ public partial class WordHandler
         {
             paraRtl = true;
             pProps.BiDi = new BiDi();
-            var markRPr = pProps.ParagraphMarkRunProperties ?? pProps.AppendChild(new ParagraphMarkRunProperties());
-            ApplyRunFormatting(markRPr, "rtl", "true");
+            if (!hasVerbatimMarkRPr)
+            {
+                var markRPr = pProps.ParagraphMarkRunProperties ?? pProps.AppendChild(new ParagraphMarkRunProperties());
+                ApplyRunFormatting(markRPr, "rtl", "true");
+            }
         }
         // Complex-script run flags (bCs/iCs/szCs) hoisted above the text
         // block so an `add p --prop bold.cs=true` without explicit text
@@ -146,10 +246,11 @@ public partial class WordHandler
         // re-emerge (e.g. `style=TOC2 size=11pt` → 12pt because TOC2's
         // base size is 12pt). Mirrors the size.cs/italic.cs/bold.cs hoist
         // above. Only applied when there is no text run carrier.
-        // BUG-DUMP-R27-1: when a no-text paragraph's shd is hoisted to the
-        // mark rPr, this flag suppresses the pPr-level <w:shd> handler below
-        // so a paragraph-mark shading is not also stamped as whole-line
-        // background shading (different semantics).
+        // BUG-DUMP-R44-3: the plain `shading`/`shd` key is always a
+        // paragraph-level pPr/shd (whole-line banner) — never hoisted to the
+        // ¶-mark rPr (that's what the explicit `markRPr.shading` key is for).
+        // This flag therefore stays false; kept only so the pPr-level shading
+        // guard below reads as an intentional "not consumed by a mark hoist".
         bool shadingHoistedToMarkRPr = false;
         if (!properties.ContainsKey("text"))
         {
@@ -193,25 +294,20 @@ public partial class WordHandler
                 ApplyRunFormatting(EnsureNoTextMarkRPr(), "color", ntColor);
             if (properties.TryGetValue("highlight", out var ntHighlight))
                 ApplyRunFormatting(EnsureNoTextMarkRPr(), "highlight", ntHighlight);
-            // BUG-DUMP-R27-1: ¶-mark character shading on a no-text paragraph
-            // must hoist onto the mark rPr (<w:pPr><w:rPr><w:shd/>), NOT the
-            // paragraph-level pPr/shd. Without this, the bare `shading` key
-            // emitted by Navigation's empty-paragraph fallback would route to
-            // pProps.Shading (line ~390) and the round-trip would relocate the
-            // shd from markRPr to pPr. Mirrors the highlight hoist above; the
-            // `shd` alias matches the run-level shading key vocabulary.
-            if (properties.TryGetValue("shading", out var ntShd)
-                || properties.TryGetValue("shd", out ntShd))
-            {
-                ApplyRunFormatting(EnsureNoTextMarkRPr(), "shading", ntShd);
-                // Mark the shading as consumed by the ¶-mark hoist so the
-                // pPr-level shading handler below (which runs LATER in this
-                // method) does NOT also stamp a paragraph-level <w:pPr><w:shd>.
-                // The two are different semantics: mark rPr shd shades the ¶
-                // glyph only; pPr shd paints the whole-line background. For a
-                // no-text paragraph the source shd lives on the mark rPr alone.
-                shadingHoistedToMarkRPr = true;
-            }
+            // BUG-DUMP-R44-3: the plain `shading`/`shd` key is a PARAGRAPH-level
+            // property (a DIRECT <w:pPr><w:shd> that paints the whole-line
+            // banner background) — it must NOT be hoisted onto the ¶-mark rPr
+            // even on a no-text paragraph (e.g. an empty full-width banner bar).
+            // The prior R27-1 hoist here pushed a genuine paragraph shading DOWN
+            // into <w:pPr><w:rPr><w:shd>, which only colors the invisible pilcrow
+            // and made the banner bar disappear on round-trip. A genuine ¶-mark
+            // character shading is emitted by Navigation under the EXPLICIT
+            // `markRPr.shading` key (read from <w:pPr><w:rPr><w:shd/>), which
+            // routes through the markRPr.* branch below — so mark-only shading is
+            // still preserved without conflating it with the paragraph banner.
+            // Therefore: let the plain `shading`/`shd` key fall through to the
+            // pPr-level pProps.Shading handler (~line 388); never set
+            // shadingHoistedToMarkRPr here.
             if (properties.TryGetValue("underline", out var ntUl)
                 || properties.TryGetValue("font.underline", out ntUl))
                 ApplyRunFormatting(EnsureNoTextMarkRPr(), "underline", ntUl);
@@ -220,6 +316,31 @@ public partial class WordHandler
                 || properties.TryGetValue("strikethrough", out ntStrike)
                 || properties.TryGetValue("font.strikethrough", out ntStrike))
                 ApplyRunFormatting(EnsureNoTextMarkRPr(), "strike", ntStrike);
+            // BUG-DUMP-R62-MARKVANISH: <w:vanish/> on a no-text paragraph's ¶-mark
+            // hides the pilcrow, collapsing the empty paragraph to zero height —
+            // the mechanism Word uses for the hidden spacer between two adjacent
+            // tables (keeps them flush). The run path applies vanish (~line 851)
+            // but a no-text paragraph never enters it, so the hidden spacer
+            // re-rendered visible on replay and opened a gap that reflowed the
+            // document. Route it onto the ¶ mark rPr like the other toggles.
+            // (vanish is the only character toggle that changes the empty
+            // paragraph's height, so it's the one that matters here.)
+            if (properties.TryGetValue("vanish", out var ntVanish)
+                || properties.TryGetValue("hidden", out ntVanish))
+                ApplyRunFormatting(EnsureNoTextMarkRPr(), "vanish", ntVanish);
+            // Glyph props the ¶-mark readback now surfaces as bare keys on a
+            // run-less paragraph (caps family, text effects, vertAlign, bdr,
+            // specVanish, position) — route each straight onto the mark rPr
+            // via ApplyRunFormatting so dump→batch round-trips them. caps/
+            // smallCaps change the empty paragraph's line height; specVanish
+            // is Word's style-separator marker.
+            foreach (var ntGlyphKey in new[] { "caps", "smallcaps", "dstrike", "outline",
+                "shadow", "emboss", "imprint", "superscript", "subscript", "vertalign",
+                "bdr", "specVanish", "position" })
+            {
+                if (properties.TryGetValue(ntGlyphKey, out var ntGlyphVal))
+                    ApplyRunFormatting(EnsureNoTextMarkRPr(), ntGlyphKey, ntGlyphVal);
+            }
             if (properties.TryGetValue("font", out var ntFont)
                 || properties.TryGetValue("font.name", out ntFont))
                 ApplyRunFormatting(EnsureNoTextMarkRPr(), "font", ntFont);
@@ -233,6 +354,14 @@ public partial class WordHandler
                 || properties.TryGetValue("font.complexscript", out ntFontCs)
                 || properties.TryGetValue("font.complex", out ntFontCs))
                 ApplyRunFormatting(EnsureNoTextMarkRPr(), "font.cs", ntFontCs);
+            // BUG-DUMP-R31-2: the no-text ¶-mark hoist applied every rFonts slot
+            // (latin/ea/cs/themes) EXCEPT the <w:hint> font-slot selector, so an
+            // empty paragraph whose source mark rPr carried w:hint="eastAsia"
+            // lost it on the dump → batch round-trip. Route font.hint onto the
+            // mark rPr the same way the other slots go (ApplyRunFormatting's
+            // font.hint case writes RunFonts.Hint).
+            if (properties.TryGetValue("font.hint", out var ntFontHint))
+                ApplyRunFormatting(EnsureNoTextMarkRPr(), "font.hint", ntFontHint);
             // BUG-DUMP33-02a: theme-font slots on no-text paragraph hoist.
             // Mirrors the text-run path (font.asciiTheme / font.hAnsiTheme /
             // font.eaTheme / font.csTheme) so `add p --prop font.eaTheme=...`
@@ -270,13 +399,14 @@ public partial class WordHandler
         if (properties.TryGetValue("firstlineindent", out var indent) || properties.TryGetValue("firstLineIndent", out indent))
         {
             // Lenient input: accept "2cm", "0.5in", "18pt", or bare twips (backward compat).
-            // SpacingConverter.ParseWordSpacing treats bare numbers as twips.
-            var indentTwips = SpacingConverter.ParseWordSpacing(indent);
-            if (indentTwips > 31680)
-                throw new OverflowException($"First line indent value out of range (0-31680 twips): {indent}");
+            // OOXML w:firstLine is ST_SignedTwipsMeasure — negatives are legal hanging
+            // indents (Set already uses ParseWordSpacingSigned). CONSISTENCY(add-set-symmetry).
+            var indentTwips = SpacingConverter.ParseWordSpacingSigned(indent);
+            if (Math.Abs(indentTwips) > 31680)
+                throw new OverflowException($"First line indent value out of range (|v| <= 31680 twips): {indent}");
             pProps.Indentation = new Indentation
             {
-                FirstLine = indentTwips.ToString()  // raw twips, consistent with Set and Get
+                FirstLine = indentTwips.ToString()  // signed twips, consistent with Set and Get
             };
         }
         if (properties.TryGetValue("spacebefore", out var sb4) || properties.TryGetValue("spaceBefore", out sb4))
@@ -305,6 +435,21 @@ public partial class WordHandler
         {
             var spacing = pProps.SpacingBetweenLines ?? (pProps.SpacingBetweenLines = new SpacingBetweenLines());
             spacing.AfterLines = ParseHelpers.SafeParseInt(sal4, "spaceAfterLines");
+        }
+        // BUG-DUMP-R44-4: auto-spacing on/off toggles (w:beforeAutospacing /
+        // w:afterAutospacing). Round-trips the bool toggle the readback emits as
+        // spaceBeforeAuto / spaceAfterAuto.
+        if (properties.TryGetValue("spacebeforeauto", out var sba4) || properties.TryGetValue("spaceBeforeAuto", out sba4)
+            || properties.TryGetValue("beforeautospacing", out sba4))
+        {
+            var spacing = pProps.SpacingBetweenLines ?? (pProps.SpacingBetweenLines = new SpacingBetweenLines());
+            spacing.BeforeAutoSpacing = OnOffValue.FromBoolean(IsTruthy(sba4));
+        }
+        if (properties.TryGetValue("spaceafterauto", out var saa4) || properties.TryGetValue("spaceAfterAuto", out saa4)
+            || properties.TryGetValue("afterautospacing", out saa4))
+        {
+            var spacing = pProps.SpacingBetweenLines ?? (pProps.SpacingBetweenLines = new SpacingBetweenLines());
+            spacing.AfterAutoSpacing = OnOffValue.FromBoolean(IsTruthy(saa4));
         }
         if (properties.TryGetValue("linespacing", out var ls4) || properties.TryGetValue("lineSpacing", out ls4))
         {
@@ -380,32 +525,11 @@ public partial class WordHandler
         if (!shadingHoistedToMarkRPr
             && (properties.TryGetValue("shd", out var pShdVal) || properties.TryGetValue("shading", out pShdVal) || properties.TryGetValue("fill", out pShdVal)))
         {
-            var shdParts = pShdVal.Split(';');
-            var shd = new Shading();
-            if (shdParts.Length == 1)
-            {
-                shd.Val = ShadingPatternValues.Clear;
-                shd.Fill = SanitizeHex(shdParts[0]);
-            }
-            else if (shdParts.Length >= 2)
-            {
-                // Check if the pattern/color order is reversed (hex color in pattern position)
-                var patternPart = shdParts[0].TrimStart('#');
-                if (patternPart.Length >= 6 && patternPart.All(char.IsAsciiHexDigit))
-                {
-                    // Auto-swap: treat as "clear;COLOR" (user put color first)
-                    Console.Error.WriteLine($"Warning: '{shdParts[0]}' looks like a color in the pattern position. Auto-swapping to: clear;{shdParts[0]}");
-                    shd.Val = ShadingPatternValues.Clear;
-                    shd.Fill = SanitizeHex(shdParts[0]);
-                }
-                else
-                {
-                    WarnIfShadingOrderWrong(shdParts[0]); shd.Val = new ShadingPatternValues(shdParts[0]);
-                    shd.Fill = SanitizeHex(shdParts[1]);
-                    if (shdParts.Length >= 3) shd.Color = SanitizeHex(shdParts[2]);
-                }
-            }
-            pProps.Shading = shd;
+            // BUG-DUMP-R41-4: route through the shared ParseShadingValue so the
+            // theme-linkage key=val tail (themeFill/themeColor/…) round-trips;
+            // it preserves the same VAL;FILL;COLOR positional semantics this
+            // block hand-rolled before.
+            pProps.Shading = ParseShadingValue(pShdVal);
         }
         if (properties.TryGetValue("leftindent", out var addLI) || properties.TryGetValue("leftIndent", out addLI) || properties.TryGetValue("indentleft", out addLI) || properties.TryGetValue("indent", out addLI))
         {
@@ -416,6 +540,10 @@ public partial class WordHandler
             // SpacingConverter.ParseWordSpacingSigned. Real docs (gov.cn TOC
             // overhangs) carry negative indents.
             ind.Left = SpacingConverter.ParseWordSpacingSigned(addLI).ToString();
+            // BUG-IND-ALIAS (#367): clear the ISO/strict spelling so a cloned or
+            // imported paragraph cannot keep a stale w:start next to the new
+            // w:left (two conflicting indents; a later normalizing save picks one).
+            WordIndentAliases.Normalize(ind);
         }
         if (properties.TryGetValue("rightindent", out var addRI) || properties.TryGetValue("rightIndent", out addRI) || properties.TryGetValue("indentright", out addRI))
         {
@@ -423,6 +551,7 @@ public partial class WordHandler
             // CONSISTENCY(lenient-spacing): see leftindent above.
             // BUG-DUMP-NEGIND: signed (see leftIndent above).
             ind.Right = SpacingConverter.ParseWordSpacingSigned(addRI).ToString();
+            WordIndentAliases.Normalize(ind); // BUG-IND-ALIAS (#367)
         }
         if (properties.TryGetValue("hangingindent", out var addHI) || properties.TryGetValue("hangingIndent", out addHI) || properties.TryGetValue("hanging", out addHI))
         {
@@ -468,19 +597,42 @@ public partial class WordHandler
         // the anchor enums.
         FrameProperties? frameProps = null;
         FrameProperties EnsureFramePr() => frameProps ??= new FrameProperties();
+        // CONSISTENCY(length-units): framePr size/position slots accept pt/cm/in
+        // (bare = twips) via SpacingConverter, matching tc padding and every other
+        // length slot. Convert to twips first, then enforce the ST_(Signed)TwipsMeasure
+        // ±31680 bound on the resolved twips.
+        int FrameTwips(string raw, string prop, bool signed)
+        {
+            int tw;
+            try
+            {
+                tw = signed
+                    ? OfficeCli.Core.SpacingConverter.ParseWordSpacingSigned(raw)
+                    : (int)OfficeCli.Core.SpacingConverter.ParseWordSpacing(raw);
+            }
+            catch (ArgumentException)
+            {
+                // Re-wrap so the message names the slot ("auto" and other
+                // non-length tokens are rejected here, not silently written).
+                throw new ArgumentException($"Invalid '{prop}' value: '{raw}'. Must resolve to a twips length (bare number, or a pt/cm/in value).");
+            }
+            int lo = signed ? -31680 : 0;
+            if (tw < lo || tw > 31680)
+                throw new ArgumentException($"Invalid '{prop}' value: '{raw}'. Must resolve to {lo}..31680 twips (bare number, or a pt/cm/in length).");
+            return tw;
+        }
         if (properties.TryGetValue("framePr.w", out var fpW) || properties.TryGetValue("framepr.w", out fpW))
-            EnsureFramePr().Width = fpW;
+            EnsureFramePr().Width = FrameTwips(fpW, "framePr.w", signed: false).ToString();
         if (properties.TryGetValue("framePr.h", out var fpH) || properties.TryGetValue("framepr.h", out fpH))
-            if (uint.TryParse(fpH, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var fhV))
-                EnsureFramePr().Height = fhV;
+            EnsureFramePr().Height = (uint)FrameTwips(fpH, "framePr.h", signed: false);
         if (properties.TryGetValue("framePr.x", out var fpX) || properties.TryGetValue("framepr.x", out fpX))
-            EnsureFramePr().X = fpX;
+            EnsureFramePr().X = FrameTwips(fpX, "framePr.x", signed: true).ToString();
         if (properties.TryGetValue("framePr.y", out var fpY) || properties.TryGetValue("framepr.y", out fpY))
-            EnsureFramePr().Y = fpY;
+            EnsureFramePr().Y = FrameTwips(fpY, "framePr.y", signed: true).ToString();
         if (properties.TryGetValue("framePr.hSpace", out var fpHS) || properties.TryGetValue("framepr.hspace", out fpHS))
-            EnsureFramePr().HorizontalSpace = fpHS;
+            EnsureFramePr().HorizontalSpace = FrameTwips(fpHS, "framePr.hSpace", signed: false).ToString();
         if (properties.TryGetValue("framePr.vSpace", out var fpVS) || properties.TryGetValue("framepr.vspace", out fpVS))
-            EnsureFramePr().VerticalSpace = fpVS;
+            EnsureFramePr().VerticalSpace = FrameTwips(fpVS, "framePr.vSpace", signed: false).ToString();
         if (properties.TryGetValue("framePr.wrap", out var fpWrap) || properties.TryGetValue("framepr.wrap", out fpWrap))
         {
             EnsureFramePr().Wrap = fpWrap.ToLowerInvariant() switch
@@ -490,7 +642,7 @@ public partial class WordHandler
                 "none"      => TextWrappingValues.None,
                 "notbeside" => TextWrappingValues.NotBeside,
                 "through"   => TextWrappingValues.Through,
-                _ => TextWrappingValues.Auto,
+                _ => throw new ArgumentException($"Invalid 'framePr.wrap' value: '{fpWrap}'. Valid values: auto, around, none, notBeside, through."),
             };
         }
         if (properties.TryGetValue("framePr.hAnchor", out var fpHA) || properties.TryGetValue("framepr.hanchor", out fpHA))
@@ -499,7 +651,8 @@ public partial class WordHandler
             {
                 "page"   => HorizontalAnchorValues.Page,
                 "margin" => HorizontalAnchorValues.Margin,
-                _ => HorizontalAnchorValues.Text,
+                "text"   => HorizontalAnchorValues.Text,
+                _ => throw new ArgumentException($"Invalid 'framePr.hAnchor' value: '{fpHA}'. Valid values: page, margin, text."),
             };
         }
         if (properties.TryGetValue("framePr.vAnchor", out var fpVA) || properties.TryGetValue("framepr.vanchor", out fpVA))
@@ -508,8 +661,61 @@ public partial class WordHandler
             {
                 "page"   => VerticalAnchorValues.Page,
                 "margin" => VerticalAnchorValues.Margin,
-                _ => VerticalAnchorValues.Text,
+                "text"   => VerticalAnchorValues.Text,
+                _ => throw new ArgumentException($"Invalid 'framePr.vAnchor' value: '{fpVA}'. Valid values: page, margin, text."),
             };
+        }
+        // OOXML ST_XAlign / ST_YAlign are enums; SDK FrameProperties.XAlign and
+        // YAlign are EnumValue-typed but TypedAttributeFallback in Set still
+        // writes the raw string via the SDK accessor. Curate here so invalid
+        // values surface as ArgumentException instead of silently producing
+        // schema-invalid XML.
+        if (properties.TryGetValue("framePr.xAlign", out var fpXA) || properties.TryGetValue("framepr.xalign", out fpXA))
+        {
+            EnsureFramePr().XAlign = fpXA.ToLowerInvariant() switch
+            {
+                "left"    => HorizontalAlignmentValues.Left,
+                "center"  => HorizontalAlignmentValues.Center,
+                "right"   => HorizontalAlignmentValues.Right,
+                "inside"  => HorizontalAlignmentValues.Inside,
+                "outside" => HorizontalAlignmentValues.Outside,
+                _ => throw new ArgumentException($"Invalid 'framePr.xAlign' value: '{fpXA}'. Valid values: left, center, right, inside, outside."),
+            };
+        }
+        if (properties.TryGetValue("framePr.dropCap", out var fpDC) || properties.TryGetValue("framepr.dropcap", out fpDC))
+        {
+            EnsureFramePr().DropCap = fpDC.ToLowerInvariant() switch
+            {
+                "none"   => DropCapLocationValues.None,
+                "drop"   => DropCapLocationValues.Drop,
+                "margin" => DropCapLocationValues.Margin,
+                _ => throw new ArgumentException($"Invalid 'framePr.dropCap' value: '{fpDC}'. Valid values: none, drop, margin."),
+            };
+        }
+        if (properties.TryGetValue("framePr.yAlign", out var fpYA) || properties.TryGetValue("framepr.yalign", out fpYA))
+        {
+            EnsureFramePr().YAlign = fpYA.ToLowerInvariant() switch
+            {
+                "inline"  => VerticalAlignmentValues.Inline,
+                "top"     => VerticalAlignmentValues.Top,
+                "center"  => VerticalAlignmentValues.Center,
+                "bottom"  => VerticalAlignmentValues.Bottom,
+                "inside"  => VerticalAlignmentValues.Inside,
+                "outside" => VerticalAlignmentValues.Outside,
+                _ => throw new ArgumentException($"Invalid 'framePr.yAlign' value: '{fpYA}'. Valid values: inline, top, center, bottom, inside, outside."),
+            };
+        }
+        // framePr.lines is the drop-cap line span. Word UI exposes 1..10;
+        // anything outside renders unpredictably and round-trips poorly.
+        // The generic TypedAttributeFallback below didn't range-check either
+        // bound, so 0 / 50 silently slipped through.
+        if (properties.TryGetValue("framePr.lines", out var fpLines) || properties.TryGetValue("framepr.lines", out fpLines))
+        {
+            if (!int.TryParse(fpLines, System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out var fpLinesInt)
+                || fpLinesInt < 1 || fpLinesInt > 10)
+                throw new ArgumentException($"Invalid 'framePr.lines' value: '{fpLines}'. Must be an integer 1..10 (drop-cap line span).");
+            EnsureFramePr().Lines = fpLinesInt;
         }
         if (frameProps != null)
             pProps.FrameProperties = frameProps;
@@ -553,6 +759,22 @@ public partial class WordHandler
             else
                 pProps.WidowControl = new WidowControl { Val = false };
         }
+        // CONSISTENCY(add-set-symmetry): snapToGrid is valid on BOTH pPr and rPr.
+        // A bare `snapToGrid` key on `add p` is the PARAGRAPH-level property (the
+        // dump emits run-level snapToGrid as a separate `add r` op). Route it to
+        // pPr here — mirrors widowControl/wordWrap above — so it does NOT fall to
+        // the bare-run fallback below (which, since ApplyRunFormatting gained a
+        // snapToGrid case, would otherwise stamp it onto the content run and
+        // change a paragraph-level grid opt-out into a run-level one). Both
+        // true/false write an explicit element; the OFF form is the meaningful
+        // one on a doc with a docGrid. snapToGrid is in bareConsumed so the loop
+        // skips it after this.
+        if (properties.TryGetValue("snaptogrid", out var addSnap) || properties.TryGetValue("snapToGrid", out addSnap))
+        {
+            pProps.SnapToGrid = IsTruthy(addSnap)
+                ? new SnapToGrid()
+                : new SnapToGrid { Val = OnOffValue.FromBoolean(false) };
+        }
         // CONSISTENCY(add-set-symmetry): Set accepts wordWrap via the toggle
         // fallback in WordHandler.Set.cs; Add mirrors it so callers can build
         // CJK right-aligned paragraphs (which need wordWrap=false to preserve
@@ -584,8 +806,15 @@ public partial class WordHandler
             || properties.TryGetValue("outlineLevel", out addOLvl)
             || properties.TryGetValue("outlinelevel", out addOLvl))
         {
-            if (int.TryParse(addOLvl, out var olvl) && olvl >= 0 && olvl <= 9)
-                pProps.OutlineLevel = new OutlineLevel { Val = olvl };
+            // OOXML w:outlineLvl/@w:val is ST_DecimalNumber 0..9. Reject
+            // out-of-range upfront — silent-drop produced files where the
+            // user-specified outline level disappeared without warning, and
+            // even an unparseable int slipped through.
+            if (!int.TryParse(addOLvl, System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out var olvl)
+                || olvl < 0 || olvl > 9)
+                throw new ArgumentException($"Invalid 'outlineLvl' value: '{addOLvl}'. Must be 0-9 (OOXML MaxInclusive=9).");
+            pProps.OutlineLevel = new OutlineLevel { Val = olvl };
         }
         // CONSISTENCY(add-set-symmetry): paragraph rStyle binds the paragraph
         // mark's run style. Run Add already supports rStyle; paragraph dump
@@ -692,8 +921,17 @@ public partial class WordHandler
                 rfEaTheme = fEAT;
             if (properties.TryGetValue("font.csTheme", out var fCST) || properties.TryGetValue("font.cstheme", out fCST))
                 rfCsTheme = fCST;
+            // BUG-DUMP-R31-2: <w:rFonts w:hint> font-slot selector on the
+            // implicit text run. A single-run paragraph collapses to `add p
+            // {font.hint=eastAsia text=…}`; without binding the hint to the
+            // implicit run's RunFonts the round-trip dropped it (the dump now
+            // captures it on the paragraph node via the firstRun hoist, but the
+            // text-run path never applied it). w:hint selects which font slot
+            // renders boundary CJK glyphs.
+            string? rfHint = properties.TryGetValue("font.hint", out var fHint) ? fHint : null;
             if (rfAscii != null || rfHAnsi != null || rfEa != null || rfCs != null
-                || rfAsciiTheme != null || rfHAnsiTheme != null || rfEaTheme != null || rfCsTheme != null)
+                || rfAsciiTheme != null || rfHAnsiTheme != null || rfEaTheme != null || rfCsTheme != null
+                || rfHint != null)
             {
                 var rFonts = new RunFonts();
                 if (rfAscii != null) rFonts.Ascii = rfAscii;
@@ -708,6 +946,17 @@ public partial class WordHandler
                     rFonts.EastAsiaTheme = new EnumValue<ThemeFontValues>(new ThemeFontValues(rfEaTheme));
                 if (rfCsTheme != null)
                     rFonts.ComplexScriptTheme = new EnumValue<ThemeFontValues>(new ThemeFontValues(rfCsTheme));
+                if (rfHint != null)
+                {
+                    var hintLower = rfHint.Trim().ToLowerInvariant();
+                    rFonts.Hint = hintLower switch
+                    {
+                        "eastasia" => FontTypeHintValues.EastAsia,
+                        "cs" => FontTypeHintValues.ComplexScript,
+                        "default" => FontTypeHintValues.Default,
+                        _ => rFonts.Hint
+                    };
+                }
                 rProps.AppendChild(rFonts);
             }
             // BUG-R6-03 / F-3: rStyle binds the paragraph mark above (so the
@@ -738,20 +987,30 @@ public partial class WordHandler
                 else if (IsExplicitFalseAddOverride(bold))
                     rProps.Bold = new Bold { Val = OnOffValue.FromBoolean(false) };
             }
-            if ((properties.TryGetValue("bold.cs", out var boldCs)
-                    || properties.TryGetValue("font.bold.cs", out boldCs))
-                && IsTruthy(boldCs))
-                rProps.BoldComplexScript = new BoldComplexScript();
+            if (properties.TryGetValue("bold.cs", out var boldCs)
+                || properties.TryGetValue("font.bold.cs", out boldCs))
+            {
+                // Mirror the r-level path (BUG-DUMP-BCS-FALSE): an explicit
+                // OFF must land on the generated run too, not only on the
+                // paragraph-mark rPr — an on-only gate dropped the override
+                // and the run re-inherited the style's bold.
+                if (IsTruthy(boldCs)) rProps.BoldComplexScript = new BoldComplexScript();
+                else if (IsExplicitFalseAddOverride(boldCs))
+                    rProps.BoldComplexScript = new BoldComplexScript { Val = OnOffValue.FromBoolean(false) };
+            }
             if (properties.TryGetValue("italic", out var pItalic) || properties.TryGetValue("font.italic", out pItalic))
             {
                 if (IsTruthy(pItalic)) rProps.Italic = new Italic();
                 else if (IsExplicitFalseAddOverride(pItalic))
                     rProps.Italic = new Italic { Val = OnOffValue.FromBoolean(false) };
             }
-            if ((properties.TryGetValue("italic.cs", out var italicCs)
-                    || properties.TryGetValue("font.italic.cs", out italicCs))
-                && IsTruthy(italicCs))
-                rProps.ItalicComplexScript = new ItalicComplexScript();
+            if (properties.TryGetValue("italic.cs", out var italicCs)
+                || properties.TryGetValue("font.italic.cs", out italicCs))
+            {
+                if (IsTruthy(italicCs)) rProps.ItalicComplexScript = new ItalicComplexScript();
+                else if (IsExplicitFalseAddOverride(italicCs))
+                    rProps.ItalicComplexScript = new ItalicComplexScript { Val = OnOffValue.FromBoolean(false) };
+            }
             if (properties.TryGetValue("size.cs", out var sizeCs)
                 || properties.TryGetValue("font.size.cs", out sizeCs))
             {
@@ -770,18 +1029,26 @@ public partial class WordHandler
                 // CONSISTENCY(color-auto): bare "auto" is a legal Color val
                 // (Word's "automatic" text color); short-circuit before the
                 // scheme branch since "auto" is not a ThemeColorValues enum.
-                if (string.Equals(pColor, "auto", StringComparison.OrdinalIgnoreCase))
+                // BUG-DUMP-R44-1: split the ';themeColor=…' tail so an inline-text
+                // run color carrying an explicit hex + theme linkage keeps both.
+                var (pColorPos, pColorTheme) = ExtractThemeTail(pColor);
+                if (string.Equals(pColorPos, "auto", StringComparison.OrdinalIgnoreCase))
+                {
+                    rProps.Color = new Color { Val = "auto" };
+                }
+                else if (pColorPos.Length == 0 && pColorTheme.Count > 0)
                 {
                     rProps.Color = new Color { Val = "auto" };
                 }
                 else
                 {
-                    var pSchemeName = OfficeCli.Core.ParseHelpers.NormalizeSchemeColorName(pColor);
+                    var pSchemeName = OfficeCli.Core.ParseHelpers.NormalizeSchemeColorName(pColorPos);
                     if (pSchemeName != null)
                         rProps.Color = new Color { Val = "auto", ThemeColor = new EnumValue<ThemeColorValues>(new ThemeColorValues(pSchemeName)) };
                     else
-                        rProps.Color = new Color { Val = SanitizeHex(pColor) };
+                        rProps.Color = new Color { Val = SanitizeHex(pColorPos) };
                 }
+                ApplyColorTheme(rProps.Color, pColorTheme);
             }
             if (properties.TryGetValue("underline", out var pUnderline) || properties.TryGetValue("font.underline", out pUnderline))
             {
@@ -874,7 +1141,8 @@ public partial class WordHandler
                     {
                         "superscript" or "super" => VerticalPositionValues.Superscript,
                         "subscript" or "sub" => VerticalPositionValues.Subscript,
-                        _ => VerticalPositionValues.Baseline
+                        "baseline" => VerticalPositionValues.Baseline,
+                        _ => throw new ArgumentException($"Invalid 'vertAlign' value: '{pVertAlign}'. Valid values: superscript, subscript, baseline."),
                     }
                 };
             }
@@ -885,10 +1153,10 @@ public partial class WordHandler
             if (properties.TryGetValue("charspacing", out var pCharSp) || properties.TryGetValue("charSpacing", out pCharSp)
                 || properties.TryGetValue("letterspacing", out pCharSp) || properties.TryGetValue("letterSpacing", out pCharSp))
             {
-                var csPt = pCharSp.EndsWith("pt", StringComparison.OrdinalIgnoreCase)
-                    ? ParseHelpers.SafeParseDouble(pCharSp[..^2], "charspacing")
-                    : ParseHelpers.SafeParseDouble(pCharSp, "charspacing");
-                rProps.Spacing = new Spacing { Val = (int)Math.Round(csPt * 20, MidpointRounding.AwayFromZero) };
+                int pCsTwips = pCharSp.EndsWith("pt", StringComparison.OrdinalIgnoreCase)
+                    ? (int)Math.Round(ParseHelpers.SafeParseDouble(pCharSp[..^2], "charspacing") * 20, MidpointRounding.AwayFromZero)
+                    : (int)Math.Round(ParseHelpers.SafeParseDouble(pCharSp, "charspacing"), MidpointRounding.AwayFromZero);
+                rProps.Spacing = new Spacing { Val = pCsTwips };
             }
             // BUG-DUMP22-03: paragraph-level shading lives in pPr (written
             // above ~line 262/289). Do NOT also stamp it onto the inline
@@ -921,7 +1189,9 @@ public partial class WordHandler
         {
             "type", "text", "html", "anchor", "anchorId", "anchorid",
             "style", "styleid", "stylename",
-            "align", "alignment", "direction", "dir", "bidi",
+            "align", "alignment", "jc", "textAlignment", "textalignment",
+            "textboxTightWrap", "textboxtightwrap",
+            "direction", "dir", "bidi",
             "firstlineindent", "leftindent", "indentleft", "indent",
             // BUG-R5-F3: chars-based indent variants consumed above.
             "firstlinechars", "firstLineChars",
@@ -936,13 +1206,14 @@ public partial class WordHandler
             "keepnext", "keepwithnext", "keeplines", "keeptogether",
             "pagebreakbefore", "break",
             "widowcontrol", "widowControl",
+            "snaptogrid", "snapToGrid",
             "numid", "numId", "ilvl", "numlevel", "numLevel",
             "liststyle", "listStyle", "start", "level", "listLevel", "listlevel",
             "outlinelevel", "outlineLevel",
             "outlinelvl", "outlineLvl",
             "rstyle", "rStyle",
             "tabs", "tabstops",
-            "border", "borders", "shd", "shading",
+            "border", "borders", "shd", "shading", "fill",
             "font", "size", "fontsize", "fontSize", "bold", "italic", "color", "highlight",
             "underline", "strike", "strikethrough", "doublestrike", "dstrike",
             "vanish", "outline", "shadow", "emboss", "imprint", "noproof",
@@ -953,7 +1224,6 @@ public partial class WordHandler
             "charspacing", "charSpacing", "letterspacing", "letterSpacing",
             "caps", "smallcaps",
             "boldcs", "italiccs", "sizecs",
-            "field", "formula", "ref", "id",
             // BUG-DUMP23-01: bdr was previously listed here, which made the
             // fallback `continue` at line 765 skip it entirely (no curated
             // handler exists in the rProps block above either). Removed so
@@ -974,6 +1244,50 @@ public partial class WordHandler
             "revision.date",
             "revision.id",
         };
+        // BUG-DUMP-MARKRPR-VERBATIM (class fix): if the dump emitted the WHOLE
+        // ¶-mark <w:rPr> verbatim (markRPr.xml), apply it as the authoritative
+        // mark rPr ONCE here and skip every per-property markRPr.* dotted key in
+        // the loop below (they're redundant with the verbatim subtree and would
+        // double-apply). This closes the hardcoded-allowlist class: every mark
+        // rPr child — including ones no dotted key covers (w:em, w:effect, w:w,
+        // w14:* OpenType extensions) — round-trips. markRPrVerbatimApplied also
+        // signals the RTL cascade (ApplyDirectionCascade) NOT to re-stamp the
+        // mark's <w:rtl/>, since the verbatim subtree already carries the source's
+        // exact mark-rtl state (fixes the COP-13/Dari mark-rtl over-stamp).
+        bool markRPrVerbatimApplied = false;
+        if ((properties.TryGetValue("markRPr.xml", out var markRPrXml)
+                || properties.TryGetValue("markrpr.xml", out markRPrXml))
+            && !string.IsNullOrEmpty(markRPrXml) && markRPrXml.StartsWith("<"))
+        {
+            try
+            {
+                var pmRprVerbatim = new ParagraphMarkRunProperties(markRPrXml);
+                pProps.RemoveAllChildren<ParagraphMarkRunProperties>();
+                // CT_PPr schema order: ParagraphMarkRunProperties precedes
+                // sectPr / pPrChange. Insert before the first of those, else
+                // append (mirrors EnsureParagraphMarkRunPropertiesInSchemaOrder).
+                OpenXmlElement? pmSuccessor = null;
+                foreach (var child in pProps.ChildElements)
+                {
+                    if (child is SectionProperties || child is ParagraphPropertiesChange)
+                    {
+                        pmSuccessor = child;
+                        break;
+                    }
+                }
+                if (pmSuccessor != null)
+                    pmSuccessor.InsertBeforeSelf(pmRprVerbatim);
+                else
+                    pProps.AppendChild(pmRprVerbatim);
+                // Note: the rebuilt <w:rPr> carries a redundant xmlns:w decl (the
+                // standalone fragment needed it to parse; the SDK keeps it on the
+                // in-tree element). It is valid OOXML and idempotent (the next
+                // dump re-emits the same OuterXml), just a cosmetically-verbose
+                // but equivalent serialization of the same <w:rPr>.
+                markRPrVerbatimApplied = true;
+            }
+            catch { /* malformed fragment — fall back to dotted keys below */ }
+        }
         foreach (var (key, value) in properties)
         {
             // ACCOUNTING(handler-as-truth): see AddStyle for rationale.
@@ -987,6 +1301,9 @@ public partial class WordHandler
             if (key.StartsWith("markRPr.", StringComparison.OrdinalIgnoreCase)
                 || key.StartsWith("markrpr.", StringComparison.OrdinalIgnoreCase))
             {
+                // Verbatim subtree already applied — ignore the redundant dotted
+                // keys (and the markRPr.xml key itself) to avoid double-apply.
+                if (markRPrVerbatimApplied) continue;
                 var sub = key.Substring("markRPr.".Length);
                 var pmRpr = pProps.GetFirstChild<ParagraphMarkRunProperties>()
                     ?? pProps.AppendChild(new ParagraphMarkRunProperties());
@@ -1025,16 +1342,19 @@ public partial class WordHandler
             // AddParagraph's pPrChange block at end-of-function.
             if (key.StartsWith("revision.", StringComparison.OrdinalIgnoreCase))
                 continue;
-            // paraMarkDel.* — consumed by AddParagraph's paraMarkDel block at
-            // end-of-function (mirrors paraMarkIns.* on the Get side, which
-            // BatchEmitter rewrites into bare revision.author + ins path).
-            // paraMarkIns.* is unused inside AddParagraph (BatchEmitter
-            // converts it before invoking add p), but allowlist it too so a
-            // user passing it directly doesn't trip UNSUPPORTED.
+            // paraMarkDel.* / paraMarkIns.* — consumed by AddParagraph's
+            // paraMarkDel / paraMarkIns blocks at end-of-function (BUG-DUMP-R44-6:
+            // paraMarkIns is now a mark-only stamp here, no longer rewritten to a
+            // bare revision.author content-insertion by the emitter).
             if (key.StartsWith("paraMarkDel.", StringComparison.OrdinalIgnoreCase)
                 || key.StartsWith("paramarkdel.", StringComparison.OrdinalIgnoreCase)
                 || key.StartsWith("paraMarkIns.", StringComparison.OrdinalIgnoreCase)
-                || key.StartsWith("paramarkins.", StringComparison.OrdinalIgnoreCase))
+                || key.StartsWith("paramarkins.", StringComparison.OrdinalIgnoreCase)
+                // BUG-DUMP-R49-1: numPrIns.* — consumed at end-of-function by
+                // the numPrIns block (mirrors paraMarkIns.* handling). Skip here
+                // so they don't hit UNSUPPORTED via the dotted-fallback paths.
+                || key.StartsWith("numPrIns.", StringComparison.OrdinalIgnoreCase)
+                || key.StartsWith("numprins.", StringComparison.OrdinalIgnoreCase))
                 continue;
             if (!key.Contains('.'))
             {
@@ -1174,7 +1494,7 @@ public partial class WordHandler
             {
                 var refElement = allChildren[index.Value];
                 parent.InsertBefore(para, refElement);
-                var paraPosIdx = parent.Elements<Paragraph>().ToList().IndexOf(para) + 1;
+                var paraPosIdx = PathIndex.FromArrayIndex(parent.Elements<Paragraph>().ToList().IndexOf(para));
                 resultPath = $"{parentPath}/{BuildParaPathSegment(para, paraPosIdx)}";
                 // Positional insert shifts which paragraph is last and the count;
                 // drop the append-monotonic body cache.
@@ -1216,7 +1536,15 @@ public partial class WordHandler
             properties.TryGetValue("revision.date", out pTcDate);
             properties.TryGetValue("revision.id", out pTcId);
             var pprChange = new ParagraphPropertiesChange();
-            if (!string.IsNullOrEmpty(pTcAuthor)) pprChange.Author = pTcAuthor;
+            // BUG-DUMP-PPRCHANGE-AUTHOR: w:author is a REQUIRED attribute on
+            // CT_TrackChange (pPrChange) — omitting it makes the file schema-invalid
+            // and Word repairs-on-open. A source pPrChange authored with an EMPTY
+            // name (w:author="") is common; Navigation's readback skips an empty
+            // author so revision.author never arrives here, and the old
+            // `if (!IsNullOrEmpty)` guard then dropped the attribute entirely.
+            // Always stamp author (empty string when unknown) so the marker stays
+            // schema-valid and the empty-author source round-trips faithfully.
+            pprChange.Author = pTcAuthor ?? "";
             if (!string.IsNullOrEmpty(pTcDate) && DateTime.TryParse(pTcDate, out var pTcDt))
                 pprChange.Date = pTcDt;
             pprChange.Id = !string.IsNullOrEmpty(pTcId)
@@ -1224,6 +1552,12 @@ public partial class WordHandler
                 : GenerateRevisionId();
             pprChange.AppendChild(new PreviousParagraphProperties());
             pProps.AppendChild(pprChange);
+            // BUG-DUMP-R43-8: restore the prior-pPr snapshot the dump captured
+            // (revision.beforeXml) so Reject-Change recovers the original
+            // paragraph formatting instead of an empty <w:pPr/> marker.
+            if (properties.TryGetValue("revision.beforeXml", out var pTcBeforeXml)
+                && !string.IsNullOrWhiteSpace(pTcBeforeXml))
+                ApplyBeforeXmlSnapshot(pprChange, pTcBeforeXml);
         }
 
         // High-level paragraph-insertion revision: ANY revision.* sub-key
@@ -1299,6 +1633,45 @@ public partial class WordHandler
                 }
             }
         }
+        // BUG-DUMP-R44-6: paraMarkIns: <w:pPr><w:rPr><w:ins .../></w:rPr></w:pPr>
+        // — paragraph-MARK insertion revision (only the pilcrow is a tracked
+        // insertion; the run text is plain). Distinct from a content insertion
+        // (<w:ins> wrapping runs) handled by the bare-attribution branch above.
+        // The dump emits a paraMarkIns.* namespace (mirrors paraMarkDel.*); stamp
+        // the mark rPr ONLY and never wrap the runs, so plain run text is not
+        // promoted to a tracked insertion. Symmetric with the paraMarkDel block.
+        string? pmiAuthor = null, pmiDate = null, pmiId = null;
+        bool hasPmiNs = properties.TryGetValue("paraMarkIns.author", out pmiAuthor);
+        hasPmiNs |= properties.TryGetValue("paraMarkIns.date", out pmiDate);
+        hasPmiNs |= properties.TryGetValue("paraMarkIns.id", out pmiId);
+        if (hasPmiNs)
+        {
+            var author = string.IsNullOrEmpty(pmiAuthor) ? "OfficeCLI" : pmiAuthor!;
+            // BUG-R4F-03: RoundtripKind keeps a …Z date in Utc for byte-identical
+            // round-trip (see the bare-attribution branch above).
+            DateTime date = !string.IsNullOrEmpty(pmiDate)
+                && DateTime.TryParse(pmiDate, null, System.Globalization.DateTimeStyles.RoundtripKind, out var hd3)
+                ? hd3 : DateTime.UtcNow;
+            // CONSISTENCY(pmrp-append): append the mark rPr (lands after pStyle);
+            // prepend the <w:ins> inside the rPr (CT_ParaRPr ins/del/move group
+            // leads). Mirrors the paraMarkDel block below.
+            var pMarkRPr3 = pProps.ParagraphMarkRunProperties
+                          ?? pProps.AppendChild(new ParagraphMarkRunProperties());
+            // BUG-DUMP-R71-PARAMARK-INSDEL-ORDER: seat via schema-order helper,
+            // not PrependChild. A paragraph mark CAN carry both ins and del
+            // (inserted by one reviewer, later deleted by another); two blind
+            // prepends order them by execution (del first), but CT_ParaRPr
+            // requires ins before del. The helper places each correctly.
+            if (pMarkRPr3.GetFirstChild<Inserted>() == null)
+            {
+                InsertRunPropInSchemaOrder(pMarkRPr3, new Inserted
+                {
+                    Author = author,
+                    Date = date,
+                    Id = !string.IsNullOrEmpty(pmiId) ? pmiId : GenerateRevisionId(),
+                });
+            }
+        }
         // paraMarkDel: <w:pPr><w:rPr><w:del .../></w:rPr></w:pPr> — paragraph-
         // mark deletion revision (paragraph join). Accept either explicit
         // `revision.type=paraMarkDel` (or schema-short `paraMarkDel`) plus
@@ -1340,21 +1713,58 @@ public partial class WordHandler
             var pMarkRPr2 = pProps.ParagraphMarkRunProperties
                           ?? pProps.AppendChild(new ParagraphMarkRunProperties());
             // Don't double-emit if a Deleted element already lives here.
-            // Prepend (not append) the <w:del> within the rPr: in CT_ParaRPr the
-            // ins/del/move group leads the sequence, so when markRPr.* props
-            // (rFonts / sz / …) were already added to this rPr the del must
-            // precede them or Word rejects it as an unexpected child. A
-            // paragraph mark is never both inserted and deleted, so prepending
-            // del cannot mis-order it relative to an ins. Mirrors the paragraph-
-            // mark ins handling above.
+            // BUG-DUMP-R71-PARAMARK-INSDEL-ORDER: seat the <w:del> via the
+            // schema-order helper. CT_ParaRPr leads with the ins/del/move group,
+            // so del must precede any markRPr.* props (rFonts/sz/…) already in
+            // the rPr. The earlier assumption that a paragraph mark is "never
+            // both inserted and deleted" is false — real review chains delete a
+            // previously-inserted mark, leaving both ins (id A) and del (id B);
+            // blind prepend then puts del before ins, which CT_ParaRPr rejects.
+            // The helper orders ins-then-del regardless of application order.
             if (pMarkRPr2.GetFirstChild<Deleted>() == null)
             {
-                pMarkRPr2.PrependChild(new Deleted
+                InsertRunPropInSchemaOrder(pMarkRPr2, new Deleted
                 {
                     Author = author,
                     Date = date,
                     Id = !string.IsNullOrEmpty(pmdId) ? pmdId : GenerateRevisionId(),
                 });
+            }
+        }
+        // BUG-DUMP-R49-1: numPrIns.*: <w:numPr><w:ins .../> records that the
+        // paragraph's list-numbering assignment was inserted as a tracked change
+        // (Reviewing pane: "Formatted: List Paragraph"). Stamp the <w:ins> child
+        // inside the existing w:numPr so the revision is faithfully round-tripped.
+        // Mirrors the paraMarkIns.* approach: no wrapping of text, only a marker
+        // inside the structural element. Added after numId/numLevel (which must
+        // be in numPr before this fires), so the w:ins sibling is present.
+        {
+            string? npiAuthor = null, npiDate = null, npiId = null;
+            bool hasNpiNs = properties.TryGetValue("numPrIns.author", out npiAuthor);
+            hasNpiNs |= properties.TryGetValue("numPrIns.date", out npiDate);
+            hasNpiNs |= properties.TryGetValue("numPrIns.id", out npiId);
+            if (hasNpiNs)
+            {
+                // BUG-DUMP-H77: a tracked numbering-insertion (<w:numPr><w:ins/></w:numPr>)
+                // frequently carries NO numId and NO ilvl, so the numId/numLevel blocks
+                // above never created the numPr. Materialize an empty numPr here so the
+                // <w:ins> marker round-trips (CT_NumPr permits ilvl?, numId?, ins?).
+                var numPr = pProps.NumberingProperties ?? (pProps.NumberingProperties = new NumberingProperties());
+                if (numPr.GetFirstChild<Inserted>() == null)
+                {
+                    var author = string.IsNullOrEmpty(npiAuthor) ? "OfficeCLI" : npiAuthor!;
+                    DateTime date = !string.IsNullOrEmpty(npiDate)
+                        && DateTime.TryParse(npiDate, null, System.Globalization.DateTimeStyles.RoundtripKind, out var npiDt)
+                        ? npiDt : DateTime.UtcNow;
+                    // CT_NumPr schema order: ilvl?, numId?, ins? — append after
+                    // ilvl/numId so the element lands at the correct position.
+                    numPr.AppendChild(new Inserted
+                    {
+                        Author = author,
+                        Date = date,
+                        Id = !string.IsNullOrEmpty(npiId) ? npiId : GenerateRevisionId(),
+                    });
+                }
             }
         }
         return resultPath;
@@ -1366,25 +1776,148 @@ public partial class WordHandler
     // inline path already wraps there; for display, Body uniquely tolerates a
     // bare m:oMathPara child (schema-legal) and is handled by its own branch.
     private static bool IsMathBlockContainer(OpenXmlElement parent) =>
-        parent is Body or SdtBlock or Footnote or Endnote or Header or Footer;
+        parent is Body or SdtBlock or Footnote or Endnote or Header or Footer
+              or TextBoxContent or Comment or SdtContentBlock;
+
+    // A plain-text SDT (<w:text/> in sdtPr) may legally hold only a single run of
+    // plain text — adding an equation (math / a block paragraph) makes the file
+    // one Word refuses to open, even though the SDK validator does not flag it.
+    // Adding an equation implies rich content, so drop the <w:text/> restriction,
+    // turning it into a rich-text SDT that accepts block-level content.
+    private static void UpgradeTextSdtForBlockContent(OpenXmlElement parent)
+    {
+        var sdt = (parent as SdtContentBlock)?.Parent as SdtBlock
+                  ?? parent.Ancestors<SdtBlock>().FirstOrDefault();
+        sdt?.SdtProperties?.GetFirstChild<SdtContentText>()?.Remove();
+    }
+
+    // BUG-DUMP-COMMENT-IN-MATH: remove comment-range markers (commentRangeStart /
+    // commentRangeEnd / commentReference, any prefix) from a verbatim math fragment
+    // before it is reconstructed. These carry stale source comment ids that no
+    // longer exist after comments.xml is renumbered; the owning comment is
+    // re-anchored separately via AddComment. Leaving an empty run wrapper behind is
+    // schema-legal (it renders nothing).
+    // Strip self-closing comment-range markers (commentRangeStart/End/Reference)
+    // from a verbatim XML slice. Used by both the equation (oMath) carrier and the
+    // SDT carrier: a comment marker that rides along verbatim keeps its SOURCE id,
+    // but comments are renumbered dense + re-anchored separately via EmitComments/
+    // AddComment, so the verbatim marker becomes a dangling stale-id reference
+    // (schema-invalid; the rebuilt doc fails to open in Word). The regex is
+    // namespace-agnostic (\w+:) so it covers w:/any prefix.
+    internal static string StripVerbatimCommentMarkers(string omml)
+    {
+        if (omml.IndexOf("comment", StringComparison.OrdinalIgnoreCase) < 0) return omml;
+        return System.Text.RegularExpressions.Regex.Replace(
+            omml,
+            @"<\w+:comment(?:RangeStart|RangeEnd|Reference)\b[^>]*/>",
+            string.Empty);
+    }
 
     private string AddEquation(OpenXmlElement parent, string parentPath, int? index, Dictionary<string, string> properties)
     {
         string resultPath;
         OpenXmlElement? newElement;
-        if (!properties.TryGetValue("formula", out var formula) && !properties.TryGetValue("text", out formula))
-            throw new ArgumentException("'formula' (or 'text') property is required for equation type");
+        // Accept `latex=` and `math=` as property aliases for `formula=` — both
+        // are pervasive in docs/usage and read naturally for an equation, and the
+        // TrackingPropertyDictionary marks them consumed so no false
+        // unsupported_property warning fires (handler-as-truth).
+        if (!properties.TryGetValue("formula", out var formula)
+            && !properties.TryGetValue("text", out formula)
+            && !properties.TryGetValue("latex", out formula)
+            && !properties.TryGetValue("math", out formula))
+            throw new ArgumentException(
+                "'formula' (or 'text' / 'latex' / 'math') property is required for equation type");
 
-        var mode = properties.GetValueOrDefault("mode", "display");
+        // A run (w:r) cannot host m:oMath/m:oMathPara — appending one produced a
+        // schema-invalid file Word refuses to open. Reject with a clear message
+        // rather than silently corrupting (exit 0).
+        if (parent is Run)
+            throw new ArgumentException(
+                "Cannot add an equation to a run (w:r). Valid parents: /body, a paragraph, "
+                + "a hyperlink, footnote, endnote, header/footer, textbox, comment, or sdtContent.");
+
+        // If the equation lands in a plain-text SDT, relax it to rich-text so the
+        // file stays openable in Word (see UpgradeTextSdtForBlockContent).
+        UpgradeTextSdtForBlockContent(parent);
+
+        // R2-fuzz-3: validate `mode` like Set does. Accept inline/display
+        // case-insensitively (mode=INLINE works); any other value is reported
+        // as unsupported (warning + exit 2) instead of silently defaulting to
+        // display. CONSISTENCY: mirrors SetElementMPara/SetElementOMath's
+        // "mode (valid: inline, display)" rejection.
+        var mode = properties.GetValueOrDefault("mode", "display").ToLowerInvariant();
+        if (properties.ContainsKey("mode") && mode is not ("inline" or "display"))
+        {
+            LastAddUnsupportedProps.Add("mode (valid: inline, display)");
+            mode = "display"; // fall back so the equation is still written
+        }
+
+        // BUG-DUMP-EQVERBATIM: prefer the verbatim <m:oMath> the dump captured
+        // (xml prop) over the LaTeX `formula` string. The formula string is lossy
+        // — it drops the per-run <w:rPr> on every <m:r> (most consequentially
+        // rFonts="Cambria Math", so a rebuilt equation renders in the body font at
+        // the wrong size) and simplifies some structures. Fall back to
+        // FormulaParser for the interactive `add equation formula=` path (no xml).
+        M.OfficeMath BuildSourceOMath()
+        {
+            if ((properties.TryGetValue("xml", out var omml) || properties.TryGetValue("omml", out omml))
+                && !string.IsNullOrEmpty(omml) && omml.Contains("oMath", StringComparison.Ordinal))
+            {
+                // BUG-DUMP-COMMENT-IN-MATH: a comment range whose End/Reference run
+                // sits INSIDE this equation rides along in the verbatim <m:oMath>,
+                // carrying the SOURCE comment id. But comments.xml is renumbered
+                // dense on replay and the comment is re-anchored separately via
+                // AddComment, so the math-borne marker keeps a now-nonexistent id —
+                // a dangling reference (silent comment loss) plus a duplicate-id
+                // desync (schema-invalid). Strip the comment-range markers from the
+                // verbatim math; the comment survives through its AddComment anchor
+                // (its end lands at the run boundary adjacent to the equation).
+                omml = StripVerbatimCommentMarkers(omml);
+                // BUG-DUMP-OLE-IN-OMATH: a MathType / Equation.DSMT4 OLE object
+                // embedded inside the verbatim math references its binary payload
+                // (<o:OLEObject r:id>) and preview image (<v:imagedata r:id>) by
+                // relationship id. The equation emit base64-inlines those parts as
+                // part{N}.* (mirroring the activex / vmlshape carriers); without
+                // recreating them here the r:ids dangle on replay — a silent
+                // embedding loss plus a validator NullReferenceException. Recreate
+                // the parts on the host part and rewrite the math's r:ids to the
+                // freshly assigned ones. Only the verbatim-xml path carries these.
+                if (properties.ContainsKey("part1.relId"))
+                {
+                    var oleHostPart = ResolveImageHostPart(parent);
+                    var rewriteOleIds = MaterializeInlinedParts(oleHostPart, properties, "equation");
+                    omml = rewriteOleIds(omml);
+                }
+                try
+                {
+                    // Root is <m:oMath> → construct directly; root is <m:oMathPara>
+                    // (display capture) → lift its inner <m:oMath>.
+                    var frag = new M.OfficeMath(omml);
+                    return frag;
+                }
+                catch
+                {
+                    try
+                    {
+                        var wrapped = new M.Paragraph(omml).GetFirstChild<M.OfficeMath>()
+                            ?? new DocumentFormat.OpenXml.OpenXmlUnknownElement(omml)
+                                .Descendants<M.OfficeMath>().FirstOrDefault();
+                        if (wrapped != null) return (M.OfficeMath)wrapped.CloneNode(true);
+                    }
+                    catch { /* malformed — fall through to the formula string */ }
+                }
+            }
+            // R3-fuzz-1: lenient parse — a too-deep/unparseable formula records
+            // a warning (exit 2) and writes a placeholder instead of throwing
+            // (exit 1 / whole-batch failure).
+            var parsed = FormulaParser.ParseLenient(formula, LastUnrecognizedLatex);
+            return parsed as M.OfficeMath ?? new M.OfficeMath(parsed.CloneNode(true));
+        }
 
         if (mode == "inline" && parent is Paragraph inlinePara)
         {
             // Insert inline math into existing paragraph
-            var mathElement = FormulaParser.Parse(formula);
-            if (mathElement is M.OfficeMath oMathInline)
-                inlinePara.AppendChild(oMathInline);
-            else
-                inlinePara.AppendChild(new M.OfficeMath(mathElement.CloneNode(true)));
+            inlinePara.AppendChild(BuildSourceOMath());
             var mathCount = inlinePara.Elements<M.OfficeMath>().Count();
             resultPath = $"{parentPath}/oMath[{mathCount}]";
             newElement = inlinePara;
@@ -1395,13 +1928,13 @@ public partial class WordHandler
             // round-trip. AddEquation accepts a hyperlink parent so the
             // emitter can replay the equation INSIDE the hyperlink rather
             // than alongside it.
-            var mathElement = FormulaParser.Parse(formula);
-            if (mathElement is M.OfficeMath oMathInline)
-                inlineHl.AppendChild(oMathInline);
-            else
-                inlineHl.AppendChild(new M.OfficeMath(mathElement.CloneNode(true)));
+            inlineHl.AppendChild(BuildSourceOMath());
             var mathCount = inlineHl.Elements<M.OfficeMath>().Count();
-            resultPath = $"{parentPath}/equation[{mathCount}]";
+            // BUG-R4-1: emit the RESOLVABLE oMath[N] segment (the resolver
+            // matches the m:oMath element by LocalName). The non-hyperlink
+            // inline branch above was fixed in R3-bt-1; this hyperlink-parent
+            // branch still returned the unresolvable equation[N].
+            resultPath = $"{parentPath}/oMath[{mathCount}]";
             newElement = inlineHl;
         }
         else if (mode == "inline" && IsMathBlockContainer(parent))
@@ -1413,10 +1946,7 @@ public partial class WordHandler
             // others). Emit a bare m:oMath instead of m:oMathPara so the math
             // renders as inline-with-text rather than as a centered display
             // equation.
-            var mathElement = FormulaParser.Parse(formula);
-            M.OfficeMath inlineOMath = mathElement is M.OfficeMath direct
-                ? direct
-                : new M.OfficeMath(mathElement.CloneNode(true));
+            M.OfficeMath inlineOMath = BuildSourceOMath();
             var hostPara = new Paragraph(inlineOMath);
             AssignParaId(hostPara);
             if (index.HasValue)
@@ -1438,14 +1968,75 @@ public partial class WordHandler
         else
         {
             // Display mode: create m:oMathPara
-            var mathContent = FormulaParser.Parse(formula);
-            M.OfficeMath oMath;
-            if (mathContent is M.OfficeMath directMath)
-                oMath = directMath;
-            else
-                oMath = new M.OfficeMath(mathContent.CloneNode(true));
+            M.OfficeMath oMath = BuildSourceOMath();
 
             var mathPara = new M.Paragraph(oMath);
+
+            // BUG-DUMP-EQDISPLAY-PPR: re-apply the source wrapper paragraph's line
+            // spacing / before-after onto the rebuilt wrapper <w:p>. Call BEFORE any
+            // bidi PrependChild / mark-rPr append so CT_PPr schema order holds
+            // (bidi < spacing < jc < rPr). Without this a 1.5x display-equation
+            // line collapsed to single spacing, compressing the page on round-trip.
+            void ApplyEqWrapperSpacing(Paragraph wp)
+            {
+                if (properties == null) return;
+                // CONSISTENCY(verbatim-ppr-supersede): when the dump carried the
+                // whole wrapper <w:pPr> verbatim, restore it intact (spacing, jc,
+                // pStyle AND the paragraph-mark <w:rPr> that sets the equation
+                // line height). Re-applying only the granular spacing/jc keys
+                // dropped the mark rPr and shifted the line box. The verbatim
+                // pPr already contains bidi when the source had it, so the RTL
+                // cascade below only ever adds a missing one.
+                if (properties.TryGetValue("wrapperPpr", out var wpprXml)
+                    && !string.IsNullOrWhiteSpace(wpprXml)
+                    && wpprXml.Contains("pPr", StringComparison.Ordinal))
+                {
+                    try
+                    {
+                        var restored = new ParagraphProperties(wpprXml);
+                        if (wp.ParagraphProperties != null) wp.ParagraphProperties.Remove();
+                        wp.PrependChild(restored);
+                        return;
+                    }
+                    catch { /* fall through to granular re-apply on malformed XML */ }
+                }
+                SpacingBetweenLines? EnsureSp()
+                {
+                    var sp = wp.ParagraphProperties ??= new ParagraphProperties();
+                    return sp.SpacingBetweenLines ??= new SpacingBetweenLines();
+                }
+                if (properties.TryGetValue("lineSpacing", out var lsE) || properties.TryGetValue("linespacing", out lsE))
+                {
+                    var sbl = EnsureSp()!;
+                    var (tw, mult) = SpacingConverter.ParseWordLineSpacing(lsE);
+                    sbl.Line = tw.ToString();
+                    sbl.LineRule = mult ? LineSpacingRuleValues.Auto : LineSpacingRuleValues.Exact;
+                }
+                if (properties.TryGetValue("lineRule", out var lrE) || properties.TryGetValue("linerule", out lrE))
+                    EnsureSp()!.LineRule = ParseLineRule(lrE);
+                if (properties.TryGetValue("spaceBefore", out var sbE) || properties.TryGetValue("spacebefore", out sbE))
+                    EnsureSp()!.Before = SpacingConverter.ParseWordSpacing(sbE).ToString();
+                if (properties.TryGetValue("spaceAfter", out var saE) || properties.TryGetValue("spaceafter", out saE))
+                    EnsureSp()!.After = SpacingConverter.ParseWordSpacing(saE).ToString();
+                // BUG-DUMP-EQWRAP-JC: re-apply the wrapper paragraph's own
+                // justification (distinct from the math align). Schema order in
+                // CT_PPr is spacing < jc, and this runs before bidi/mark-rPr, so
+                // appending jc here is order-safe.
+                if (properties.TryGetValue("wrapperAlign", out var waE) && !string.IsNullOrWhiteSpace(waE))
+                {
+                    var jc = waE.Trim().ToLowerInvariant() switch
+                    {
+                        "justify" or "both" => "both",
+                        "center" => "center",
+                        "right" or "end" => "right",
+                        "left" or "start" => "left",
+                        _ => waE.Trim()
+                    };
+                    var pp = wp.ParagraphProperties ??= new ParagraphProperties();
+                    pp.Justification = new Justification { Val = new EnumValue<JustificationValues>(
+                        new JustificationValues(jc)) };
+                }
+            }
 
             // BUG-DUMP19-02: apply m:oMathParaPr/m:jc when caller passes `align`
             // so block-equation alignment round-trips. Schema requires
@@ -1481,6 +2072,7 @@ public partial class WordHandler
                 // Wrap m:oMathPara in w:p for schema validity
                 var wrapPara = new Paragraph(mathPara);
                 AssignParaId(wrapPara);
+                ApplyEqWrapperSpacing(wrapPara);
 
                 // CONSISTENCY(rtl-cascade): inherit pPr/bidi and paragraph-mark
                 // rPr/rtl from the host paragraph so the wrapper preserves the
@@ -1554,6 +2146,7 @@ public partial class WordHandler
                 // flatten to /oMathPara[N] the way Body does in NavigateToElement).
                 var wrapPara = new Paragraph(mathPara);
                 AssignParaId(wrapPara);
+                ApplyEqWrapperSpacing(wrapPara);
                 if (index.HasValue)
                 {
                     var children = insertTarget.ChildElements.ToList();
@@ -1566,11 +2159,28 @@ public partial class WordHandler
                 {
                     AppendToParent(insertTarget, wrapPara);
                 }
+                // When the caller targeted a PARAGRAPH inside the container
+                // (insertAfter set), parentPath points at that child paragraph,
+                // not the container — strip the trailing segment so the result is
+                // /header/p[@paraId=X]/oMathPara[1], not the doubly-nested
+                // /header/p[target]/p[@paraId=X]/oMathPara[1] (unresolvable).
+                // Mirrors the Body branch's bodyPath derivation.
+                var containerPath = insertAfter != null
+                    ? parentPath.Substring(0, parentPath.LastIndexOf('/'))
+                    : parentPath;
                 var pIdx = insertTarget.Elements<Paragraph>().Count();
-                resultPath = $"{parentPath}/{BuildParaPathSegment(wrapPara, pIdx)}/oMathPara[1]";
+                resultPath = $"{containerPath}/{BuildParaPathSegment(wrapPara, pIdx)}/oMathPara[1]";
             }
             else
             {
+                // Cell display equation: the m:oMathPara is appended INTO the
+                // existing host paragraph (the cell paragraph), so that paragraph
+                // IS the wrapper. Re-apply its spacing/justification here — the
+                // new-wrapPara branches above never run for this case, so without
+                // this a cell equation lost its line height + jc, collapsing the
+                // line and drifting later content across page boundaries.
+                if (parent is Paragraph cellWrapPara)
+                    ApplyEqWrapperSpacing(cellWrapPara);
                 AppendToParent(parent, mathPara);
                 resultPath = $"{parentPath}/oMathPara[1]";
             }
@@ -1616,6 +2226,17 @@ public partial class WordHandler
         properties.TryGetValue("revision.author", out trackChangeAuthor);
         properties.TryGetValue("revision.date", out trackChangeDate);
         properties.TryGetValue("revision.id", out trackChangeId);
+        // BUG-DUMP-DELININS: a run that is BOTH inserted and deleted
+        // (<w:ins><w:del><w:r><w:delText>) — one reviewer inserts text, another
+        // deletes that insertion. The dump captures the outer ins as
+        // revision.* and the inner del as revision.nested.*. Without rebuilding
+        // both wrappers the deletion is lost and the text un-deletes.
+        string? nestedTcKind = null, nestedTcAuthor = null, nestedTcDate = null, nestedTcId = null;
+        if (properties.TryGetValue("revision.nested.type", out var nTcKindRaw))
+            nestedTcKind = nTcKindRaw?.Trim().ToLowerInvariant();
+        properties.TryGetValue("revision.nested.author", out nestedTcAuthor);
+        properties.TryGetValue("revision.nested.date", out nestedTcDate);
+        properties.TryGetValue("revision.nested.id", out nestedTcId);
 
         // High-level inference: if a revision.* sub-key is present
         // (author/date/id) without an explicit `revision.type=<kind>` literal,
@@ -1662,8 +2283,17 @@ public partial class WordHandler
             nrEaTheme = rfEAT;
         if (properties.TryGetValue("font.csTheme", out var rfCST) || properties.TryGetValue("font.cstheme", out rfCST))
             nrCsTheme = rfCST;
+        // BUG-DUMP-R31-2: <w:rFonts w:hint> font-slot selector on an explicit
+        // `add r` run. Bind it on the SAME curated RunFonts as the other slots
+        // (not via the generic TypedAttributeFallback at the tail) so a run
+        // carrying ONLY a hint (no ea/ascii/…) still materializes a <w:rFonts>
+        // — TypedAttributeFallback's generic binding for a hint-only run is
+        // fragile (the project conventions: schema reflection is a last-resort fallback,
+        // not the canonical path). The hint composes with ascii/hAnsi/ea/cs.
+        string? nrHint = properties.TryGetValue("font.hint", out var rfHintVal) ? rfHintVal : null;
         if (nrAscii != null || nrHAnsi != null || nrEa != null || nrCs != null
-            || nrAsciiTheme != null || nrHAnsiTheme != null || nrEaTheme != null || nrCsTheme != null)
+            || nrAsciiTheme != null || nrHAnsiTheme != null || nrEaTheme != null || nrCsTheme != null
+            || nrHint != null)
         {
             var nrFonts = new RunFonts();
             if (nrAscii != null) nrFonts.Ascii = nrAscii;
@@ -1678,6 +2308,18 @@ public partial class WordHandler
                 nrFonts.EastAsiaTheme = new EnumValue<ThemeFontValues>(new ThemeFontValues(nrEaTheme));
             if (nrCsTheme != null)
                 nrFonts.ComplexScriptTheme = new EnumValue<ThemeFontValues>(new ThemeFontValues(nrCsTheme));
+            if (nrHint != null)
+            {
+                var nrHintLower = nrHint.Trim().ToLowerInvariant();
+                var nrHintEnum = nrHintLower switch
+                {
+                    "eastasia" => (FontTypeHintValues?)FontTypeHintValues.EastAsia,
+                    "cs" or "complexscript" or "complex" => FontTypeHintValues.ComplexScript,
+                    "default" => FontTypeHintValues.Default,
+                    _ => null,
+                };
+                if (nrHintEnum.HasValue) nrFonts.Hint = nrHintEnum.Value;
+            }
             newRProps.AppendChild(nrFonts);
         }
         if (properties.TryGetValue("size", out var rSize) || properties.TryGetValue("font.size", out rSize) || properties.TryGetValue("fontsize", out rSize))
@@ -1693,18 +2335,30 @@ public partial class WordHandler
             else if (IsExplicitFalseAddOverride(rBold))
                 newRProps.Bold = new Bold { Val = OnOffValue.FromBoolean(false) };
         }
-        if ((properties.TryGetValue("bold.cs", out var rBoldCs) || properties.TryGetValue("font.bold.cs", out rBoldCs))
-            && IsTruthy(rBoldCs))
-            newRProps.BoldComplexScript = new BoldComplexScript();
+        if (properties.TryGetValue("bold.cs", out var rBoldCs) || properties.TryGetValue("font.bold.cs", out rBoldCs))
+        {
+            // BUG-DUMP-BCS-FALSE: honor an explicit complex-script-bold OFF so a
+            // run that overrides a bold style (<w:bCs w:val="0"/>) round-trips —
+            // mirrors bare bold/italic. On-only dropped the override and the run
+            // re-inherited the style's bold (Arabic headings rendered bold).
+            if (IsTruthy(rBoldCs)) newRProps.BoldComplexScript = new BoldComplexScript();
+            else if (IsExplicitFalseAddOverride(rBoldCs))
+                newRProps.BoldComplexScript = new BoldComplexScript { Val = OnOffValue.FromBoolean(false) };
+        }
         if (properties.TryGetValue("italic", out var rItalic) || properties.TryGetValue("font.italic", out rItalic))
         {
             if (IsTruthy(rItalic)) newRProps.Italic = new Italic();
             else if (IsExplicitFalseAddOverride(rItalic))
                 newRProps.Italic = new Italic { Val = OnOffValue.FromBoolean(false) };
         }
-        if ((properties.TryGetValue("italic.cs", out var rItalicCs) || properties.TryGetValue("font.italic.cs", out rItalicCs))
-            && IsTruthy(rItalicCs))
-            newRProps.ItalicComplexScript = new ItalicComplexScript();
+        if (properties.TryGetValue("italic.cs", out var rItalicCs) || properties.TryGetValue("font.italic.cs", out rItalicCs))
+        {
+            // BUG-DUMP-BCS-FALSE: explicit complex-script-italic OFF override
+            // (mirrors bold.cs above + bare italic).
+            if (IsTruthy(rItalicCs)) newRProps.ItalicComplexScript = new ItalicComplexScript();
+            else if (IsExplicitFalseAddOverride(rItalicCs))
+                newRProps.ItalicComplexScript = new ItalicComplexScript { Val = OnOffValue.FromBoolean(false) };
+        }
         if (properties.TryGetValue("size.cs", out var rSizeCs) || properties.TryGetValue("font.size.cs", out rSizeCs))
         {
             newRProps.FontSizeComplexScript = new FontSizeComplexScript
@@ -1718,18 +2372,30 @@ public partial class WordHandler
             // names (accent1, dark2, hyperlink, …); same logic as
             // ApplyRunFormatting in WordHandler.Helpers.cs.
             // CONSISTENCY(color-auto): see WordHandler.Helpers.cs ApplyRunFormatting.
-            if (string.Equals(rColor, "auto", StringComparison.OrdinalIgnoreCase))
+            // BUG-DUMP-R44-1: split the ';themeColor=…' tail first so a direct
+            // run color carrying both an explicit hex AND a theme linkage (e.g.
+            // "#FFFFFF;themeColor=background1") keeps the hex as w:val and stamps
+            // the theme attrs — instead of SanitizeHex mangling the whole string
+            // (and the old code collapsing theme-only to garbage). Mirrors the
+            // ApplyRunFormatting case "color" fix.
+            var (rColorPos, rColorTheme) = ExtractThemeTail(rColor);
+            if (string.Equals(rColorPos, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                newRProps.Color = new Color { Val = "auto" };
+            }
+            else if (rColorPos.Length == 0 && rColorTheme.Count > 0)
             {
                 newRProps.Color = new Color { Val = "auto" };
             }
             else
             {
-                var rSchemeName = OfficeCli.Core.ParseHelpers.NormalizeSchemeColorName(rColor);
+                var rSchemeName = OfficeCli.Core.ParseHelpers.NormalizeSchemeColorName(rColorPos);
                 if (rSchemeName != null)
                     newRProps.Color = new Color { Val = "auto", ThemeColor = new EnumValue<ThemeColorValues>(new ThemeColorValues(rSchemeName)) };
                 else
-                    newRProps.Color = new Color { Val = SanitizeHex(rColor) };
+                    newRProps.Color = new Color { Val = SanitizeHex(rColorPos) };
             }
+            ApplyColorTheme(newRProps.Color, rColorTheme);
         }
         if (properties.TryGetValue("underline", out var rUnderline) || properties.TryGetValue("font.underline", out rUnderline))
         {
@@ -1835,7 +2501,8 @@ public partial class WordHandler
                 {
                     "superscript" or "super" => VerticalPositionValues.Superscript,
                     "subscript" or "sub" => VerticalPositionValues.Subscript,
-                    _ => VerticalPositionValues.Baseline
+                    "baseline" => VerticalPositionValues.Baseline,
+                    _ => throw new ArgumentException($"Invalid 'vertAlign' value: '{rVertAlign}'. Valid values: superscript, subscript, baseline."),
                 }
             };
         }
@@ -1846,37 +2513,21 @@ public partial class WordHandler
         if (properties.TryGetValue("charspacing", out var rCharSp) || properties.TryGetValue("charSpacing", out rCharSp)
             || properties.TryGetValue("letterspacing", out rCharSp) || properties.TryGetValue("letterSpacing", out rCharSp))
         {
-            var csPt = rCharSp.EndsWith("pt", StringComparison.OrdinalIgnoreCase)
-                ? ParseHelpers.SafeParseDouble(rCharSp[..^2], "charspacing")
-                : ParseHelpers.SafeParseDouble(rCharSp, "charspacing");
-            newRProps.Spacing = new Spacing { Val = (int)Math.Round(csPt * 20, MidpointRounding.AwayFromZero) };
+            int rCsTwips = rCharSp.EndsWith("pt", StringComparison.OrdinalIgnoreCase)
+                ? (int)Math.Round(ParseHelpers.SafeParseDouble(rCharSp[..^2], "charspacing") * 20, MidpointRounding.AwayFromZero)
+                : (int)Math.Round(ParseHelpers.SafeParseDouble(rCharSp, "charspacing"), MidpointRounding.AwayFromZero);
+            newRProps.Spacing = new Spacing { Val = rCsTwips };
         }
-        if (properties.TryGetValue("shd", out var rShd) || properties.TryGetValue("shading", out rShd))
+        if (properties.TryGetValue("shd", out var rShd) || properties.TryGetValue("shading", out rShd)
+            || properties.TryGetValue("fill", out rShd))
         {
-            var shdParts = rShd.Split(';');
-            var shd = new Shading();
-            if (shdParts.Length == 1)
-            {
-                shd.Val = ShadingPatternValues.Clear;
-                shd.Fill = SanitizeHex(shdParts[0]);
-            }
-            else if (shdParts.Length >= 2)
-            {
-                var addRunPatternPart = shdParts[0].TrimStart('#');
-                if (addRunPatternPart.Length >= 6 && addRunPatternPart.All(char.IsAsciiHexDigit))
-                {
-                    Console.Error.WriteLine($"Warning: '{shdParts[0]}' looks like a color in the pattern position. Auto-swapping to: clear;{shdParts[0]}");
-                    shd.Val = ShadingPatternValues.Clear;
-                    shd.Fill = SanitizeHex(shdParts[0]);
-                }
-                else
-                {
-                    WarnIfShadingOrderWrong(shdParts[0]); shd.Val = new ShadingPatternValues(shdParts[0]);
-                    shd.Fill = SanitizeHex(shdParts[1]);
-                    if (shdParts.Length >= 3) shd.Color = SanitizeHex(shdParts[2]);
-                }
-            }
-            newRProps.Shading = shd;
+            // BUG-DUMP-R41-4: route through the shared ParseShadingValue so the
+            // run-level <w:shd> theme-linkage (themeFill=…/themeColor=…) tail
+            // round-trips; preserves the prior VAL;FILL;COLOR semantics.
+            // CONSISTENCY(shd-canonical-fill): `fill` is the canonical Get key
+            // for a solid run shading — accept it as an Add alias so dump→batch
+            // (which now carries `fill`) replays via `add run --prop fill=…`.
+            newRProps.Shading = ParseShadingValue(rShd);
         }
 
         // w14 text effects
@@ -1915,6 +2566,14 @@ public partial class WordHandler
         }
 
         newRun.AppendChild(newRProps);
+        // Run-level w14 effects + OpenType typographic toggles (textOutline/
+        // textFill/w14shadow/w14glow/w14reflection/ligatures/numForm/numSpacing).
+        // AddParagraph routes these through ApplyW14Effects for its implicit run;
+        // the explicit `add r` path must do the same or a multi-run paragraph
+        // (whose runs each emit as `add r`) drops them. These keys are listed in
+        // addRunCuratedBare below so the bare-key fallback doesn't also flag them
+        // UNSUPPORTED after ApplyW14Effects consumes them.
+        ApplyW14Effects(newRun, properties);
         // BUG-DUMP7-01: a run carrying `sym=font:hex` carries a <w:sym/> glyph.
         // The dump surfaces the resolved Unicode codepoint of that glyph as the
         // LEADING character of `text` (GetRunText walks children in order: the
@@ -1925,7 +2584,55 @@ public partial class WordHandler
         // the visual output (cached glyph in body font + the <w:sym/>); dropping
         // the remaining text entirely (the old behaviour) silently lost a run
         // that mixed <w:sym/> + <w:t>WORLD</w:t> into a sym-only run.
-        if (properties.TryGetValue("sym", out var symRaw) && !string.IsNullOrEmpty(symRaw))
+        // BUG-DUMP-R40-2: a run carrying annotationRef=true is the comment
+        // reference mark (<w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr>
+        // <w:annotationRef/></w:r>) that opens every Word-authored comment body.
+        // The rPr (rStyle) is already built above; append the <w:annotationRef/>
+        // mark and emit NO <w:t> (the source run carries no literal text — only
+        // the mark). Dropping it lost the clickable comment-reference glyph.
+        if (properties.TryGetValue("annotationRef", out var annRefRaw) && IsTruthy(annRefRaw))
+        {
+            newRun.AppendChild(new AnnotationReferenceMark());
+        }
+        // BUG-DUMP-HYPHEN-CELL: round-trip a STRUCTURAL hyphen element
+        // (<w:noBreakHyphen/> / <w:softHyphen/>) so it survives in ANY host —
+        // table cells, headers, footers — not just /body. The dump emits
+        // `hyphen=noBreak|soft`; the cached glyph (U+2011 / U+00AD) sits at its
+        // source position inside `text` (GetRunText surfaces it), so split `text`
+        // at that glyph and emit text-before, <element>, text-after in source
+        // order — mirroring the <w:sym> interleave handling above. A hyphen-only
+        // source run (the common case: <w:r><w:noBreakHyphen/></w:r>) carries no
+        // glyph in `text` and emits just the element. Replaces the lossy
+        // degrade-to-literal-glyph path for non-/body hyphen runs.
+        else if (properties.TryGetValue("hyphen", out var hyphenRaw) && !string.IsNullOrEmpty(hyphenRaw))
+        {
+            var hyphenKind = hyphenRaw.Trim().ToLowerInvariant();
+            OpenXmlElement MakeHyphen() => hyphenKind switch
+            {
+                "soft" or "softhyphen" or "00ad" => new SoftHyphen(),
+                _ => new NoBreakHyphen(), // "nobreak"/"nonbreaking"/"2011"/default
+            };
+            var glyph = hyphenKind is "soft" or "softhyphen" or "00ad" ? "­" : "‑";
+            var runText = properties.GetValueOrDefault("text", "");
+            int g = runText.IndexOf(glyph, StringComparison.Ordinal);
+            if (g >= 0)
+            {
+                var before = runText[..g];
+                var after = runText[(g + 1)..];
+                if (!string.IsNullOrEmpty(before)) AppendTextWithBreaks(newRun, before);
+                newRun.AppendChild(MakeHyphen());
+                if (!string.IsNullOrEmpty(after)) AppendTextWithBreaks(newRun, after);
+            }
+            else
+            {
+                // No cached glyph in `text` — hyphen-only run (or text carries no
+                // glyph): emit the element, then any literal text after it.
+                newRun.AppendChild(MakeHyphen());
+                if (!string.IsNullOrEmpty(runText))
+                    AppendTextWithBreaks(newRun, runText);
+            }
+        }
+        else if (properties.TryGetValue("sym", out var symRaw) && !string.IsNullOrEmpty(symRaw))
         {
             var colon = symRaw.LastIndexOf(':');
             string symFont = colon > 0 ? symRaw[..colon] : "";
@@ -1933,28 +2640,70 @@ public partial class WordHandler
             var sym = new SymbolChar();
             if (!string.IsNullOrEmpty(symFont)) sym.Font = symFont;
             if (!string.IsNullOrEmpty(symHex)) sym.Char = symHex.ToUpperInvariant();
-            newRun.AppendChild(sym);
 
-            // Strip the leading PUA glyph (the dump-prepended cached codepoint)
-            // from `text`; what remains is the run's real literal <w:t> content.
+            // BUG-DUMP-R44-2: the <w:sym> and any literal <w:t> must round-trip
+            // in their SOURCE child order. GetRunText walks children in document
+            // order, so the dump-cached glyph (the SymbolChar's PUA codepoint)
+            // sits at the glyph's ACTUAL position within `text` — leading when
+            // <w:sym> precedes <w:t> ("Symbol "), trailing when <w:t>
+            // precedes <w:sym> ("Symbol "). The old code unconditionally
+            // appended <w:sym> first and only stripped a LEADING glyph, which (a)
+            // hoisted the symbol before the text and (b) left a trailing glyph
+            // doubled as literal <w:t>. Split `text` at the glyph's index and
+            // emit text-before, <w:sym>, text-after in order — preserving the
+            // source interleave and stripping exactly the cached glyph wherever
+            // it sits.
             var runText = properties.GetValueOrDefault("text", "");
+            string glyph = "";
             if (!string.IsNullOrEmpty(symHex)
                 && int.TryParse(symHex, System.Globalization.NumberStyles.HexNumber,
                     System.Globalization.CultureInfo.InvariantCulture, out var symCode))
+                glyph = char.ConvertFromUtf32(symCode);
+
+            int g = glyph.Length > 0 ? runText.IndexOf(glyph, StringComparison.Ordinal) : -1;
+            if (g >= 0)
             {
-                var glyph = char.ConvertFromUtf32(symCode);
-                if (runText.StartsWith(glyph, StringComparison.Ordinal))
-                    runText = runText[glyph.Length..];
+                // text-before-glyph → <w:sym> → text-after-glyph (source order).
+                var before = runText[..g];
+                var after = runText[(g + glyph.Length)..];
+                if (!string.IsNullOrEmpty(before)) AppendTextWithBreaks(newRun, before);
+                newRun.AppendChild(sym);
+                if (!string.IsNullOrEmpty(after)) AppendTextWithBreaks(newRun, after);
             }
-            // Only emit a <w:t> when real text survives — a sym-only run leaves
-            // runText empty here and must NOT gain a spurious empty <w:t>.
-            if (!string.IsNullOrEmpty(runText))
-                AppendTextWithBreaks(newRun, runText);
+            else
+            {
+                // No cached glyph found in `text` (e.g. unresolvable codepoint)
+                // — preserve the legacy shape: <w:sym> first, then any literal
+                // text. Only emit a <w:t> when real text survives so a sym-only
+                // run never gains a spurious empty <w:t>.
+                newRun.AppendChild(sym);
+                if (!string.IsNullOrEmpty(runText))
+                    AppendTextWithBreaks(newRun, runText);
+            }
         }
         else
         {
             var runText = properties.GetValueOrDefault("text", "");
             AppendTextWithBreaks(newRun, runText);
+        }
+
+        // BUG-DUMP-PTABTEXT: a run that mixed a <w:ptab/> with text/delText carries
+        // the positional tab as inline props (Navigation kept it a `run` so the
+        // co-resident text survived). Rebuild the <w:ptab/> ahead of the text
+        // (ptab-then-text, the source convention) so BOTH round-trip. The later
+        // ins/del wrapper (if any) leaves the ptab in place and only converts <w:t>.
+        if (properties.TryGetValue("ptabInline", out var ptInline) && IsTruthy(ptInline))
+        {
+            var inlinePtab = new PositionalTab();
+            if (properties.TryGetValue("ptabInline.align", out var piAlign) && !string.IsNullOrWhiteSpace(piAlign))
+                inlinePtab.Alignment = ParsePtabAlignment(piAlign);
+            if (properties.TryGetValue("ptabInline.relativeTo", out var piRel) && !string.IsNullOrWhiteSpace(piRel))
+                inlinePtab.RelativeTo = ParsePtabRelativeTo(piRel);
+            if (properties.TryGetValue("ptabInline.leader", out var piLead) && !string.IsNullOrWhiteSpace(piLead))
+                inlinePtab.Leader = ParsePtabLeader(piLead);
+            var firstContent = newRun.Elements().FirstOrDefault(e => e is not RunProperties);
+            if (firstContent != null) newRun.InsertBefore(inlinePtab, firstContent);
+            else newRun.AppendChild(inlinePtab);
         }
 
         // Dotted-key fallback: same generic helper as Set's run path.
@@ -1977,10 +2726,16 @@ public partial class WordHandler
             "charspacing", "letterspacing",
             "caps", "smallcaps", "allcaps",
             "boldcs", "italiccs", "sizecs",
-            "shd", "shading",
+            "shd", "shading", "fill",
             "rstyle", "rStyle",
+            "annotationRef", "annotationref",
+            "hyphen",
             "textoutline", "textfill", "w14shadow", "w14glow", "w14reflection",
-            "field", "formula", "ref", "id",
+            // OpenType typographic toggles applied via ApplyW14Effects above.
+            "ligatures", "numform", "numspacing",
+            // R53-A: link / href / url consumed by the post-insertion
+            // hyperlink-wrap block below (mirrors pptx Add vocabulary).
+            "link", "href", "url",
             // BUG-DUMP5-10: consumed up-front for the w:ins/w:del wrapper
             // emit at the bottom of this method. Bare `revision` is no
             // longer a valid key — creation = `revision.type`, action =
@@ -1988,6 +2743,9 @@ public partial class WordHandler
             "revision.type",
             // BUG-DUMP7-01: consumed up-front to emit <w:sym/> in place of <w:t>.
             "sym",
+            // BUG-DUMP-PTABTEXT: consumed above to rebuild an inline <w:ptab/>
+            // that shared a run with text.
+            "ptabInline", "ptabInline.align", "ptabInline.relativeTo", "ptabInline.leader",
             // CONSISTENCY(markRPr-inherit-opt-out): consumed up-front (line ~1587)
             // to suppress markRPr→rPr type-fill on dump→batch replay. Not a real
             // OOXML attribute — pure inheritance toggle. Without this entry the
@@ -2046,6 +2804,10 @@ public partial class WordHandler
                 case "font.eatheme":
                 case "font.eastasiatheme":
                 case "font.cstheme":
+                // BUG-DUMP-R31-2: font.hint consumed by the curated RunFonts
+                // block above; skip the typed-attr fallback so it isn't
+                // re-applied or flagged UNSUPPORTED.
+                case "font.hint":
                 // CS run flags (<w:bCs/> / <w:iCs/> / <w:szCs/>) — the
                 // run-add block above writes them through ApplyRunFormatting;
                 // dotted-fallback can't resolve the dotted name into the
@@ -2085,12 +2847,26 @@ public partial class WordHandler
                 case "lang.cs":
                 case "lang.complexscript":
                 case "lang.bidi":
+                // BUG-DUMP-R47-1: underline.color (and aliases) must route
+                // through ApplyRunFormatting so the <w:u> lands in CT_RPr
+                // schema order (InsertRunPropInSchemaOrder hoists it before any
+                // w14 extension block). TypedAttributeFallback below appends at
+                // the END of rPr — past an already-emitted <w14:textFill> — which
+                // is schema-invalid ("unexpected child w:u"). Mirrors lang.*.
+                case "underline.color":
+                case "font.underline.color":
                     if (ApplyRunFormatting(newRProps, key, value)) continue;
                     break;
             }
             if (Core.TypedAttributeFallback.TrySet(newRProps, key, value)) continue;
             LastAddUnsupportedProps.Add(key);
         }
+
+        // BUG-DUMP-R71-RPR-ORDER: the run rPr was built across mixed paths
+        // (SDK setters, ApplyRunFormatting, raw AppendChild for rFonts/sz, and
+        // TypedAttributeFallback tail-appends), any of which can leave a child
+        // out of CT_RPr order. Normalize once now so the emitted run validates.
+        NormalizeRunPropsSchemaOrder(newRProps);
 
         // Use ChildElements for index lookup so ResolveAnchorPosition's
         // childElement-indexed result lines up. If index points at
@@ -2116,7 +2892,7 @@ public partial class WordHandler
             }
             // CONSISTENCY(run-path-index): match navigation's r[N] enumeration
             // (Descendants<Run>() minus comment-reference runs) via GetAllRuns.
-            var runPosIdx = GetAllRuns(targetPara).IndexOf(newRun) + 1;
+            var runPosIdx = PathIndex.FromArrayIndex(GetAllRuns(targetPara).IndexOf(newRun));
             // CONSISTENCY(para-path-canonical): canonicalize to paraId-form.
             // For hyperlink-parented runs, parentPath already includes the
             // hyperlink segment; emit a hyperlink-scoped result path.
@@ -2152,8 +2928,49 @@ public partial class WordHandler
             }
             else
             {
-                var runCount = GetAllRuns(targetPara).IndexOf(newRun) + 1;
+                var runCount = PathIndex.FromArrayIndex(GetAllRuns(targetPara).IndexOf(newRun));
                 resultPath = $"{ReplaceTrailingParaSegment(parentPath, targetPara)}/r[{runCount}]";
+            }
+        }
+
+        // R53-A: AddRun supports a `link=`/`href=`/`url=` shortcut that wraps
+        // the newly inserted run in a <w:hyperlink> with the corresponding
+        // relationship — same vocabulary the pptx Add accepts and the docx
+        // hyperlink Add supports. Without this, link= surfaced as an
+        // UNSUPPORTED warning and no rel was created.
+        if (targetHyperlink == null
+            && (properties.TryGetValue("link", out var runLink)
+                || properties.TryGetValue("href", out runLink)
+                || properties.TryGetValue("url", out runLink))
+            && !string.IsNullOrWhiteSpace(runLink))
+        {
+            var hlRunHost = ResolveHostPart(targetPara);
+            bool runLinkIsFragment = runLink.StartsWith('#');
+            Uri? runLinkUri;
+            if (runLinkIsFragment)
+            {
+                runLinkUri = new Uri(runLink, UriKind.Relative);
+            }
+            else if (Uri.TryCreate(runLink, UriKind.Absolute, out runLinkUri))
+            {
+                Core.HyperlinkUriValidator.RequireSafeScheme(runLink, "link");
+                runLinkUri = new Uri(PercentEncodeUri(runLink), UriKind.Absolute);
+            }
+            else if (!Uri.TryCreate(runLink, UriKind.Relative, out runLinkUri))
+            {
+                throw new ArgumentException($"Invalid run link URL '{runLink}'. Expected an absolute URI, relative target, or fragment-only anchor (e.g. '#bookmark').");
+            }
+            string runHlRelId = hlRunHost.AddHyperlinkRelationship(runLinkUri!, isExternal: !runLinkIsFragment).Id;
+            var runHlWrap = new Hyperlink { Id = runHlRelId };
+            var newRunParent = newRun.Parent;
+            if (newRunParent != null)
+            {
+                newRunParent.ReplaceChild(runHlWrap, newRun);
+                runHlWrap.AppendChild(newRun);
+                // Recompute resultPath to point at the run inside the hyperlink.
+                var rebuiltHlIdx = targetPara.Elements<Hyperlink>()
+                    .TakeWhile(h => !ReferenceEquals(h, runHlWrap)).Count() + 1;
+                resultPath = $"{ReplaceTrailingParaSegment(parentPath, targetPara)}/hyperlink[{rebuiltHlIdx}]/r[1]";
             }
         }
 
@@ -2173,8 +2990,12 @@ public partial class WordHandler
             var rPr = newRun.GetFirstChild<RunProperties>()
                    ?? newRun.PrependChild(new RunProperties());
             var rprChange = new RunPropertiesChange();
-            if (!string.IsNullOrEmpty(trackChangeAuthor))
-                rprChange.Author = trackChangeAuthor;
+            // BUG-DUMP-PPRCHANGE-AUTHOR (run side): w:author is REQUIRED on
+            // CT_TrackChange (rPrChange) — same schema rule as pPrChange above.
+            // An empty-author source marker (w:author="") must round-trip as an
+            // empty attribute, not a dropped one (which fails validation and
+            // triggers Word repair-on-open).
+            rprChange.Author = trackChangeAuthor ?? "";
             // BUG-R4F-03: RoundtripKind keeps a …Z date in Utc (see above).
             if (!string.IsNullOrEmpty(trackChangeDate)
                 && DateTime.TryParse(trackChangeDate, null, System.Globalization.DateTimeStyles.RoundtripKind, out var tcfDate))
@@ -2187,6 +3008,12 @@ public partial class WordHandler
             // property set" — minimal marker form).
             rprChange.AppendChild(new RunProperties());
             rPr.AppendChild(rprChange);
+            // BUG-DUMP-R43-8: restore the prior-property snapshot the dump
+            // captured (revision.beforeXml) so Word's Reject-Change recovers
+            // the original run formatting instead of an empty marker.
+            if (properties.TryGetValue("revision.beforeXml", out var rTcBeforeXml)
+                && !string.IsNullOrWhiteSpace(rTcBeforeXml))
+                ApplyBeforeXmlSnapshot(rprChange, rTcBeforeXml);
         }
         if (trackChangeKind == "ins" || trackChangeKind == "del")
         {
@@ -2233,8 +3060,37 @@ public partial class WordHandler
                         t.Parent?.ReplaceChild(dt, t);
                     }
                 }
-                parentEl.ReplaceChild(wrapper, newRun);
-                wrapper.AppendChild(newRun);
+                // BUG-DUMP-DELININS: rebuild the <w:ins><w:del> stack for a run
+                // that is both inserted and deleted. The wrapper above is the
+                // OUTER ins; insert an INNER del between it and the run so the
+                // shape is <w:ins><w:del><w:r><w:delText>. ECMA-376 permits only
+                // ins⊃del nesting, so this fires only for revision.type=ins +
+                // revision.nested.type=del.
+                if (trackChangeKind == "ins" && nestedTcKind == "del")
+                {
+                    var innerDel = new DeletedRun();
+                    if (!string.IsNullOrEmpty(nestedTcAuthor)) innerDel.Author = nestedTcAuthor;
+                    if (!string.IsNullOrEmpty(nestedTcDate)
+                        && DateTime.TryParse(nestedTcDate, null, System.Globalization.DateTimeStyles.RoundtripKind, out var ndDate))
+                        innerDel.Date = ndDate;
+                    innerDel.Id = !string.IsNullOrEmpty(nestedTcId) ? nestedTcId : GenerateRevisionId();
+                    // The deleted run's text must ride in <w:delText>.
+                    foreach (var t in newRun.Elements<Text>().ToList())
+                    {
+                        var dt = new DeletedText(t.Text ?? "") { Space = t.Space };
+                        t.Parent?.ReplaceChild(dt, t);
+                    }
+                    // newRun is still a child of parentEl here — swap in the
+                    // outer ins, then nest del then the run: <w:ins><w:del><w:r>.
+                    parentEl.ReplaceChild(wrapper, newRun);
+                    wrapper.AppendChild(innerDel);
+                    innerDel.AppendChild(newRun);
+                }
+                else
+                {
+                    parentEl.ReplaceChild(wrapper, newRun);
+                    wrapper.AppendChild(newRun);
+                }
             }
         }
         // moveFrom / moveTo: low-level OOXML synthesis primitives for
@@ -2281,6 +3137,27 @@ public partial class WordHandler
                     WrapRunAsMoveFrom(newRun, moveAuthor, moveDate, trackChangeId!);
                 else
                     WrapRunAsMoveTo(newRun, moveAuthor, moveDate, trackChangeId!);
+                // BUG-DUMP-MOVE-DEL: a run that is BOTH moved AND deleted
+                // (<w:moveFrom|moveTo><w:del><w:r>) must keep its inner deletion —
+                // otherwise the moved-and-deleted text resurfaces as live, accepted
+                // content (meaning change). Insert a <w:del> between the move wrapper
+                // and the run and convert <w:t> to <w:delText>, mirroring ins⊃del.
+                if (nestedTcKind == "del" && newRun.Parent != null)
+                {
+                    var moveParent = newRun.Parent;
+                    var innerDel = new DeletedRun
+                    {
+                        Id = !string.IsNullOrEmpty(nestedTcId) ? nestedTcId : GenerateRevisionId()
+                    };
+                    if (!string.IsNullOrEmpty(nestedTcAuthor)) innerDel.Author = nestedTcAuthor;
+                    if (!string.IsNullOrEmpty(nestedTcDate)
+                        && DateTime.TryParse(nestedTcDate, null, System.Globalization.DateTimeStyles.RoundtripKind, out var mvNdDate))
+                        innerDel.Date = mvNdDate;
+                    foreach (var t in newRun.Elements<Text>().ToList())
+                        t.Parent?.ReplaceChild(new DeletedText(t.Text ?? "") { Space = t.Space }, t);
+                    moveParent.ReplaceChild(innerDel, newRun);
+                    innerDel.AppendChild(newRun);
+                }
             }
         }
 
@@ -2355,24 +3232,30 @@ public partial class WordHandler
         // illegal control chars before constructing Text nodes. Without this, the
         // resident process saves a corrupt DOM and surfaces "save failed — data may
         // be lost" only on close, costing the user their edits.
-        Core.ParseHelpers.ValidateXmlText(text, "text");
+        Core.ParseHelpers.ValidateXmlText(text, "text", allowSoftBreakChar: true);
         // CONSISTENCY(escape-sequences): cross-handler convention — `\n` / `\t`
         // two-char escapes in --prop text= are interpreted as real newline /
         // tab. Mirrors PPTX shape-text and Excel cell-value handling. CRLF/CR
         // collapsed afterwards so all break forms route through <w:br/>.
         // CONSISTENCY(text-escape-boundary): \n / \t resolution at CLI --prop;
         // text arrives with real newlines already, just normalize CR / CRLF.
+        // NEWLINE-SEMANTICS-V2: '\v' is the canonical soft-line-break char
+        // (<w:br/>), matching Word's own object model (Chr(11)) and the
+        // Google Docs API. '\n' still degrades to a soft break HERE because a
+        // run physically cannot span paragraphs — block-level surfaces
+        // (AddParagraph) consume '\n' as a paragraph boundary before text
+        // ever reaches this run-scoped helper.
         var s = text.Replace("\r\n", "\n").Replace("\r", "\n");
         int start = 0;
         for (int i = 0; i < s.Length; i++)
         {
             char c = s[i];
-            if (c == '\n' || c == '\t')
+            if (c == '\n' || c == '\v' || c == '\t')
             {
                 if (i > start)
                     run.AppendChild(new Text(s.Substring(start, i - start)) { Space = SpaceProcessingModeValues.Preserve });
-                if (c == '\n') run.AppendChild(new Break());
-                else run.AppendChild(new TabChar());
+                if (c == '\t') run.AppendChild(new TabChar());
+                else run.AppendChild(new Break());
                 start = i + 1;
             }
         }
@@ -2483,7 +3366,7 @@ public partial class WordHandler
         else
             tabs.AppendChild(tabStop);
 
-        var newIdx = tabs.Elements<TabStop>().ToList().IndexOf(tabStop) + 1;
+        var newIdx = PathIndex.FromArrayIndex(tabs.Elements<TabStop>().ToList().IndexOf(tabStop));
         return $"{parentPath}/tab[{newIdx}]";
     }
 
@@ -2572,7 +3455,7 @@ public partial class WordHandler
         // so textId must regenerate to mark the paragraph as modified for
         // revision-tracking and diff tooling. Mirrors AddRun's behavior.
         para.TextId = GenerateParaId();
-        var runIdx = GetAllRuns(para).IndexOf(ptabRun) + 1;
+        var runIdx = PathIndex.FromArrayIndex(GetAllRuns(para).IndexOf(ptabRun));
         // CONSISTENCY(para-path-canonical): when parent is itself a
         // paragraph, parentPath already points at it — appending another
         // /p[N] would yield an illegal /p[1]/p[1]/r[N] path. Replace the

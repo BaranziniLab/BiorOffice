@@ -2,6 +2,7 @@
   "$schema": "../_schema.json",
   "format": "docx",
   "element": "equation",
+  "elementAliases": ["formula", "math"],
   "parent": "body|paragraph",
   "operations": {
     "add": true,
@@ -26,10 +27,11 @@
         "inline"
       ],
       "add": true,
-      "set": false,
+      "set": true,
       "get": true,
       "examples": [
-        "--prop mode=inline"
+        "--prop mode=inline",
+        "--prop mode=display"
       ],
       "readback": "display | inline",
       "enforcement": "report"

@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text.Json;
@@ -119,7 +119,7 @@ public static class DumpReaderInvoker
                     $"Dump-reader plugin '{plugin.Manifest.Name}' produced no output for {idle}s — likely hung.")
                 {
                     Code = "plugin_idle_timeout",
-                    Suggestion = $"Override with --timeout 0 or set a longer `idle_timeout_seconds.verbs.dump` in the plugin's manifest.",
+                    Suggestion = $"Set OFFICECLI_PLUGIN_IDLE_TIMEOUT_SECONDS=0 to disable the watchdog (or a larger number), or set a longer `idle_timeout_seconds.verbs.dump` in the plugin's manifest.",
                 };
 
             if (result.ExitCode != 0)
@@ -210,5 +210,5 @@ public static class DumpReaderInvoker
     }
 
     private static string Truncate(string s, int max) =>
-        s.Length <= max ? s : s.Substring(0, max) + "...";
+        DisplayText.Truncate(s, max, "...");
 }

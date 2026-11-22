@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCli (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 //
 // All Set-side revision logic for Word. Two sections, distinct call shapes:
@@ -122,19 +122,32 @@ public partial class WordHandler
                 + "table-row / table-cell / section elements; other element kinds are not yet implemented.");
 
         // ---- guard 2: RTL cascade props would smear the snapshot ----
+        // The guard exists because applying complex-script (.cs) props mutates
+        // the element BEFORE the *PrChange snapshot is auto-derived from current
+        // state, smearing the recorded "before". But when the caller supplies an
+        // explicit prior-state snapshot via revision.beforeXml (the dump→batch
+        // replay path for a pPrChange/rPrChange that legitimately changed a .cs
+        // property), the snapshot is the verbatim beforeXml — NOT the post-mutation
+        // current state — so there is nothing to smear and the .cs props apply
+        // safely. Only enforce the guard when no explicit snapshot is provided.
+        bool hasBeforeXmlSnapshot = false;
         foreach (var k in properties.Keys)
-        {
-            var lk = k.ToLowerInvariant();
-            if (lk is "font.cs" or "font.complexscript" or "font.complex"
-                  or "bold.cs" or "italic.cs" or "size.cs"
-                  or "font.bold.cs" or "font.italic.cs" or "font.size.cs"
-                  or "boldcs" or "italiccs" or "sizecs")
-                throw new InvalidOperationException(
-                    "RTL cascade properties are not supported with trackChange yet");
-        }
+            if (k.Equals("revision.beforeXml", StringComparison.OrdinalIgnoreCase))
+            { hasBeforeXmlSnapshot = true; break; }
+        if (!hasBeforeXmlSnapshot)
+            foreach (var k in properties.Keys)
+            {
+                var lk = k.ToLowerInvariant();
+                if (lk is "font.cs" or "font.complexscript" or "font.complex"
+                      or "bold.cs" or "italic.cs" or "size.cs"
+                      or "font.bold.cs" or "font.italic.cs" or "font.size.cs"
+                      or "boldcs" or "italiccs" or "sizecs")
+                    throw new InvalidOperationException(
+                        "RTL cascade properties are not supported with trackChange yet");
+            }
 
         // ---- extract revision.* sub-keys (case-insensitive) ----
-        string? tcAuthor = null, tcDate = null, tcId = null, tcType = null;
+        string? tcAuthor = null, tcDate = null, tcId = null, tcType = null, tcBeforeXml = null;
         foreach (var (k, v) in properties)
         {
             var lk = k.ToLowerInvariant();
@@ -142,6 +155,12 @@ public partial class WordHandler
             else if (lk == "revision.date") tcDate = v;
             else if (lk == "revision.id") tcId = v;
             else if (lk == "revision.type") tcType = v;
+            // BUG-DUMP-R43-9: verbatim prior-properties snapshot the dump
+            // captured for tblPrChange/trPrChange/tcPrChange/sectPrChange.
+            // When present it overrides the current-state snapshot below so
+            // the *PrChange records the REAL pre-change properties (what
+            // Reject-Change restores), not the over-attributed current state.
+            else if (lk == "revision.beforexml") tcBeforeXml = v;
         }
         var author = string.IsNullOrEmpty(tcAuthor) ? "OfficeCLI" : tcAuthor!;
         DateTime date = DateTime.UtcNow;
@@ -175,7 +194,8 @@ public partial class WordHandler
         foreach (var (k, v) in properties)
         {
             var lk = k.ToLowerInvariant();
-            if (lk is "revision.type" or "revision.author" or "revision.date" or "revision.id")
+            if (lk is "revision.type" or "revision.author" or "revision.date" or "revision.id"
+                  or "revision.beforexml" or "revision.skiprowcascade")
                 continue;
             stripped[k] = v;
         }
@@ -252,6 +272,41 @@ public partial class WordHandler
             return (stripped, wrapRun);
         }
 
+        // BUG-DUMP-R40-6: TableRow host + ins/del — write the row-level
+        // tracked-change marker <w:trPr><w:ins>/<w:del> (CT_TrPr). This is a
+        // real OOXML concept (a whole row inserted/deleted with track-changes
+        // on); AddRow already creates the <w:ins> form, but the dump→batch
+        // round-trip seeds rows via `add table` then re-applies row props with
+        // `set tr[N]`, so the marker must also be creatable on a pre-existing
+        // row. Mirrors the run-wrap branch: the wrap itself is the action.
+        // moveFrom/moveTo have no row-level equivalent in CT_TrPr and stay
+        // rejected by the non-Run guard below.
+        if (element is TableRow rowWrap && kind is "ins" or "del")
+        {
+            var trPr = rowWrap.GetFirstChild<TableRowProperties>()
+                       ?? rowWrap.PrependChild(new TableRowProperties());
+            // A row already carrying a row-level ins/del marker would stack a
+            // second one — reject, same shape as the run-wrapper guard.
+            if (trPr.GetFirstChild<Inserted>() != null || trPr.GetFirstChild<Deleted>() != null)
+                throw new InvalidOperationException(
+                    "row already has a row-level track-change marker (<w:trPr><w:ins>/<w:del>); "
+                    + "accept/reject the existing revision first");
+            Action wrapRow = kind == "ins"
+                ? () =>
+                {
+                    var pr = rowWrap.GetFirstChild<TableRowProperties>()
+                             ?? rowWrap.PrependChild(new TableRowProperties());
+                    pr.AppendChild(new Inserted { Author = author, Date = date, Id = idStr });
+                }
+                : () =>
+                {
+                    var pr = rowWrap.GetFirstChild<TableRowProperties>()
+                             ?? rowWrap.PrependChild(new TableRowProperties());
+                    pr.AppendChild(new Deleted { Author = author, Date = date, Id = idStr });
+                };
+            return (stripped, wrapRow);
+        }
+
         // Non-Run host + ins/del/moveFrom/moveTo: reject explicitly
         // rather than silently degrading to *PrChange (which would
         // record the change as a *format* revision, not the requested
@@ -301,6 +356,10 @@ public partial class WordHandler
                     Id = idStr,
                 };
                 rprChange.AppendChild(snapshotInner);
+                // BUG-DUMP-R43-8: dump-captured prior-rPr overrides the
+                // current-state snapshot when present.
+                if (!string.IsNullOrWhiteSpace(tcBeforeXml))
+                    ApplyBeforeXmlSnapshot(rprChange, tcBeforeXml!);
                 // Schema CT_RPr places rPrChange last; AppendChild is correct.
                 rPr.AppendChild(rprChange);
             };
@@ -327,6 +386,13 @@ public partial class WordHandler
                 foreach (var child in existingPPr.ChildElements)
                 {
                     if (child is ParagraphPropertiesChange) continue;
+                    // The pPrChange snapshot is CT_PPrBase (ParagraphPropertiesExtended),
+                    // which does NOT allow the paragraph-mark <w:rPr> or <w:sectPr> —
+                    // those two live only in the full CT_PPr. Cloning them in makes the
+                    // snapshot schema-invalid ("invalid child element 'rPr'"). Paragraph-
+                    // mark run-property changes are tracked separately via
+                    // <w:pPr><w:rPr><w:rPrChange>, not inside pPrChange.
+                    if (child is ParagraphMarkRunProperties or SectionProperties) continue;
                     previous.AppendChild(child.CloneNode(true));
                 }
             }
@@ -341,6 +407,8 @@ public partial class WordHandler
                     Id = idStr,
                 };
                 pprChange.AppendChild(previous);
+                if (!string.IsNullOrWhiteSpace(tcBeforeXml))
+                    ApplyBeforeXmlSnapshot(pprChange, tcBeforeXml!);
                 // Schema CT_PPr places pPrChange last; AppendChild is correct.
                 pPr.AppendChild(pprChange);
             };
@@ -352,6 +420,13 @@ public partial class WordHandler
             if (existingTblPr?.GetFirstChild<TablePropertiesChange>() != null)
                 throw new InvalidOperationException(
                     "element already has a pending tblPrChange; accept/reject existing first");
+
+            // BUG-DUMP-R71-TBLPREX-CASCADE: dump→batch sets this so the per-row
+            // tblPrEx cascade below is skipped — the source's real per-row
+            // exceptions already replay verbatim, and the cascade would
+            // otherwise inject spurious tblPrEx into every row.
+            bool skipRowCascade = properties.TryGetValue("revision.skipRowCascade", out var srcVal)
+                && IsTruthy(srcVal);
 
             // For sect/tbl/tc/tr the SDK does NOT have an *Extended quirk —
             // only Previous*Properties classes exist. Use them directly.
@@ -400,6 +475,8 @@ public partial class WordHandler
                     Id = idStr,
                 };
                 change.AppendChild(previous);
+                if (!string.IsNullOrWhiteSpace(tcBeforeXml))
+                    ApplyBeforeXmlSnapshot(change, tcBeforeXml!);
                 tblPr.AppendChild(change);
 
                 if (preTblGrid is TableGrid preGrid)
@@ -430,6 +507,18 @@ public partial class WordHandler
                 // carries after the wrap, same lie shape Word's own UI
                 // produces. Without the cascade Mac Word silently drops
                 // the table revision from the pane (verified 2026-05-25).
+                //
+                // BUG-DUMP-R71-TBLPREX-CASCADE: the cascade is an interactive
+                // convenience, not a round-trip operation. On dump→batch the
+                // source's authoritative per-row tblPrEx already round-trip
+                // verbatim via per-row `set tr --prop tblPrEx`, so re-running
+                // the cascade here re-stamps tblPrEx onto EVERY row (including
+                // the many that never had one), inflating a table with a
+                // table-level tblPrChange but no per-row exceptions from 0 to
+                // (rows × 2) tblPrEx and tripping schema validation. The batch
+                // emitter sets revision.skipRowCascade so the replay reproduces
+                // the source exactly instead of synthesizing the Mac-only hack.
+                if (!skipRowCascade)
                 foreach (var (rowEl, prevEx) in rowSnapshots)
                 {
                     var liveEx = rowEl.GetFirstChild<TablePropertyExceptions>();
@@ -508,6 +597,8 @@ public partial class WordHandler
                     Id = idStr,
                 };
                 change.AppendChild(previous);
+                if (!string.IsNullOrWhiteSpace(tcBeforeXml))
+                    ApplyBeforeXmlSnapshot(change, tcBeforeXml!);
                 trPr.AppendChild(change);
             };
             return (stripped, wrap);
@@ -554,6 +645,8 @@ public partial class WordHandler
                     Id = idStr,
                 };
                 change.AppendChild(previous);
+                if (!string.IsNullOrWhiteSpace(tcBeforeXml))
+                    ApplyBeforeXmlSnapshot(change, tcBeforeXml!);
                 tcPr.AppendChild(change);
 
                 if (parentTbl != null && preTblGrid is TableGrid preGrid)
@@ -600,6 +693,8 @@ public partial class WordHandler
                     Id = idStr,
                 };
                 change.AppendChild(previous);
+                if (!string.IsNullOrWhiteSpace(tcBeforeXml))
+                    ApplyBeforeXmlSnapshot(change, tcBeforeXml!);
                 sectPr.AppendChild(change);
             };
             return (stripped, wrap);
@@ -1523,5 +1618,33 @@ public partial class WordHandler
         foreach (var ch in snapshot.ChildElements.ToList())
             rebuilt.AppendChild(ch.CloneNode(true));
         grand.ReplaceChild(rebuilt, parent);
+    }
+
+    // BUG-DUMP-R43-8/9: a *PrChange wrapper records the prior property state
+    // as a nested old-props child (<w:pPr>/<w:rPr>/<w:tcPr>/…). Add v1 and the
+    // dump→batch fold both stamped that child EMPTY, so Word's Reject-Change
+    // could no longer restore the prior formatting — the payload was lost on
+    // round-trip even though author/id/date survived. The dump now surfaces the
+    // verbatim inner snapshot under `revision.beforeXml`; this helper replaces
+    // the empty inner child the creation path seeded with the real one.
+    //
+    // ONE mechanism for the whole *PrChange family: the inner old-props is a
+    // verbatim property snapshot, so we set the typed *PrChange's InnerXml to
+    // the captured fragment (the SDK re-types it on save). This sidesteps the
+    // PreviousParagraphProperties↔ParagraphPropertiesExtended SDK quirk that
+    // a strongly-typed rebuild would have to special-case, and mirrors the
+    // verbatim-passthrough that cellMerge.xml / ruby / textbox already use.
+    /// <summary>Replace the empty nested old-props child of a freshly-created
+    /// <c>*PrChange</c> marker with the verbatim snapshot captured on dump
+    /// (<c>revision.beforeXml</c>). The fragment is the inner old-props element's
+    /// OuterXml as serialized by the SDK (already carries its own xmlns:w), so
+    /// assigning it to InnerXml round-trips the real prior properties.</summary>
+    internal static void ApplyBeforeXmlSnapshot(OpenXmlElement change, string beforeXml)
+    {
+        if (string.IsNullOrWhiteSpace(beforeXml)) return;
+        // The captured fragment already includes namespace declarations (it is
+        // an OuterXml snapshot). Setting InnerXml replaces the empty seeded
+        // old-props child with the verbatim prior-state element.
+        change.InnerXml = beforeXml;
     }
 }

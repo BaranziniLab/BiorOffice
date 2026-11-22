@@ -1,71 +1,78 @@
 ---
 name: bioroffice-powerpoint
 description: Create and edit PowerPoint (.pptx) presentations with the BiorOffice officecli tool — slides, shapes, text styling, images, tables, charts, transitions, animations, and speaker notes.
+metadata:
+  version: 1.1.0
+  engine: OfficeCLI v1.0.163
 ---
 
 # BiorOffice — PowerPoint (.pptx)
 
-Use the `officecli` MCP tool (bioroffice extension). Read the
-`bioroffice-office-suite` skill for the calling convention. For substantive
-decks, first call `{"command":"load_skill","name":"pptx"}` (or `pitch-deck` /
-`morph-ppt` when those fit) and follow its design rules.
+Use the `officecli` MCP tool (bioroffice extension). Its one argument, `command`,
+is an officecli command line; read the `bioroffice-office-suite` skill for the
+convention. For substantive decks, first run `load_skill pptx` (or `pitch-deck` /
+`morph-ppt` when those fit) and follow its design rules and delivery gate.
 
 ## Slides
 
 ```json
-{"command":"create","file":"/abs/deck.pptx"}
-{"command":"add","file":"/abs/deck.pptx","parent":"/","type":"slide",
- "props":["title=Q4 Report","background=1A1A2E"]}
+{"command": "create /abs/deck.pptx"}
+{"command": ["add", "/abs/deck.pptx", "/", "--type", "slide", "--prop", "title=Q4 Report", "--prop", "background=1A1A2E"]}
+{"command": ["add", "/abs/deck.pptx", "/", "--type", "slide", "--prop", "title=Revenue"]}
+{"command": ["add", "/abs/deck.pptx", "/slide[1]", "--type", "notes", "--prop", "text=Open with the headline number."]}
 ```
 
-Default canvas is 960×540 pt (16:9). Clone a styled slide:
-`{"command":"add","parent":"/","from":"/slide[1]"}` style via `batch` op `add`
-with `from`. Reorder with `move`/`swap`. Speaker notes:
-`{"command":"add","parent":"/slide[1]","type":"notes","props":["text=..."]}`.
+Default canvas is 16:9. Clone a styled slide with `add <file> / --from /slide[1]`;
+reorder with `move` or `swap`.
 
 ## Shapes and text
 
-`shape[1]` is usually the title placeholder — content shapes start at `shape[2]`.
+`shape[1]` is usually the title placeholder; content shapes start at `shape[2]`.
 
 ```json
-{"command":"add","file":"/abs/deck.pptx","parent":"/slide[1]","type":"shape",
- "props":["text=Revenue grew 25%","x=2cm","y=5cm","w=20cm","h=3cm",
-          "font=Arial","size=24","color=FFFFFF","bold=true","align=center"]}
+{"command": ["add", "/abs/deck.pptx", "/slide[2]", "--type", "shape", "--prop", "text=Revenue grew 25%", "--prop", "x=2cm", "--prop", "y=5cm", "--prop", "w=20cm", "--prop", "h=3cm", "--prop", "size=24", "--prop", "color=1A1A2E", "--prop", "bold=true", "--prop", "align=center"]}
+{"command": ["set", "/abs/deck.pptx", "/slide[2]/shape[2]", "--prop", "find=25%", "--prop", "color=C00000"]}
 ```
 
-Useful shape props: `shapeType` (rect, roundRect, ellipse, rightArrow…),
-`fill`, `line.color`, `line.width`, `rotation`, `shadow`, `glow`,
-`fill.transparency`. Format matched text inside a shape:
-`set` with `"find=25%"` + format props. Multi-paragraph text: `\n` in the text
-value; per-paragraph control via `add` type `paragraph`/`run` under the shape.
+Useful shape props: `shapeType` (rect, roundRect, ellipse, rightArrow, ...),
+`fill`, `line.color`, `line.width`, `rotation`. In a text value `\n` starts a new
+paragraph. List them all with `help pptx shape`.
 
-## Images, tables, charts
+## Pictures, tables, charts
 
 ```json
-{"command":"add","file":"/abs/deck.pptx","parent":"/slide[2]","type":"picture",
- "props":["src=/abs/figure.png","x=1cm","y=3cm","w=10cm","fillMode=contain"]}
-{"command":"add","file":"/abs/deck.pptx","parent":"/slide[2]","type":"table",
- "props":["rows=3","cols=4","x=2cm","y=4cm","w=20cm"]}
-{"command":"add","file":"/abs/deck.pptx","parent":"/slide[3]","type":"chart",
- "props":["type=bar","categories=Q1,Q2,Q3,Q4","series=Revenue:10,14,18,25",
-          "title=Revenue by Quarter","anchor=2cm,4cm,20cm,10cm"]}
+{"command": ["add", "/abs/deck.pptx", "/slide[2]", "--type", "picture", "--prop", "src=/abs/figure.png", "--prop", "x=1cm", "--prop", "y=9cm", "--prop", "w=6cm"]}
+{"command": ["add", "/abs/deck.pptx", "/slide[2]", "--type", "table", "--prop", "rows=3", "--prop", "cols=4", "--prop", "x=9cm", "--prop", "y=9cm", "--prop", "w=14cm"]}
+{"command": ["add", "/abs/deck.pptx", "/", "--type", "slide", "--prop", "title=By quarter"]}
+{"command": ["add", "/abs/deck.pptx", "/slide[3]", "--type", "chart", "--prop", "type=bar", "--prop", "categories=Q1,Q2,Q3,Q4", "--prop", "data=Revenue:10,14,18,25", "--prop", "title=Revenue by Quarter"]}
 ```
 
-Table cells addressed as `/slide[N]/table[@id=...]/tr[R]/tc[C]` — set `text`,
-`fill`, `bold` per cell.
+Inspect what a slide holds, with positions and stable ids, before editing it:
+
+```json
+{"command": ["get", "/abs/deck.pptx", "/slide[2]", "--depth", "1"]}
+```
 
 ## Transitions and animations
 
 ```json
-{"command":"set","file":"/abs/deck.pptx","path":"/slide[1]","props":["transition=fade"]}
-{"command":"add","file":"/abs/deck.pptx","parent":"/slide[1]/shape[2]","type":"animation",
- "props":["preset=fadeIn","trigger=onClick"]}
+{"command": ["set", "/abs/deck.pptx", "/slide[2]", "--prop", "transition=fade"]}
 ```
 
-## Verify
+A transition is a slide property, set on the slide. Entrance and emphasis
+effects are `animation` elements under a shape; see `help pptx animation` for
+the presets and triggers.
 
-`{"command":"view","mode":"outline"}` after each few slides;
-`{"command":"get","path":"/slide[N]","depth":1}` to list shapes with positions;
-`validate` + `{"command":"view","mode":"issues"}` at the end. For a visual
-check, `{"command":"view","mode":"html"}` or `screenshot` (slow, needs a
-headless browser). Check overlapping/overflowing text with `issues`.
+## Verify before delivering
+
+```json
+{"command": "view /abs/deck.pptx outline"}
+{"command": "validate /abs/deck.pptx"}
+{"command": "view /abs/deck.pptx issues"}
+{"command": ["view", "/abs/deck.pptx", "screenshot", "--page", "2"]}
+{"command": "save /abs/deck.pptx"}
+```
+
+The screenshot comes back as an image: check it for overlapping or overflowing
+text and off-slide shapes, fix positions with `set ... --prop x=.. --prop y=..`,
+and look again. If it cannot render, say the deck was not visually verified.

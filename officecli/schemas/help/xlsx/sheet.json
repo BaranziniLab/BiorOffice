@@ -13,7 +13,7 @@
     "stable":     ["/<sheetName>"],
     "positional": ["/Sheet1", "/Sheet2"]
   },
-  "note": "Add accepts name, position, autoFilter, tabColor, and hidden — these forward to the same code paths Set uses, preserving Add/Set symmetry. `freeze` remains Set-only.",
+  "note": "Add accepts name, position, autoFilter, tabColor, and hidden. autoFilter/tabColor/hidden forward to the same code paths Set uses; `position` is Add-only (reorder an existing sheet with the move command); `freeze` remains Set-only.",
   "properties": {
     "name": {
       "type": "string",
@@ -33,10 +33,10 @@
     },
     "tabColor": {
       "type": "color",
-      "description": "sheet tab color.",
+      "description": "sheet tab color. Accepts hex / named / rgb(...) or a scheme color name (accent1-accent6, lt1/dk1, ...) with an optional tint suffix ('accent3+tint40' = Excel's \"Accent3, Lighter 40%\"; negative darkens).",
       "add": true, "set": true, "get": true,
-      "examples": ["--prop tabColor=4472C4"],
-      "readback": "#RRGGBB uppercase",
+      "examples": ["--prop tabColor=4472C4", "--prop tabColor=accent3+tint40"],
+      "readback": "#RRGGBB uppercase, or scheme color name with any tint suffix (e.g. accent3+tint40)",
       "enforcement": "report"
     },
     "hidden": {
@@ -66,30 +66,33 @@
     },
     "zoom": {
       "type": "number",
-      "description": "sheetView zoom percentage (10-400). Emitted only when non-default (≠100).",
-      "add": false, "set": false, "get": true,
+      "description": "sheetView zoom percentage (10-400; out-of-range throws). Alias: zoomscale. Emitted only when non-default (≠100).",
+      "add": false, "set": true, "get": true,
+      "examples": ["--prop zoom=150"],
       "readback": "zoom percentage 10-400",
       "enforcement": "report"
     },
     "gridlines": {
       "type": "bool",
       "description": "sheetView gridline visibility. Emitted only when hidden (false); default-on is omitted (CONSISTENCY(default-omission)).",
-      "add": false, "set": false, "get": true,
+      "aliases": ["showGridLines"],
+      "add": false, "set": true, "get": true,
       "readback": "true | false",
       "enforcement": "report"
     },
     "headings": {
       "type": "bool",
       "description": "row/column header visibility. Emitted only when hidden (false); default-on is omitted (CONSISTENCY(default-omission)).",
-      "add": false, "set": false, "get": true,
+      "aliases": ["showRowColHeaders"],
+      "add": false, "set": true, "get": true,
       "readback": "row/column headings visible",
       "enforcement": "report"
     },
     "visibility": {
       "type": "enum",
       "values": ["hidden", "veryHidden"],
-      "description": "workbook-level sheet state when not visible. Emitted alongside hidden=true; absent for default-visible sheets.",
-      "add": false, "set": false, "get": true,
+      "description": "workbook-level sheet state when not visible (workbook.xml <sheet state=\"...\">, not a sheet-part attribute). Emitted alongside hidden=true; absent for default-visible sheets. Set to 'hidden'/'veryHidden' hides the sheet; a workbook must keep at least one visible sheet.",
+      "add": false, "set": true, "get": true,
       "readback": "if hidden",
       "enforcement": "report"
     },
@@ -102,10 +105,45 @@
     },
     "password": {
       "type": "string",
-      "description": "Excel legacy password hash for sheet protection (ECMA-376 14.7.1). On Set: pass plaintext password to hash and apply, or `none` to clear. Implicitly enables protection if not already set.",
+      "description": "Excel legacy password hash for sheet protection (ECMA-376 14.7.1). On Set: pass plaintext password to hash and apply, or `none` to clear. Implicitly enables protection if not already set. Readback is exposed under 'passwordHash'.",
       "add": false, "set": true, "get": false,
       "examples": ["--prop password=secret123", "--prop password=none"],
-      "readback": "n/a (hash not exposed on Get)",
+      "readback": "n/a (use passwordHash on Get)",
+      "enforcement": "report"
+    },
+    "passwordHash": {
+      "type": "string",
+      "description": "legacy 16-bit password hash on sheetProtection (@password), as stored in the file. Get readback of the 'password' Set property; Set accepts a 4-hex-digit hash verbatim (never re-hashed) so an existing protection block can be replayed unchanged — use 'password' to hash a plaintext password.",
+      "add": false, "set": true, "get": true,
+      "readback": "4-hex-digit legacy hash when present",
+      "enforcement": "report"
+    },
+    "protection.algorithm": {
+      "type": "string",
+      "description": "modern (SHA-based) sheet-protection hash algorithm (sheetProtection/@algorithmName), e.g. SHA-512. Set writes the value verbatim (never re-hashed) so an existing protection block can be replayed unchanged; otherwise preserve as-is.",
+      "add": false, "set": true, "get": true,
+      "readback": "algorithm name when modern protection present",
+      "enforcement": "report"
+    },
+    "protection.hash": {
+      "type": "string",
+      "description": "modern sheet-protection password hash (sheetProtection/@hashValue, base64). Set writes the value verbatim (never re-hashed) — this is the dump/replay path, not a way to hash a plaintext password (use 'password' for the legacy hash).",
+      "add": false, "set": true, "get": true,
+      "readback": "base64 hash when modern protection present",
+      "enforcement": "report"
+    },
+    "protection.salt": {
+      "type": "string",
+      "description": "modern sheet-protection hash salt (sheetProtection/@saltValue, base64). Set writes the value verbatim (never re-hashed), for replaying a protection block.",
+      "add": false, "set": true, "get": true,
+      "readback": "base64 salt when modern protection present",
+      "enforcement": "report"
+    },
+    "protection.spinCount": {
+      "type": "number",
+      "description": "modern sheet-protection hash iteration count (sheetProtection/@spinCount). Set writes the value verbatim (never re-hashed), for replaying a protection block.",
+      "add": false, "set": true, "get": true,
+      "readback": "integer spin count when modern protection present",
       "enforcement": "report"
     },
     "printTitleRows": {
@@ -127,21 +165,21 @@
     "orientation": {
       "type": "string",
       "description": "PageSetup orientation (portrait | landscape). Emitted only when set on the sheet.",
-      "add": false, "set": false, "get": true,
+      "add": false, "set": true, "get": true,
       "readback": "page orientation (portrait|landscape)",
       "enforcement": "report"
     },
     "paperSize": {
       "type": "number",
       "description": "PageSetup paper-size code (OOXML enumeration; e.g. 1=Letter, 9=A4).",
-      "add": false, "set": false, "get": true,
+      "add": false, "set": true, "get": true,
       "readback": "OOXML paper size code",
       "enforcement": "report"
     },
     "fitToPage": {
       "type": "string",
-      "description": "PageSetup fit-to-page width x height (e.g. '1x1' = fit to one page).",
-      "add": false, "set": false, "get": true,
+      "description": "PageSetup fit-to-page width x height (e.g. '1x1' = fit to one page). Setting it also turns on sheetPr/pageSetUpPr fitToPage; false/none clears it.",
+      "add": false, "set": true, "get": true,
       "readback": "WxH fit-to-page settings",
       "enforcement": "report"
     },
@@ -156,42 +194,42 @@
     "margin.top": {
       "type": "string",
       "description": "PageMargins top margin in inches (e.g. '0.75in').",
-      "add": false, "set": false, "get": true,
+      "add": false, "set": true, "get": true,
       "readback": "margin in inches",
       "enforcement": "report"
     },
     "margin.bottom": {
       "type": "string",
       "description": "PageMargins bottom margin in inches.",
-      "add": false, "set": false, "get": true,
+      "add": false, "set": true, "get": true,
       "readback": "margin in inches",
       "enforcement": "report"
     },
     "margin.left": {
       "type": "string",
       "description": "PageMargins left margin in inches.",
-      "add": false, "set": false, "get": true,
+      "add": false, "set": true, "get": true,
       "readback": "margin in inches",
       "enforcement": "report"
     },
     "margin.right": {
       "type": "string",
       "description": "PageMargins right margin in inches.",
-      "add": false, "set": false, "get": true,
+      "add": false, "set": true, "get": true,
       "readback": "margin in inches",
       "enforcement": "report"
     },
     "margin.header": {
       "type": "string",
       "description": "PageMargins header margin in inches (distance from top edge to header).",
-      "add": false, "set": false, "get": true,
+      "add": false, "set": true, "get": true,
       "readback": "margin in inches",
       "enforcement": "report"
     },
     "margin.footer": {
       "type": "string",
       "description": "PageMargins footer margin in inches (distance from bottom edge to footer).",
-      "add": false, "set": false, "get": true,
+      "add": false, "set": true, "get": true,
       "readback": "margin in inches",
       "enforcement": "report"
     },

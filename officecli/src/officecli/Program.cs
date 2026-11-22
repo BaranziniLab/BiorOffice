@@ -1,9 +1,51 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 
-// Ensure UTF-8 output on all platforms (Windows defaults to system codepage e.g. GBK)
-Console.OutputEncoding = System.Text.Encoding.UTF8;
+// Ensure UTF-8 output on all platforms (Windows defaults to system codepage
+// e.g. GBK). How that is reached depends on where the stream actually goes:
+//
+//  * Redirected into a pipe or a file — write through our own UTF-8 writers.
+//    The bytes reach the consumer untouched and the console object is never
+//    touched, so `officecli … | tool` and `officecli … > out.txt` mutate
+//    nothing that outlives the process.
+//  * A real console — the terminal decodes bytes with whatever code page it
+//    is set to, so putting CJK on a CP437/CP936 console means switching that
+//    code page. Console.OutputEncoding does exactly that, but through the
+//    console object, which is shared with the parent shell and outlives this
+//    process: left as-is, every officecli run pinned the user's terminal to
+//    CP 65001 and the next legacy program they ran wrote mojibake into it.
+//    Switch it, then put it back on the way out. A hard kill (taskkill /F)
+//    still skips the restore — best effort is the most a CLI can do here.
+//
+// Stdin gets the same treatment one layer down; see CommandBuilder.StdIn.
+{
+    var utf8NoBom = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+    if (!Console.IsOutputRedirected || !Console.IsErrorRedirected)
+    {
+        var previous = Console.OutputEncoding;
+        if (previous.CodePage != System.Text.Encoding.UTF8.CodePage)
+        {
+            Console.OutputEncoding = utf8NoBom;
+            void Restore(object? sender, EventArgs e)
+            {
+                try { Console.OutputEncoding = previous; } catch { /* console already gone */ }
+            }
+            AppDomain.CurrentDomain.ProcessExit += Restore;
+            Console.CancelKeyPress += Restore;
+        }
+    }
+    // Order matters: the assignment above resets Console.Out/Error, so install
+    // our writers after it. AutoFlush + TextWriter.Synchronized match what the
+    // framework's own console writers give — the resident and watch servers
+    // write from several threads at once.
+    if (Console.IsOutputRedirected)
+        Console.SetOut(System.IO.TextWriter.Synchronized(
+            new System.IO.StreamWriter(Console.OpenStandardOutput(), utf8NoBom) { AutoFlush = true }));
+    if (Console.IsErrorRedirected)
+        Console.SetError(System.IO.TextWriter.Synchronized(
+            new System.IO.StreamWriter(Console.OpenStandardError(), utf8NoBom) { AutoFlush = true }));
+}
 
 // Snapshot the OS user culture BEFORE we pin the thread to Invariant.
 // Read by `create --locale` (when no explicit tag is given) to bake the
@@ -23,10 +65,27 @@ OfficeCli.Core.LocaleFontRegistry.OsLocaleSnapshot = System.Globalization.Cultur
 System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
 System.Globalization.CultureInfo.DefaultThreadCurrentUICulture = System.Globalization.CultureInfo.InvariantCulture;
 
+// On Unix, named-pipe sockets live under $TMPDIR; a long (sandbox-nested)
+// TMPDIR pushes them past the kernel's socket-path cap and resident/watch
+// startup breaks (issue #263). Must run before any pipe endpoint or
+// Path.GetTempPath()-keyed .lock/.port file is touched, including the
+// __resident-serve__ dispatch below.
+OfficeCli.Core.PipeTempDirGuard.EnsurePipePathFits();
+
 // Internal commands (spawned as separate processes, not user-facing)
 if (args.Length == 1 && args[0] == "__update-check__")
 {
     OfficeCli.Core.UpdateChecker.RunRefresh();
+    return 0;
+}
+
+// Schema fingerprint: officecli --output-schema-crc → CRC32 of the embedded
+// schemas/help tree. Downstream automation pins this to detect property-
+// surface drift across binary upgrades (same crc → schemas identical,
+// safe to upgrade blind). A flag, not a version: no ordering semantics.
+if (args.Length == 1 && args[0] == "--output-schema-crc")
+{
+    Console.WriteLine(OfficeCli.Help.SchemaCrc.Compute());
     return 0;
 }
 
@@ -156,11 +215,29 @@ if (args.Length >= 1 && (args[0] == "skills" || args[0] == "skill"))
 // the same semantics.
 if (args.Length >= 1 && args[0] == "load_skill")
 {
-    if (args.Length == 2)
+    // Optional --path <relpath> fetches one bundled reference file the skill's
+    // SKILL.md points to (manifest listed at the end of the no-path output).
+    // Mirrors the MCP load_skill path= argument.
+    string? skillRelPath = null;
+    var positional = new List<string>();
+    for (int ai = 1; ai < args.Length; ai++)
+    {
+        if (args[ai] == "--path" && ai + 1 < args.Length) { skillRelPath = args[++ai]; continue; }
+        positional.Add(args[ai]);
+    }
+    // No skill name → print the catalog (name + when-to-use), mirroring MCP.
+    if (positional.Count == 0 && string.IsNullOrEmpty(skillRelPath))
+    {
+        Console.Out.Write(OfficeCli.Core.SkillInstaller.BuildSkillCatalog());
+        return 0;
+    }
+    if (positional.Count == 1)
     {
         try
         {
-            Console.Out.Write(OfficeCli.Core.SkillInstaller.LoadSkillContent(args[1]));
+            Console.Out.Write(string.IsNullOrEmpty(skillRelPath)
+                ? OfficeCli.Core.SkillInstaller.LoadSkillContent(positional[0])
+                : OfficeCli.Core.SkillInstaller.LoadSkillFile(positional[0], skillRelPath));
             return 0;
         }
         catch (ArgumentException ex)
@@ -199,5 +276,10 @@ if (args.Length == 0)
     return 0;
 }
 
-var parseResult = rootCommand.Parse(args);
+// Response-file token replacement is OFF: a bare `@…` token must reach the
+// handler verbatim (`set row[N] --prop @height=25` forces the ROW-PROPERTY
+// side of a column-shadow collision, same escape as `query row[@height…]`);
+// the default replacer would reject it as "response file not found".
+var parseResult = rootCommand.Parse(args,
+    new System.CommandLine.ParserConfiguration { ResponseFileTokenReplacer = null });
 return parseResult.Invoke();

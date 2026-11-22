@@ -2,3 +2,9 @@ BiorOffice
 Copyright 2026 Baranzini Lab, University of California, San Francisco
 
 Licensed under the Apache License, Version 2.0.
+
+This repository vendors the OfficeCLI v1.0.163 source under officecli/ and
+bundles the OfficeCLI v1.0.163 macOS arm64 binary under extension/bin/.
+OfficeCLI is Copyright 2026 OfficeCLI (https://OfficeCLI.AI), licensed under
+the Apache License, Version 2.0. Its own NOTICE and THIRD-PARTY-NOTICES.txt are
+kept verbatim in officecli/ and, in the .brxt bundle, in licenses/OfficeCLI/.

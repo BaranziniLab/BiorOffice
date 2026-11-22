@@ -12,19 +12,24 @@ server — so BioRouter talks to the engine directly.
 
 ## What you get
 
-- **One MCP tool — `officecli`** — covering create / view / get / query / set /
-  add / remove / move / swap / validate / batch / raw / help / load_skill
-  across all three formats.
+- **One MCP tool — `officecli`** — its one argument, `command`, is an officecli
+  command line (a string or a pre-split argv array), covering create / view /
+  get / query / set / add / remove / move / swap / validate / batch / raw /
+  help / load_skill / save across all three formats.
 - **Four bundled BioRouter skills**, auto-discovered when a session starts:
   - `bioroffice-office-suite` — core grammar, paths, help system
   - `bioroffice-word` — rich-formatted documents
   - `bioroffice-excel` — formulas, pivots, charts, conditional formatting
   - `bioroffice-powerpoint` — slides, shapes, charts, transitions
 - **Dynamic specialized skills** loaded on demand by the agent via
-  `load_skill` (word, academic-paper, pptx, pitch-deck, morph-ppt,
+  `load_skill` (word, academic-paper, word-form, pptx, pitch-deck, morph-ppt,
   morph-ppt-3d, excel, financial-model, data-dashboard).
-- **Pinned engine** (v1.0.108) with SHA-256 verification; auto-download
-  self-heal for platforms whose binary is not bundled.
+- **Pinned engine** (OfficeCLI v1.0.163) with SHA-256 verification;
+  auto-download self-heal for platforms whose binary is not bundled. The
+  engine never updates itself: the launcher always sets
+  `OFFICECLI_SKIP_UPDATE=1`, which also stops OfficeCLI rewriting officecli
+  skill files it finds installed for other agents in your home folder, and
+  `OFFICECLI_NO_AUTO_INSTALL=1`.
 
 ## Install
 
@@ -44,7 +49,6 @@ runs `uv sync`, and registers the stdio extension
 | Variable | Default | Purpose |
 |---|---|---|
 | `BIOROFFICE_OFFICECLI_PATH` | (empty) | Use a specific officecli binary instead of the bundled one |
-| `OFFICECLI_SKIP_UPDATE` | `1` | Keep the engine pinned; set `0` to allow self-update |
 
 ## Requirements
 
@@ -55,5 +59,6 @@ runs `uv sync`, and registers the stdio extension
 
 ## License
 
-Extension code: Apache-2.0. Bundled OfficeCLI binary: Apache-2.0,
-© iOfficeAI contributors.
+Extension code: Apache-2.0 (`LICENSE`, `NOTICE`). Bundled OfficeCLI binary:
+Apache-2.0, © OfficeCLI (https://OfficeCLI.AI); its `LICENSE`, `NOTICE` and
+`THIRD-PARTY-NOTICES.txt` are in `licenses/OfficeCLI/`.

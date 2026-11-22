@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text;
@@ -21,11 +21,15 @@ public partial class WordHandler
     /// </summary>
     private static string GetFootnoteText(OpenXmlElement fnOrEn)
     {
+        // No TrimStart: AddFootnote/AddEndnote no longer prepend a synthetic
+        // leading space, so the stored first run is the authored text verbatim
+        // and readback must reflect it byte-faithfully (a genuinely authored
+        // leading space now survives get/view and the dump round-trip).
         return string.Join("", fnOrEn.Descendants<Run>()
             .Where(r => r.GetFirstChild<FootnoteReferenceMark>() == null
                      && r.GetFirstChild<EndnoteReferenceMark>() == null)
             .SelectMany(r => r.Elements<Text>())
-            .Select(t => t.Text)).TrimStart();
+            .Select(t => t.Text));
     }
 
     private static string GetParagraphText(Paragraph para)
@@ -56,8 +60,108 @@ public partial class WordHandler
                 sb.Append(string.Concat(child.Descendants<Text>().Select(t => t.Text))
                     + string.Concat(child.Descendants<M.Text>().Select(t => t.Text)));
             }
+            // BUG-DUMP-R35-2: an inline <w:smartTag>/<w:customXml> wrapper nests
+            // its own runs (and may nest further smartTag/customXml/hyperlink
+            // levels). Like the nested-hyperlink case above, the old loop only
+            // saw the paragraph's DIRECT typed children, so a run wrapped in a
+            // smartTag/customXml was invisible to readback (get .text / view
+            // text returned ""). Recurse into the wrapper so its inner run text
+            // surfaces. Read-side only. Mirrors AppendHyperlinkText.
+            else if (IsRunContainerWrapper(child))
+                AppendWrapperRunText(sb, child);
+            // Tracked-change run containers: <w:ins>/<w:moveTo> wrap runs that
+            // ARE part of the visible text (an insertion, or a move's
+            // destination), so — like a hyperlink/smartTag wrapper — their
+            // inner runs must contribute. The old loop only saw the
+            // paragraph's direct Run children, so a run wrapped in <w:ins>
+            // vanished from readback (get .text / view text returned ""),
+            // leaving a numbered insertion showing its marker with no text.
+            // <w:del>/<w:moveFrom> wrap REMOVED text and are intentionally not
+            // handled — view text reflects how the document reads once pending
+            // changes show through.
+            else if (child is InsertedRun || child is MoveToRun)
+                AppendRevisionRunText(sb, child);
         }
         return sb.ToString();
+    }
+
+    // Walk a <w:ins>/<w:moveTo> run container, recursing into nested runs /
+    // hyperlinks / smartTag wrappers / further tracked-change containers so the
+    // inserted (or moved-in) text surfaces. Mirrors AppendHyperlinkText.
+    private static void AppendRevisionRunText(StringBuilder sb, OpenXmlElement revision)
+    {
+        foreach (var rChild in revision.ChildElements)
+        {
+            if (rChild is Run rRun) sb.Append(GetRunText(rRun));
+            else if (rChild is Hyperlink rHl) AppendHyperlinkText(sb, rHl);
+            else if (rChild is InsertedRun || rChild is MoveToRun) AppendRevisionRunText(sb, rChild);
+            else if (IsRunContainerWrapper(rChild)) AppendWrapperRunText(sb, rChild);
+            else if (rChild.LocalName == "oMath" || rChild is M.OfficeMath)
+                sb.Append(string.Concat(rChild.Descendants<Text>().Select(t => t.Text))
+                    + string.Concat(rChild.Descendants<M.Text>().Select(t => t.Text)));
+        }
+    }
+
+    // BUG-DUMP-R35-2: a <w:smartTag>/<w:customXml> inline wrapper. These parse
+    // as OpenXmlUnknownElement in the schema set we load (the strongly-typed
+    // SmartTagRun/CustomXmlRun classes aren't present in this SDK build — same
+    // observation as the BUG-DUMP5-06/07 unknown-element walk in Navigation), so
+    // match by namespace + local name.
+    private static bool IsRunContainerWrapper(OpenXmlElement el)
+    {
+        const string wNs = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        return el.NamespaceUri == wNs
+            && (el.LocalName == "smartTag" || el.LocalName == "customXml");
+    }
+
+    // BUG-DUMP-R35-2: walk a smartTag/customXml wrapper's children, recursing
+    // into nested Run / Hyperlink / smartTag / customXml so the inner run text
+    // (including whitespace-only runs between nested wrappers) survives. Mirrors
+    // AppendHyperlinkText's per-child handling.
+    private static void AppendWrapperRunText(StringBuilder sb, OpenXmlElement wrapper)
+    {
+        foreach (var wChild in wrapper.ChildElements)
+        {
+            if (wChild is Run wRun) sb.Append(GetRunText(wRun));
+            else if (wChild is Hyperlink wHl) AppendHyperlinkText(sb, wHl);
+            else if (wChild is InsertedRun || wChild is MoveToRun) AppendRevisionRunText(sb, wChild);
+            else if (IsRunContainerWrapper(wChild)) AppendWrapperRunText(sb, wChild);
+            else if (wChild.LocalName == "oMath" || wChild is M.OfficeMath)
+                sb.Append(string.Concat(wChild.Descendants<Text>().Select(t => t.Text))
+                    + string.Concat(wChild.Descendants<M.Text>().Select(t => t.Text)));
+            // BUG-DUMP-R35-2: smartTag/customXml parse as OpenXmlUnknownElement,
+            // so the inner <w:r>/<w:t> are unknown too — GetRunText (typed) and
+            // the typed-Run case above miss them. Pull <w:t> text directly from
+            // the unknown subtree. Use the actual <w:t> elements' .Text (an
+            // OpenXmlUnknownElement.InnerText collapses insignificant whitespace,
+            // which would drop a bare " " run); reading each w:t child's text
+            // node preserves a space-only run between two nested wrappers.
+            else if (wChild is DocumentFormat.OpenXml.OpenXmlUnknownElement)
+                AppendUnknownRunText(sb, wChild);
+        }
+    }
+
+    // BUG-DUMP-R35-2: append the visible text of an unknown-element run subtree
+    // (a <w:r> that parsed as OpenXmlUnknownElement because its smartTag/
+    // customXml wrapper is unknown). Reads each descendant <w:t> element's first
+    // text node so a whitespace-only run is preserved (InnerText on the unknown
+    // element trims insignificant whitespace).
+    private static void AppendUnknownRunText(StringBuilder sb, OpenXmlElement unknownRun)
+    {
+        const string wNs = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        // Recurse into nested unknown wrappers (smartTag>smartTag>r) too.
+        if (unknownRun.LocalName == "smartTag" || unknownRun.LocalName == "customXml")
+        {
+            foreach (var inner in unknownRun.ChildElements)
+                if (inner is DocumentFormat.OpenXml.OpenXmlUnknownElement)
+                    AppendUnknownRunText(sb, inner);
+            return;
+        }
+        foreach (var tEl in unknownRun.Descendants<DocumentFormat.OpenXml.OpenXmlUnknownElement>())
+        {
+            if (tEl.NamespaceUri == wNs && tEl.LocalName == "t")
+                sb.Append(tEl.InnerText);
+        }
     }
 
     // BUG-R4B(BUG7): walk a hyperlink's children, recursing into nested
@@ -69,6 +173,7 @@ public partial class WordHandler
         {
             if (hChild is Run hRun) sb.Append(GetRunText(hRun));
             else if (hChild is Hyperlink nested) AppendHyperlinkText(sb, nested);
+            else if (hChild is InsertedRun || hChild is MoveToRun) AppendRevisionRunText(sb, hChild);
             else if (hChild.LocalName == "oMath" || hChild is M.OfficeMath)
                 sb.Append(string.Concat(hChild.Descendants<Text>().Select(t => t.Text))
                     + string.Concat(hChild.Descendants<M.Text>().Select(t => t.Text)));
@@ -89,6 +194,17 @@ public partial class WordHandler
                 sb.Append(FormulaParser.ToReadableText(child));
             else if (child is Hyperlink hyperlink)
                 sb.Append(string.Concat(hyperlink.Descendants<Text>().Select(t => t.Text)));
+            // <w:ins>/<w:moveTo> inserted/moved-in runs are visible text; render
+            // their content (math included) like the direct-child branches above.
+            else if (child is InsertedRun || child is MoveToRun)
+                foreach (var rc in child.ChildElements)
+                {
+                    if (rc is Run rr) sb.Append(GetRunText(rr));
+                    else if (rc.LocalName == "oMath" || rc is M.OfficeMath)
+                        sb.Append(FormulaParser.ToReadableText(rc));
+                    else if (rc is Hyperlink rh)
+                        sb.Append(string.Concat(rh.Descendants<Text>().Select(t => t.Text)));
+                }
         }
         return sb.ToString();
     }
@@ -179,6 +295,22 @@ public partial class WordHandler
                     return false; // an inner <w:rt>/<w:rubyBase> run
                 return true;
             })
+            // BUG-DUMP-R42-9: a <w:bdo> (bidirectional override — forces visual
+            // RTL/LTR character ordering of its wrapped runs) is a run-container,
+            // not a run. Its inner <w:r>s are paragraph Descendant Runs; drop them
+            // here so they don't flatten into sequential plain runs, dropping the
+            // <w:bdo> wrapper (which carries the load-bearing w:val direction).
+            // The wrapper is surfaced separately as a "bdo" paragraph child whose
+            // verbatim XML the emitter raw-sets — mirrors the ruby path above.
+            .Where(r => r.Ancestors<BidirectionalOverride>().FirstOrDefault() == null)
+            // BUG-DUMP-R43-7: a <w:dir> (BidirectionalEmbedding — bidirectional
+            // embedding direction wrapper, distinct from <w:bdo> override and the
+            // run-level <w:rtl> toggle) is likewise a run-container. Drop its inner
+            // runs here so they don't flatten into plain runs, dropping the <w:dir>
+            // wrapper (which carries the load-bearing w:val direction). The wrapper
+            // is surfaced separately as a "dir" paragraph child whose verbatim XML
+            // the emitter raw-sets — mirrors the bdo/ruby path above.
+            .Where(r => r.Ancestors<BidirectionalEmbedding>().FirstOrDefault() == null)
             // BUG-DUMP4-06: skip runs nested inside an inline SdtRun. Those
             // runs are surfaced separately as a typed `sdt` paragraph child so
             // alias/tag/type metadata round-trips. Without this filter the
@@ -218,6 +350,30 @@ public partial class WordHandler
                 }
                 return true;
             })
+            // BUG-DUMP-ALTCONTENT-DOUBLE: a run inside an <mc:AlternateContent>
+            // (a WPS/DrawingML shape with a VML <mc:Fallback>) is NOT caught by
+            // the typed TextBoxContent skip above — the SDK parses the
+            // AlternateContent subtree as OpenXmlUnknownElement, so its inner
+            // <w:txbxContent> is not a typed TextBoxContent and Ancestors<>()
+            // misses it. The drawing run itself is round-tripped VERBATIM via a
+            // raw-set (textbox/drawing emit), so surfacing its inner runs as
+            // plain runs duplicated the text — and BOTH the mc:Choice and the
+            // mc:Fallback branch hold the SAME text, so a single shape's text
+            // ("Australia – Indonesia…") appeared up to FOUR times in the body.
+            // Drop every run whose ancestor chain (below `para`) crosses an
+            // AlternateContent wrapper; the verbatim raw-set carries it.
+            .Where(r =>
+            {
+                foreach (var anc in r.Ancestors())
+                {
+                    if (ReferenceEquals(anc, para)) break; // reached host para
+                    if (anc.LocalName == "AlternateContent"
+                        || anc.LocalName == "Choice"
+                        || anc.LocalName == "Fallback")
+                        return false;
+                }
+                return true;
+            })
             .ToList();
     }
 
@@ -253,13 +409,18 @@ public partial class WordHandler
                 // with embedded \n loses the break on dump readback. Skip
                 // page/column breaks — they have no \n source representation
                 // and a paragraph-level `break` property already captures them.
+                // NEWLINE-SEMANTICS-V2: soft line breaks read back as '\v'
+                // (Word object model Chr(11)); '\n' now denotes a paragraph
+                // boundary at block level, so a break must not masquerade as
+                // one. AppendTextWithBreaks accepts '\v' (and legacy '\n' in
+                // run scope) back into <w:br/> for the dump round-trip.
                 case Break br when br.Type == null || br.Type.Value == BreakValues.TextWrapping:
-                    sb.Append('\n'); break;
+                    sb.Append('\v'); break;
                 // BUG-R10A(BUG1): <w:cr/> (CarriageReturn) is a line break too —
                 // same visual effect as a textWrapping <w:br/>. Without this case
                 // GetRunText dropped it and adjacent text merged ("A"+"B" → "AB")
                 // on dump readback. Map to \n so it round-trips through a <w:br/>.
-                case CarriageReturn: sb.Append('\n'); break;
+                case CarriageReturn: sb.Append('\v'); break;
                 // BUG-DUMP7-01: <w:sym w:font="Wingdings" w:char="F0E0"/> is a
                 // glyph substitution — the run carries no <w:t>. Without a case
                 // here, GetRunText returned empty and WordBatchEmitter's run-emit
@@ -324,6 +485,29 @@ public partial class WordHandler
     // REF/PAGEREF/TOC anchor pointing at it resolves to nothing. A zero-length
     // bookmark (End is the immediate document-order successor of Start) is NOT
     // a span and keeps the single combined `add bookmark` op so it stays empty.
+    // Document-order (pre-order) successors of `start` that stay within `root`.
+    // Replaces `root.Descendants()` + skip-until-started: that re-walked the whole
+    // subtree from the top on every call just to REACH bkStart, so classifying N
+    // bookmarks was O(N * position) = O(N²). Walking forward from bkStart is
+    // O(span) — bounded by the first content element / matching end, which for a
+    // typical span is the very next node.
+    private static IEnumerable<OpenXmlElement> ForwardWithin(OpenXmlElement start, OpenXmlElement root)
+    {
+        var n = start;
+        while (true)
+        {
+            OpenXmlElement? next = n.FirstChild ?? n.NextSibling();
+            while (next == null)
+            {
+                n = n.Parent;
+                if (n == null || ReferenceEquals(n, root)) yield break;
+                next = n.NextSibling();
+            }
+            yield return next;
+            n = next;
+        }
+    }
+
     private static bool IsContentSpanBookmark(BookmarkStart bkStart)
     {
         var id = bkStart.Id?.Value;
@@ -332,15 +516,37 @@ public partial class WordHandler
             ?? bkStart.Ancestors<TableCell>().FirstOrDefault() as OpenXmlElement
             ?? bkStart.Ancestors().LastOrDefault();
         if (root == null) return false;
-        bool started = false;
-        foreach (var el in root.Descendants())
+        foreach (var el in ForwardWithin(bkStart, root))
         {
-            if (!started)
+            if (el is BookmarkEnd be && be.Id?.Value == id)
             {
-                if (ReferenceEquals(el, bkStart)) started = true;
-                continue;
+                // BUG-DUMP-BMSDT-DUP: the matching end lives INSIDE an SDT (raw-set
+                // verbatim, so it carries the end) while the start is OUTSIDE that
+                // SDT. Treat it as a span so the emitter emits an open=true start
+                // (reusing the id) that pairs with the SDT's verbatim end — instead
+                // of a self-contained `add bookmark` that auto-creates a SECOND,
+                // orphan bookmarkEnd (duplicate marker + REB-validate>SRC). A
+                // genuinely adjacent end (not separated into an SDT) stays empty.
+                var endSdt = be.Ancestors().FirstOrDefault(a => a is SdtBlock || a is SdtRun);
+                if (endSdt != null
+                    && !bkStart.Ancestors().Any(a => ReferenceEquals(a, endSdt)))
+                    return true;
+                // BUG-DUMP-BMCELL-DUP: the matching end lives OUTSIDE the start's
+                // table cell — a zero-length bookmark straddling a cell/row boundary
+                // (start the last child of a cell paragraph, end a <w:tr>-level child
+                // between cells, raw-injected verbatim by GetTableStructuralBookmarks
+                // which carries the end). Same shape as the SDT case above: treat it
+                // as a span so the emitter emits an open=true start (reusing the id)
+                // that pairs with the verbatim structural end — NOT a self-contained
+                // `add bookmark` that auto-creates a SECOND, orphan bookmarkEnd
+                // (duplicate/unbalanced marker, silent: the validator does not flag
+                // it). A genuinely adjacent end in the SAME cell stays empty.
+                var startCell = bkStart.Ancestors<TableCell>().FirstOrDefault();
+                if (startCell != null
+                    && !be.Ancestors().Any(a => ReferenceEquals(a, startCell)))
+                    return true;
+                return false; // adjacent → empty
             }
-            if (el is BookmarkEnd be && be.Id?.Value == id) return false; // adjacent → empty
             // Content between Start and End → this is a wrapping span.
             if (el is Run || el is M.OfficeMath || el is M.Paragraph
                 || el is SimpleField || el is Hyperlink)
@@ -349,14 +555,33 @@ public partial class WordHandler
         return false;
     }
 
+    // Cached w:id → BookmarkStart lookup within a scope root (per-Body). Replaces
+    // body.Descendants<BookmarkStart>().FirstOrDefault(id), which is O(bookmarks)
+    // per call; dump resolves one per bookmarkEnd, so the scan made dump O(N²) on
+    // bookmark-dense documents. First-wins on duplicate ids, matching the old
+    // FirstOrDefault. Invalidated with the other body caches on any structural
+    // mutation, body-level or nested (ClearNavChildCaches → null).
+    private BookmarkStart? FindBookmarkStartById(OpenXmlElement scopeRoot, string id)
+    {
+        _bookmarkStartByIdCache ??= new();
+        if (!_bookmarkStartByIdCache.TryGetValue(scopeRoot, out var map))
+        {
+            map = new(StringComparer.Ordinal);
+            foreach (var bs in scopeRoot.Descendants<BookmarkStart>())
+                if (bs.Id?.Value is { } bid && !map.ContainsKey(bid))
+                    map[bid] = bs;
+            _bookmarkStartByIdCache[scopeRoot] = map;
+        }
+        return map.TryGetValue(id, out var found) ? found : null;
+    }
+
     // Overload: classify by the BookmarkEnd half (resolve its paired Start).
     private bool IsContentSpanBookmark(BookmarkEnd bkEnd)
     {
         var id = bkEnd.Id?.Value;
         if (string.IsNullOrEmpty(id)) return false;
         var body = _doc.MainDocumentPart?.Document?.Body;
-        var start = body?.Descendants<BookmarkStart>()
-            .FirstOrDefault(bs => bs.Id?.Value == id);
+        var start = body == null ? null : FindBookmarkStartById(body, id);
         return start != null && IsContentSpanBookmark(start);
     }
 
@@ -367,8 +592,7 @@ public partial class WordHandler
         var id = bkEnd.Id?.Value;
         if (string.IsNullOrEmpty(id)) return null;
         var body = _doc.MainDocumentPart?.Document?.Body;
-        var start = body?.Descendants<BookmarkStart>()
-            .FirstOrDefault(bs => bs.Id?.Value == id);
+        var start = body == null ? null : FindBookmarkStartById(body, id);
         return start?.Name?.Value;
     }
 

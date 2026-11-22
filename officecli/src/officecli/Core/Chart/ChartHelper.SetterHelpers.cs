@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using DocumentFormat.OpenXml;
@@ -93,12 +93,33 @@ internal static partial class ChartHelper
             if (trendType == C.TrendlineValues.Polynomial)
                 trendline.AppendChild(new C.PolynomialOrder { Val = (byte)Math.Clamp(order, 2, 6) });
             else if (trendType == C.TrendlineValues.MovingAverage)
+            {
+                // OOXML ST_Skip MinInclusive=2 (c:period inside c:trendline).
+                // Pre-fix code silently accepted order=0/1 which Word 422s on.
+                if (order < 2)
+                    throw new ArgumentException($"movingAvg period must be >= 2 (OOXML ST_Skip MinInclusive=2). Got: {order}.");
                 trendline.AppendChild(new C.Period { Val = (uint)order });
+            }
             else
             {
                 // Treat as forward extrapolation periods
                 trendline.AppendChild(new C.Forward { Val = order });
             }
+        }
+        // OOXML CT_Trendline requires <c:period> when trendlineType=movingAvg;
+        // Word rejects the file otherwise. When no explicit period was given,
+        // fall back to 2 (Excel's default for "Add Trendline → Moving Average").
+        if (trendType == C.TrendlineValues.MovingAverage
+            && trendline.GetFirstChild<C.Period>() == null)
+        {
+            trendline.AppendChild(new C.Period { Val = 2u });
+        }
+        // Same family for polynomial: <c:order> is required for poly trendlines.
+        // Default to degree 2 (Excel's default for "Add Trendline → Polynomial").
+        if (trendType == C.TrendlineValues.Polynomial
+            && trendline.GetFirstChild<C.PolynomialOrder>() == null)
+        {
+            trendline.AppendChild(new C.PolynomialOrder { Val = 2 });
         }
 
         // Backward extrapolation
@@ -154,9 +175,16 @@ internal static partial class ChartHelper
                 trendline.AppendChild(new C.PolynomialOrder { Val = (byte)Math.Clamp(ParseHelpers.SafeParseInt(value, "trendline.order"), 2, 6) });
                 break;
             case "period":
+            {
+                // OOXML ST_Skip MinInclusive=2. Pre-fix code clamped < 2 to 2;
+                // silently coerce hid invalid input from callers. Throw instead.
+                var periodVal = ParseHelpers.SafeParseInt(value, "trendline.period");
+                if (periodVal < 2)
+                    throw new ArgumentException($"trendline.period must be >= 2 (OOXML ST_Skip MinInclusive=2). Got: {periodVal}.");
                 trendline.RemoveAllChildren<C.Period>();
-                trendline.AppendChild(new C.Period { Val = (uint)Math.Max(2, ParseHelpers.SafeParseInt(value, "trendline.period")) });
+                trendline.AppendChild(new C.Period { Val = (uint)periodVal });
                 break;
+            }
             case "intercept":
                 trendline.RemoveAllChildren<C.Intercept>();
                 trendline.AppendChild(new C.Intercept { Val = ParseHelpers.SafeParseDouble(value, "trendline.intercept") });
@@ -207,6 +235,29 @@ internal static partial class ChartHelper
             or "bubbleChart";
     }
 
+    // Single source of truth for labelPos alias parsing. Accepts every
+    // friendly alias plus the raw schema tokens the Reader emits verbatim
+    // (ctr, t, b, l, r, outEnd, inEnd, inBase, bestFit) so dump→batch replay
+    // always parses. Unknown tokens throw instead of silently coercing to
+    // OutsideEnd (silent-accept enum-miss family); the three former inline
+    // switches each covered a different subset, so a token accepted on one
+    // path could throw or coerce on another.
+    internal static C.DataLabelPositionValues ParseDataLabelPosition(string value) =>
+        value.ToLowerInvariant() switch
+        {
+            "center" or "ctr" => C.DataLabelPositionValues.Center,
+            "insideend" or "inside" or "inend" => C.DataLabelPositionValues.InsideEnd,
+            "outsideend" or "outside" or "outend" => C.DataLabelPositionValues.OutsideEnd,
+            "insidebase" or "inbase" or "base" => C.DataLabelPositionValues.InsideBase,
+            "top" or "t" => C.DataLabelPositionValues.Top,
+            "bottom" or "b" => C.DataLabelPositionValues.Bottom,
+            "left" or "l" => C.DataLabelPositionValues.Left,
+            "right" or "r" => C.DataLabelPositionValues.Right,
+            "bestfit" or "best" => C.DataLabelPositionValues.BestFit,
+            _ => throw new ArgumentException(
+                $"Unknown label position '{value}'. Valid: center, insideEnd, outsideEnd, insideBase, top, bottom, left, right, bestFit.")
+        };
+
     internal static C.ErrorBars BuildErrorBars(string spec)
     {
         // Format: "type" or "type:value" e.g. "fixed:5", "percent:10", "stddev", "stderr"
@@ -228,6 +279,28 @@ internal static partial class ChartHelper
         {
             bareValue = typeStr;
             typeStr = "fixed";
+        }
+
+        // Direction-keyword leading form: errBars=both | plus | minus | both:fixed:5
+        // The first slot is the ErrorBarType direction, not the value-type. Shift
+        // remaining slots so the existing typeStr / value parsing picks them up.
+        // Bare direction (no second slot) defaults to type=stdErr — Excel's UI
+        // default for "Error Bars > Standard Error" with direction=Both.
+        var explicitDirection = (C.ErrorBarValues?)null;
+        if (typeStr is "both" or "plus" or "minus")
+        {
+            explicitDirection = typeStr switch
+            {
+                "plus" => C.ErrorBarValues.Plus,
+                "minus" => C.ErrorBarValues.Minus,
+                _ => C.ErrorBarValues.Both,
+            };
+            // Shift: parts[1] becomes the type, parts[2..] becomes value(s).
+            // If no second slot, fall back to stdErr (no magnitude needed).
+            typeStr = parts.Length > 1 ? parts[1].Trim().ToLowerInvariant() : "stderr";
+            parts = parts.Length > 1
+                ? new[] { typeStr }.Concat(parts.Skip(2)).ToArray()
+                : new[] { typeStr };
         }
 
         var errBars = new C.ErrorBars();
@@ -267,7 +340,7 @@ internal static partial class ChartHelper
             return errBars;
         }
 
-        errBars.AppendChild(new C.ErrorBarType { Val = C.ErrorBarValues.Both });
+        errBars.AppendChild(new C.ErrorBarType { Val = explicitDirection ?? C.ErrorBarValues.Both });
 
         var errValType = typeStr switch
         {
@@ -275,7 +348,12 @@ internal static partial class ChartHelper
             "percent" or "pct" or "percentage" => C.ErrorValues.Percentage,
             "stddev" or "standarddeviation" => C.ErrorValues.StandardDeviation,
             "stderr" or "standarderror" => C.ErrorValues.StandardError,
-            _ => C.ErrorValues.FixedValue
+            // Unknown token must fail loudly: "std" silently coerced to
+            // FixedValue produced zero/wrong error bars with no warning
+            // (silent-accept enum-miss family).
+            _ => throw new ArgumentException(
+                $"Unknown error-bar type '{typeStr}'. Valid: fixed[:N], percent[:N], stddev[:N], stderr, " +
+                $"cust:<direction>:<plusCSV>:<minusCSV>, optionally prefixed with both:/plus:/minus:.")
         };
         errBars.AppendChild(new C.ErrorBarValueType { Val = errValType });
 
@@ -297,17 +375,58 @@ internal static partial class ChartHelper
 
     // ==================== Border / Outline Helpers ====================
 
+    /// <summary>
+    /// a:ln/@w schema ceiling (ST_LineWidth MaxInclusive): 20116800 EMU = 1584pt.
+    /// </summary>
+    internal const int MaxLineWidthEmu = 20116800;
+
+    /// <summary>
+    /// Parse one line-width token (the width slot of "color:width[:dash]" specs
+    /// and the dotted *.width keys) into EMU for a:ln/@w.
+    /// - Bare numbers are POINTS — the documented colon-spec unit
+    ///   (schemas/help: "color:width", examples 0.5 / 1 / 1.5).
+    /// - Unit-qualified values ("1pt", "0.5mm", "0.02in", "12700emu") go through
+    ///   EmuConverter.ParseEmu.
+    /// - Bare integers too large to be a legal point width (&gt; 1584pt) are RAW
+    ///   EMU — the ParseEmu raw-integer convention. Width values copied out of
+    ///   real OOXML (e.g. "…:12700" = 1pt) must round-trip as-is instead of
+    ///   being re-multiplied by 12700 into schema-invalid XML.
+    /// The result is clamped to [0, MaxLineWidthEmu] so Set never emits an
+    /// a:ln/@w that fails OOXML validation.
+    /// </summary>
+    internal static bool TryParseLineWidthEmu(string? token, out int emu)
+    {
+        emu = 0;
+        token = token?.Trim();
+        if (string.IsNullOrEmpty(token)) return false;
+        if (char.IsLetter(token[^1]))
+        {
+            try { emu = (int)Math.Clamp(EmuConverter.ParseEmu(token), 0, MaxLineWidthEmu); }
+            catch (ArgumentException) { return false; }
+            return true;
+        }
+        if (!double.TryParse(token, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var num)
+            || double.IsNaN(num) || double.IsInfinity(num) || num < 0)
+            return false;
+        var asPointsEmu = num * EmuConverter.EmuPerPointF;
+        emu = asPointsEmu > MaxLineWidthEmu && num == Math.Floor(num)
+            ? (int)Math.Min(num, MaxLineWidthEmu)   // raw EMU integer
+            : (int)Math.Min(asPointsEmu, MaxLineWidthEmu);
+        return true;
+    }
+
     internal static Drawing.Outline BuildOutlineElement(string spec)
     {
         // Format: "color" or "color:width" or "color:width:dash"
         // e.g. "000000", "333333:1.5", "666666:1:dash"
         var parts = spec.Split(':');
         var color = parts[0].Trim();
-        var widthPt = parts.Length > 1 && double.TryParse(parts[1],
-            System.Globalization.CultureInfo.InvariantCulture, out var w) ? w : 0.75;
+        var widthEmu = parts.Length > 1 && TryParseLineWidthEmu(parts[1], out var w)
+            ? w : (int)(0.75 * EmuConverter.EmuPerPoint);
         var dash = parts.Length > 2 ? parts[2].Trim() : null;
 
-        var outline = new Drawing.Outline { Width = (int)(widthPt * EmuConverter.EmuPerPoint) };
+        var outline = new Drawing.Outline { Width = widthEmu };
         var sf = new Drawing.SolidFill();
         sf.AppendChild(BuildChartColorElement(color));
         outline.AppendChild(sf);
@@ -329,16 +448,13 @@ internal static partial class ChartHelper
         {
             dPt = new C.DataPoint();
             dPt.AppendChild(new C.Index { Val = (uint)pointIndex });
-            // Insert before c:dLbls, c:trendline, c:errBars, c:cat, c:val etc.
-            var insertBefore = series.GetFirstChild<C.DataLabels>() as OpenXmlElement
-                ?? series.GetFirstChild<C.Trendline>() as OpenXmlElement
-                ?? series.GetFirstChild<C.ErrorBars>() as OpenXmlElement
-                ?? series.GetFirstChild<C.CategoryAxisData>() as OpenXmlElement
-                ?? series.GetFirstChild<C.Values>();
-            if (insertBefore != null)
-                series.InsertBefore(dPt, insertBefore);
-            else
-                series.AppendChild(dPt);
+            // Route through the shared anchor helper so dPt lands after
+            // marker and before dLbls/trendline/errBars/cat/val/xVal/yVal/
+            // bubbleSize/smooth. Anchoring only on Values/CategoryAxisData
+            // misses scatter/bubble series (data is in xVal/yVal/bubbleSize),
+            // so dPt was appended after the data tail — the validator then
+            // reports "unexpected child element 'c:dPt'".
+            InsertSeriesChildInOrder(series, dPt);
         }
 
         var spPr = dPt.GetFirstChild<C.ChartShapeProperties>();
@@ -363,11 +479,7 @@ internal static partial class ChartHelper
         {
             dPt = new C.DataPoint();
             dPt.AppendChild(new C.Index { Val = (uint)pointIndex });
-            var insertBefore = series.GetFirstChild<C.DataLabels>() as OpenXmlElement
-                ?? series.GetFirstChild<C.CategoryAxisData>() as OpenXmlElement
-                ?? series.GetFirstChild<C.Values>();
-            if (insertBefore != null) series.InsertBefore(dPt, insertBefore);
-            else series.AppendChild(dPt);
+            InsertSeriesChildInOrder(series, dPt);
         }
         dPt.RemoveAllChildren<C.Explosion>();
         if (explosion > 0)
@@ -386,13 +498,7 @@ internal static partial class ChartHelper
         if (dPt != null) return dPt;
         dPt = new C.DataPoint();
         dPt.AppendChild(new C.Index { Val = (uint)pointIndex });
-        var insertBefore = series.GetFirstChild<C.DataLabels>() as OpenXmlElement
-            ?? series.GetFirstChild<C.Trendline>() as OpenXmlElement
-            ?? series.GetFirstChild<C.ErrorBars>() as OpenXmlElement
-            ?? series.GetFirstChild<C.CategoryAxisData>() as OpenXmlElement
-            ?? series.GetFirstChild<C.Values>();
-        if (insertBefore != null) series.InsertBefore(dPt, insertBefore);
-        else series.AppendChild(dPt);
+        InsertSeriesChildInOrder(series, dPt);
         return dPt;
     }
 
@@ -449,6 +555,12 @@ internal static partial class ChartHelper
             case "auto":     style = C.MarkerStyleValues.Auto; break;
             default:         return false;
         }
+        // Validate the size before touching the part so a rejected value
+        // leaves the package untouched (ST_MarkerSize 2..72, same parser as
+        // every other marker-size writer).
+        byte? size = parts.Length > 1 && !string.IsNullOrWhiteSpace(parts[1])
+            ? ParseHelpers.ParseMarkerSize(parts[1], "point.marker size")
+            : null;
         var dPt = EnsureDataPoint(series, pointIndex);
         var existing = dPt.GetFirstChild<C.Marker>();
         var existingSize = existing?.GetFirstChild<C.Size>()?.CloneNode(true) as C.Size;
@@ -456,8 +568,8 @@ internal static partial class ChartHelper
         dPt.RemoveAllChildren<C.Marker>();
         var marker = new C.Marker();
         marker.AppendChild(new C.Symbol { Val = style });
-        if (parts.Length > 1 && byte.TryParse(parts[1], out var size))
-            marker.AppendChild(new C.Size { Val = size });
+        if (size != null)
+            marker.AppendChild(new C.Size { Val = size.Value });
         else if (existingSize != null)
             marker.AppendChild(existingSize);
         if (parts.Length > 2)
@@ -476,7 +588,7 @@ internal static partial class ChartHelper
 
     internal static bool ApplyDataPointMarkerSize(OpenXmlCompositeElement series, int pointIndex, string value)
     {
-        if (!byte.TryParse(value, out var size)) return false;
+        var size = ParseHelpers.ParseMarkerSize(value, "point.markerSize");
         var dPt = EnsureDataPoint(series, pointIndex);
         var marker = dPt.GetFirstChild<C.Marker>();
         if (marker == null)
@@ -654,7 +766,7 @@ internal static partial class ChartHelper
                 // markerColor ran first (the dump emits marker→markerColor→
                 // markerSize), producing 'unexpected child element size'. Mirrors
                 // ApplyDataPointMarkerSize.
-                var szEl = new C.Size { Val = ParseHelpers.SafeParseByte(value, "series.markerSize") };
+                var szEl = new C.Size { Val = ParseHelpers.ParseMarkerSize(value, "series.markerSize") };
                 var sym = marker.GetFirstChild<C.Symbol>();
                 if (sym != null) sym.InsertAfterSelf(szEl);
                 else marker.PrependChild(szEl);
@@ -741,13 +853,21 @@ internal static partial class ChartHelper
                 var valEl = ser.GetFirstChild<C.Values>();
                 if (valEl != null)
                 {
-                    valEl.RemoveAllChildren();
+                    // ATOMICITY: build (and fully validate) the replacement
+                    // content BEFORE touching the existing <c:val>. The old code
+                    // called RemoveAllChildren() first, so a rejected token
+                    // (e.g. a named range like "SalesRange", which is neither a
+                    // Sheet!ref nor a number list) threw AFTER emptying <c:val>,
+                    // leaving a schema-invalid empty element that real Excel
+                    // refuses to open (0x800A03EC) — and it persisted on save
+                    // even though the CLI reported an error.
+                    C.Values builtVals;
                     if (value.Contains('!'))
                     {
-                        // Cell reference: e.g. Sheet1!B2:B4
-                        var builtVals = BuildValuesRef(value);
-                        foreach (var child in builtVals.ChildElements.ToList())
-                            valEl.AppendChild(child.CloneNode(true));
+                        // Cell reference: e.g. Sheet1!B2:B4 — normalize so a
+                        // sheet name that needs quoting (spaces, hyphens, leading
+                        // digit) is quoted, matching the Add path.
+                        builtVals = BuildValuesRef(NormalizeRangeReference(value));
                     }
                     else
                     {
@@ -775,10 +895,12 @@ internal static partial class ChartHelper
                                     { Code = "invalid_value" };
                             nums[ti] = d;
                         }
-                        var builtVals = BuildValues(nums);
-                        foreach (var child in builtVals.ChildElements.ToList())
-                            valEl.AppendChild(child.CloneNode(true));
+                        builtVals = BuildValues(nums);
                     }
+                    // Validation passed — now safe to swap the content in.
+                    valEl.RemoveAllChildren();
+                    foreach (var child in builtVals.ChildElements.ToList())
+                        valEl.AppendChild(child.CloneNode(true));
                 }
                 return true;
             }
@@ -790,6 +912,42 @@ internal static partial class ChartHelper
                 // and render as no-op (see InsertSeriesChildInOrder doc).
                 InsertSeriesChildInOrder(ser, new C.InvertIfNegative { Val = ParseHelpers.IsTruthy(value) });
                 return true;
+
+            // BUG-DUMP-R33-1: inject the Reader's verbatim styling fragments.
+            // value is the captured OuterXml; parse it back into the typed SDK
+            // element and splice it in at the schema-correct position. The
+            // fragments carry their own a:/c: namespace declarations (the
+            // Reader takes OuterXml from live elements), so the SDK
+            // string-constructor round-trips them losslessly. Existing
+            // same-name children are removed first so a Set-after-Set (or the
+            // ApplySeriesColor that the column/bar Builder runs before deferred
+            // props apply) doesn't leave a duplicate.
+            case "sppr":
+            {
+                if (string.IsNullOrWhiteSpace(value)) return true;
+                ser.RemoveAllChildren<C.ChartShapeProperties>();
+                InsertSeriesChildInOrder(ser, new C.ChartShapeProperties(value));
+                return true;
+            }
+
+            case "dpt":
+            {
+                if (string.IsNullOrWhiteSpace(value)) return true;
+                ser.RemoveAllChildren<C.DataPoint>();
+                // \x1e (record separator) joins the per-point fragments on the
+                // Reader side; never appears inside XML, so the split is safe.
+                foreach (var frag in value.Split('\x1e', StringSplitOptions.RemoveEmptyEntries))
+                    InsertSeriesChildInOrder(ser, new C.DataPoint(frag));
+                return true;
+            }
+
+            case "dlbls":
+            {
+                if (string.IsNullOrWhiteSpace(value)) return true;
+                ser.RemoveAllChildren<C.DataLabels>();
+                InsertSeriesChildInOrder(ser, new C.DataLabels(value));
+                return true;
+            }
 
             case "errbars" or "errorbars":
                 ser.RemoveAllChildren<C.ErrorBars>();
@@ -806,7 +964,11 @@ internal static partial class ChartHelper
 
             case "linewidth":
             case "outlinewidth":
-                ApplySeriesLineWidth(ser, (int)(ParseHelpers.SafeParseDouble(value, "series.lineWidth") * EmuConverter.EmuPerPoint));
+                if (TryParseLineWidthEmu(value, out var lnWidthEmu))
+                    ApplySeriesLineWidth(ser, lnWidthEmu);
+                else
+                    // Preserve the structured invalid_value error for garbage input.
+                    ParseHelpers.SafeParseDouble(value, "series.lineWidth");
                 return true;
 
             case "linedash" or "dash":
@@ -1059,11 +1221,9 @@ internal static partial class ChartHelper
         {
             dLbl = new C.DataLabel();
             dLbl.AppendChild(new C.Index { Val = ooxmlIdx });
-            var insertBefore = dLbls.GetFirstChild<C.ShowLegendKey>() as OpenXmlElement
-                ?? dLbls.GetFirstChild<C.ShowValue>()
-                ?? dLbls.FirstChild;
-            if (insertBefore != null) dLbls.InsertBefore(dLbl, insertBefore);
-            else dLbls.AppendChild(dLbl);
+            // dLbl leads CT_DLbls — same canonical position as the
+            // dataLabel{N}.x/y/w/h path so both routes agree.
+            InsertDLblsChildInOrder(dLbls, dLbl);
         }
 
         switch (prop)
@@ -1097,15 +1257,7 @@ internal static partial class ChartHelper
                 // Skip if this dLbl is already marked deleted — delete wins.
                 if (dLbl.GetFirstChild<C.Delete>() is { Val.Value: true }) return;
                 dLbl.RemoveAllChildren<C.DataLabelPosition>();
-                var dlPos = value.ToLowerInvariant() switch
-                {
-                    "center" or "ctr" => C.DataLabelPositionValues.Center,
-                    "insideend" or "inside" => C.DataLabelPositionValues.InsideEnd,
-                    "outsideend" or "outside" => C.DataLabelPositionValues.OutsideEnd,
-                    "bestfit" or "best" => C.DataLabelPositionValues.BestFit,
-                    _ => C.DataLabelPositionValues.OutsideEnd
-                };
-                dLbl.AppendChild(new C.DataLabelPosition { Val = dlPos });
+                dLbl.AppendChild(new C.DataLabelPosition { Val = ParseDataLabelPosition(value) });
                 break;
             }
             case "numfmt":
@@ -1275,6 +1427,13 @@ internal static partial class ChartHelper
     /// </summary>
     internal static void InsertChartGroupDLbls(OpenXmlElement chartGroup, C.DataLabels dLbls)
     {
+        // In every chart-group type (CT_BarChart, CT_LineChart, CT_PieChart,
+        // CT_ScatterChart, …) dLbls? immediately follows ser*. Anchor on the
+        // last series: the before-anchor chain below missed CT_LineChart's
+        // group-level <c:smooth>, so a later `set dataLabels` on a line chart
+        // landed dLbls after smooth — schema-invalid (#498).
+        var lastSer = chartGroup.ChildElements.LastOrDefault(e => e.LocalName == "ser");
+        if (lastSer != null) { lastSer.InsertAfterSelf(dLbls); return; }
         var anchor = chartGroup.GetFirstChild<C.DropLines>() as OpenXmlElement
             ?? chartGroup.GetFirstChild<C.HighLowLines>() as OpenXmlElement
             ?? chartGroup.GetFirstChild<C.UpDownBars>() as OpenXmlElement
@@ -1292,10 +1451,12 @@ internal static partial class ChartHelper
     /// Insert a child into a CT_LineChart at the correct schema position.
     /// Schema: grouping, varyColors, ser+, dLbls, dropLines, hiLowLines, upDownBars, marker, smooth, axId+, extLst
     /// </summary>
-    internal static void InsertLineChartChildInOrder(C.LineChart lc, OpenXmlElement child)
+    internal static void InsertLineChartChildInOrder(OpenXmlCompositeElement lc, OpenXmlElement child)
     {
         // CT_LineChart schema order: grouping, varyColors, ser*, dLbls?,
         // dropLines?, hiLowLines?, upDownBars?, marker?, smooth?, extLst?, axId+
+        // CT_StockChart (ser+, dLbls?, dropLines?, hiLowLines?, upDownBars?,
+        // axId+) is a strict subsequence, so the same anchor chain serves both.
         string[] insertBeforeNames = child.LocalName switch
         {
             "dropLines" => ["hiLowLines", "upDownBars", "marker", "smooth", "extLst", "axId"],
@@ -1331,6 +1492,16 @@ internal static partial class ChartHelper
     {
         string[] insertBeforeNames = child.LocalName switch
         {
+            // BUG-DUMP-R33-1: verbatim spPr / dPt injection. CT_*Ser order:
+            // idx, order, tx, spPr, invertIfNegative, pictureOptions, dPt*,
+            // dLbls, trendline, errBars, cat, val, … spPr precedes every
+            // styling/data sibling; dPt sits after spPr/invertIfNeg/pictureOpts
+            // and before dLbls and the data tail. Appending either at the end
+            // makes Word silently ignore it (and the validator rejects it).
+            // CT_PieSer / CT_DoughnutSer put explosion right after spPr, so
+            // spPr must land before it too.
+            "spPr" => ["invertIfNegative", "pictureOptions", "explosion", "marker", "dPt", "dLbls", "trendline", "errBars", "cat", "val", "xVal", "yVal", "bubbleSize", "bubble3D", "shape", "smooth", "extLst"],
+            "dPt" => ["dLbls", "trendline", "errBars", "cat", "val", "xVal", "yVal", "bubbleSize", "bubble3D", "shape", "smooth", "extLst"],
             "invertIfNegative" => ["pictureOptions", "dPt", "dLbls", "trendline", "errBars", "cat", "val", "xVal", "yVal", "bubbleSize", "bubble3D", "shape", "smooth", "extLst"],
             // CT_PieSer / CT_DoughnutSer: idx, order, tx?, spPr?, explosion?, dPt*, dLbls?, cat?, val?
             "explosion" => ["dPt", "dLbls", "cat", "val", "extLst"],
@@ -1438,6 +1609,92 @@ internal static partial class ChartHelper
             }
         }
         valAx.AppendChild(child);
+    }
+
+    /// <summary>
+    /// BUG-DUMP-R34-1: replace (or insert) an axis's <c:spPr> at the schema-
+    /// correct position. CT_CatAx / CT_ValAx / CT_DateAx share the same tail
+    /// after tickLblPos: spPr?, txPr?, crossAx, crosses?/crossesAt?,
+    /// crossBetween?, …, lblAlgn?, lblOffset?, tickLblSkip?, tickMarkSkip?,
+    /// noMultiLvlLbl?, extLst?. spPr therefore precedes txPr and every cross*
+    /// / label* element. AppendChild lands it after crossAx (always present)
+    /// and Word silently ignores the out-of-order spPr — so the axis line never
+    /// renders. Any existing spPr (typed C.ChartShapeProperties OR the plain
+    /// C.ShapeProperties form the SDK produces after a reload) is removed first
+    /// so a verbatim replace is idempotent.
+    /// </summary>
+    internal static void SetAxisSpPr(OpenXmlCompositeElement axis, OpenXmlElement spPr)
+    {
+        foreach (var existing in axis.ChildElements
+            .Where(e => e.LocalName == "spPr").ToList())
+            existing.Remove();
+        string[] insertBeforeNames =
+        [
+            "txPr", "crossAx", "crosses", "crossesAt", "crossBetween",
+            "majorUnit", "minorUnit", "dispUnits",
+            "auto", "lblAlgn", "lblOffset", "tickLblSkip", "tickMarkSkip",
+            "noMultiLvlLbl", "baseTimeUnit", "majorTimeUnit", "minorTimeUnit",
+            "extLst"
+        ];
+        foreach (var sibling in axis.ChildElements)
+        {
+            if (insertBeforeNames.Contains(sibling.LocalName))
+            {
+                axis.InsertBefore(spPr, sibling);
+                return;
+            }
+        }
+        axis.AppendChild(spPr);
+    }
+
+    /// <summary>
+    /// BUG-DUMP-R34-1: replace (or insert) the plot-area's <c:spPr> at the
+    /// schema-correct position. CT_PlotArea tail: …(chart-group)+, (axis)*,
+    /// dTable?, spPr?, extLst?. spPr is therefore the last child before extLst.
+    /// Any existing spPr (typed or post-reload plain form) is removed first.
+    /// </summary>
+    internal static void SetPlotAreaSpPr(OpenXmlCompositeElement plotArea, OpenXmlElement spPr)
+    {
+        foreach (var existing in plotArea.ChildElements
+            .Where(e => e.LocalName == "spPr").ToList())
+            existing.Remove();
+        var extLst = plotArea.ChildElements.FirstOrDefault(e => e.LocalName == "extLst");
+        if (extLst != null) plotArea.InsertBefore(spPr, extLst);
+        else plotArea.AppendChild(spPr);
+    }
+
+    /// <summary>
+    /// BUG-DUMP-R35-1: replace (or insert) an axis's <c:txPr> at the schema-
+    /// correct position. CT_CatAx / CT_ValAx / CT_DateAx tail: …, spPr?, txPr?,
+    /// crossAx, crosses?/crossesAt?, crossBetween?, …, extLst?. txPr therefore
+    /// follows spPr and precedes crossAx and every cross*/label* element.
+    /// AppendChild lands it after crossAx and Word silently ignores the
+    /// out-of-order txPr — so the per-axis font never applies. Any existing
+    /// txPr (typed C.TextProperties OR the plain post-reload form) is removed
+    /// first so a verbatim replace is idempotent.
+    /// </summary>
+    internal static void SetAxisTxPr(OpenXmlCompositeElement axis, OpenXmlElement txPr)
+    {
+        foreach (var existing in axis.ChildElements
+            .Where(e => e.LocalName == "txPr").ToList())
+            existing.Remove();
+        string[] insertBeforeNames =
+        [
+            "crossAx", "crosses", "crossesAt", "crossBetween",
+            "majorUnit", "minorUnit", "dispUnits",
+            "auto", "lblAlgn", "lblOffset", "tickLblSkip", "tickMarkSkip",
+            "noMultiLvlLbl", "baseTimeUnit", "majorTimeUnit", "minorTimeUnit",
+            "extLst"
+        ];
+        foreach (var sibling in axis.ChildElements)
+        {
+            if (insertBeforeNames.Contains(sibling.LocalName))
+            {
+                axis.InsertBefore(txPr, sibling);
+                return;
+            }
+        }
+        axis.AppendChild(txPr);
     }
 
     /// <summary>

@@ -1,90 +1,78 @@
 ---
 name: bioroffice-excel
 description: Create and edit Excel (.xlsx) workbooks with the BiorOffice officecli tool — cells, complex formulas (150+ functions with auto-evaluation), charts, pivot tables, conditional formatting, named ranges, data validation, sorting, and tables.
+metadata:
+  version: 1.1.0
+  engine: OfficeCLI v1.0.163
 ---
 
 # BiorOffice — Excel (.xlsx)
 
-Use the `officecli` MCP tool (bioroffice extension). Read the
-`bioroffice-office-suite` skill for the calling convention. For substantive
-workbooks, first call `{"command":"load_skill","name":"excel"}` (or
+Use the `officecli` MCP tool (bioroffice extension). Its one argument, `command`,
+is an officecli command line; read the `bioroffice-office-suite` skill for the
+convention. For substantive workbooks, first run `load_skill excel` (or
 `financial-model` / `data-dashboard` when those fit) and follow its rules.
 
 ## Cells and values
 
-Cell paths are `/SheetName/A1`. Set values, formatting, and formulas with `set`:
+Cell paths are `/SheetName/A1`. Set values, formatting and formulas with `set`:
 
 ```json
-{"command":"set","file":"/abs/data.xlsx","path":"/Sheet1/A1",
- "props":["value=Region","bold=true","fill=1A1A2E","color=FFFFFF"]}
-{"command":"set","file":"/abs/data.xlsx","path":"/Sheet1/B2","props":["value=1250.75","format=#,##0.00"]}
+{"command": "create /abs/data.xlsx"}
+{"command": ["set", "/abs/data.xlsx", "/Sheet1/A1", "--prop", "value=Region", "--prop", "bold=true", "--prop", "fill=1A1A2E", "--prop", "color=FFFFFF"]}
+{"command": ["set", "/abs/data.xlsx", "/Sheet1/B1", "--prop", "value=Units"]}
+{"command": ["set", "/abs/data.xlsx", "/Sheet1/A2", "--prop", "value=North"]}
+{"command": ["set", "/abs/data.xlsx", "/Sheet1/B2", "--prop", "value=1250.75", "--prop", "format=#,##0.00"]}
 ```
 
 Common cell props: `value`, `formula`, `format` (number format code), `bold`,
-`italic`, `color`, `fill`, `border`, `align`, `wrap`, `merge=range`,
-`font.size`, `width` (on columns). Bulk-fill a row: `add` type `row` with
-`"c1=Name"`, `"c2=Score"` shorthand props.
+`italic`, `color`, `fill`, `align`, `wrap`. Check names with `help xlsx cell`.
 
-## Formulas — auto-evaluated, 150+ functions
+## Formulas: evaluated without Excel
 
-Values starting with `=` are auto-detected as formulas and **evaluated on save**
-(no Excel needed). Dynamic-array functions get `_xlfn.` auto-prefixed.
-
-```json
-{"command":"set","file":"/abs/data.xlsx","path":"/Sheet1/D2",
- "props":["formula==IF(C2>=90,\"A\",IF(C2>=80,\"B\",\"C\"))"]}
-{"command":"set","file":"/abs/data.xlsx","path":"/Sheet1/E2",
- "props":["formula==VLOOKUP(A2,Lookup!$A$2:$B$50,2,FALSE)"]}
-{"command":"set","file":"/abs/data.xlsx","path":"/Sheet1/F1",
- "props":["formula==SUMIFS(Sales!C:C,Sales!A:A,A1,Sales!B:B,\">=100\")"]}
-```
-
-Cross-sheet references (`Sheet2!A1`), absolute refs, `OFFSET`/`INDIRECT`,
-`XLOOKUP`, `SUMPRODUCT`, statistical and date functions are all supported.
-Read back the **computed value** with `get` to verify each key formula:
+A formula is stored and its value computed when the file is saved, so `get`
+returns the result. Cross-sheet references, absolute references, lookups
+(`VLOOKUP`, `XLOOKUP`), conditional aggregates (`SUMIFS`, `AVERAGEIF`),
+`SUMPRODUCT` and the statistical and date functions are supported.
 
 ```json
-{"command":"get","file":"/abs/data.xlsx","path":"/Sheet1/D2"}
+{"command": ["add", "/abs/data.xlsx", "/", "--type", "sheet", "--prop", "name=Rates"]}
+{"command": ["set", "/abs/data.xlsx", "/Rates/A1", "--prop", "value=North"]}
+{"command": ["set", "/abs/data.xlsx", "/Rates/B1", "--prop", "value=0.08"]}
+{"command": ["set", "/abs/data.xlsx", "/Sheet1/C2", "--prop", "formula==ROUND(B2*VLOOKUP(A2,Rates!$A$1:$B$4,2,FALSE),2)"]}
+{"command": ["set", "/abs/data.xlsx", "/Sheet1/D2", "--prop", "formula==IF(B2>=1000,\"Gold\",\"Silver\")"]}
+{"command": ["get", "/abs/data.xlsx", "/Sheet1/C2"]}
 ```
 
-## Sheets, tables, named ranges, validation
+Read back the **computed value** of every key formula with `get` before
+delivering.
+
+## Many edits at once: batch
+
+Each item names the bare verb in `command`, with its arguments as sibling fields
+and `props` as a key-to-value map. One batch is one open and save cycle:
 
 ```json
-{"command":"add","file":"/abs/data.xlsx","parent":"/","type":"sheet","props":["name=Summary"]}
-{"command":"add","file":"/abs/data.xlsx","parent":"/Sheet1","type":"table","props":["range=A1:E20","name=SalesTable","style=TableStyleMedium9"]}
-{"command":"add","file":"/abs/data.xlsx","parent":"/","type":"namedrange","props":["name=TaxRate","refersTo=Summary!$B$1"]}
-{"command":"add","file":"/abs/data.xlsx","parent":"/Sheet1","type":"validation","props":["range=C2:C100","type=list","formula1=\"Low,Medium,High\""]}
+{"command": ["batch", "/abs/data.xlsx", "--commands", "[{\"command\":\"set\",\"path\":\"/Sheet1/A3\",\"props\":{\"value\":\"South\"}},{\"command\":\"set\",\"path\":\"/Sheet1/B3\",\"props\":{\"value\":\"80\"}},{\"command\":\"set\",\"path\":\"/Sheet1/E1\",\"props\":{\"formula\":\"=SUM(B2:B3)\"}}]"]}
 ```
 
-## Charts, conditional formatting, sparklines
+## Named ranges, conditional formatting, charts
 
 ```json
-{"command":"add","file":"/abs/data.xlsx","parent":"/Sheet1","type":"chart",
- "props":["type=bar","data=Sheet1!A1:B10","title=Sales by Region","anchor=7,1,15,20"]}
-{"command":"add","file":"/abs/data.xlsx","parent":"/Sheet1","type":"cf",
- "props":["range=B2:B100","type=colorscale"]}
-{"command":"add","file":"/abs/data.xlsx","parent":"/Sheet1","type":"cf",
- "props":["range=C2:C100","type=cellIs","operator=greaterThan","value=90","fill=C6EFCE"]}
+{"command": ["add", "/abs/data.xlsx", "/", "--type", "namedrange", "--prop", "name=TotalUnits", "--prop", "refersTo=Sheet1!$E$1"]}
+{"command": ["add", "/abs/data.xlsx", "/Sheet1", "--type", "cf", "--prop", "range=B2:B3", "--prop", "type=colorscale"]}
+{"command": ["add", "/abs/data.xlsx", "/Sheet1", "--type", "chart", "--prop", "type=bar", "--prop", "dataRange=Sheet1!A1:B3", "--prop", "title=Units by Region", "--prop", "anchor=G2:N16"]}
 ```
 
-## Pivot tables
+Pivot tables, data validation, tables, sparklines and sorting each have their own
+element: see `help xlsx`, then `help xlsx pivottable` (or the element you need)
+for its properties, and `load_skill excel` for when to use them.
+
+## Verify before delivering
 
 ```json
-{"command":"add","file":"/abs/data.xlsx","parent":"/Sheet1","type":"pivottable",
- "props":["source=Sheet1!A1:E100","rows=Region,Category","cols=Year",
-          "values=Sales:sum,Qty:count","position=Summary!A3"]}
+{"command": "view /abs/data.xlsx stats"}
+{"command": "validate /abs/data.xlsx"}
+{"command": "view /abs/data.xlsx issues"}
+{"command": "save /abs/data.xlsx"}
 ```
-
-Aggregators: sum, count, average, max, min, stdDev, var… Date columns auto-group.
-Full schema: `{"command":"help","format":"xlsx","type":"pivottable"}`.
-
-## Sort and import
-
-Sort: `{"command":"set","path":"/Sheet1","props":["sort=C desc","sortHeader=true"]}`.
-CSV import is available via the CLI `import` command shape in `batch`.
-
-## Verify
-
-Use `batch` for large fills (one save cycle). Then `get` key formula cells to
-confirm computed values, `{"command":"view","mode":"stats"}`, `validate`, and
-`{"command":"view","mode":"issues"}` before delivering.

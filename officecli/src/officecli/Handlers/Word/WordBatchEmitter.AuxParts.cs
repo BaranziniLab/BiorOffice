@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 namespace OfficeCli.Handlers;
@@ -53,9 +53,14 @@ public static partial class WordBatchEmitter
         "/word/commentsExtended.xml",    // BUG-DUMP-R26-4: reply threading — EmitComments raw-set
         "/word/footnotes.xml",
         "/word/endnotes.xml",
-        // OPC auto-managed
-        "/docProps/core.xml",            // restamped by OfficeCliMetadata
-        "/docProps/app.xml",             // restamped by OfficeCliMetadata
+        "/word/fontTable.xml",           // BUG-DUMP-R42-3: EmitFontTableRaw round-trips faces + altName subs
+        "/word/webSettings.xml",         // EmitWebSettingsRaw round-trips the whole part verbatim
+        // docProps stores — EmitDocPropsRaw round-trips core/app/custom verbatim
+        // so data-bound content controls keep their source display text (the
+        // OfficeCLI audit stamp still rides in custom.xml via StampOnSave).
+        "/docProps/core.xml",
+        "/docProps/app.xml",
+        "/docProps/custom.xml",
         "/[Content_Types].xml",
         "/_rels/.rels",
     };
@@ -65,11 +70,17 @@ public static partial class WordBatchEmitter
         "/word/theme/",            // theme1.xml etc — EmitThemeRaw
         "/word/header",            // header1.xml, header2.xml... EmitHeadersFooters
         "/word/footer",            // footer1.xml etc
+        "/word/fonts/",            // BUG-DUMP-R45-1: embedded fonts (.odttf) — EmitFontTableRaw embed-binary
         "/word/media/",            // images — picture run emit
+        "/media/",                 // package-root media (some picture add paths
+                                   // land here) — round-tripped by the same
+                                   // picture data-URI carrier; warning was a
+                                   // false alarm (source/replay MD5 identical)
         "/word/charts/",           // chart XML + embedded xlsx — chart run emit
         "/word/embeddings/",       // OLE payloads — warning already raised per-run
         "/word/diagrams/",         // SmartArt — partial coverage via shape emit
-        "/word/activeX/",          // ActiveX controls (form-control aux)
+        "/word/activeX/",          // ActiveX controls — `add activex` inlined-parts carrier
+        "/customXml/",             // customXml data stores — EmitCustomXmlRaw embed-binary pairs
         "/word/printerSettings/",  // SDK strips on save
         "/word/customizations.xml", // legacy customizations
     };
@@ -78,16 +89,10 @@ public static partial class WordBatchEmitter
     // Order matters: prefixes are tested in declaration order; first match wins.
     private static readonly (string Prefix, string Element, string Reason)[] UnsupportedReasons = new[]
     {
-        ("/customXml/itemProps",       "customXmlProps",         "customXml schema-store reference dropped on dump"),
-        ("/customXml/item",            "customXml",              "customXml data store (SDT/content-control bindings) dropped on dump"),
-        ("/customXml/",                "customXml",              "customXml part dropped on dump"),
         ("/word/glossary/",            "glossary",               "Building Blocks / AutoText repository dropped on dump"),
         ("/word/people.xml",           "people",                 "modern-comment author metadata dropped on dump"),
         ("/word/commentsIds.xml",      "commentsIds",            "modern-comment durable-id metadata dropped on dump"),
         ("/word/commentsExtensible.xml","commentsExtensible",    "modern-comment extension metadata dropped on dump"),
-        ("/word/webSettings.xml",      "webSettings",            "web-publishing settings dropped on dump"),
-        ("/word/fontTable.xml",        "fontTable",              "embedded-font table dropped on dump"),
-        ("/word/fonts/",               "embeddedFont",           "embedded font binary (.odttf) dropped on dump"),
         ("/word/vbaProject.bin",       "vbaProject",             "VBA macro project dropped on dump"),
         ("/word/vbaData.xml",          "vbaData",                "VBA macro metadata dropped on dump"),
     };
@@ -116,26 +121,6 @@ public static partial class WordBatchEmitter
 
             if (KnownEmittedExact.Contains(uri)) continue;
             if (KnownEmittedPrefixes.Any(p => uri.StartsWith(p, StringComparison.OrdinalIgnoreCase))) continue;
-
-            // Special-case: docProps/custom.xml — OfficeCliMetadata always
-            // restamps OfficeCLI.* entries; user-authored entries are silently
-            // dropped on save. Warn only if the part carries non-OfficeCLI
-            // properties; the auto-stamped pair (OfficeCLI.Version + .LastModified)
-            // is expected and not a loss.
-            if (string.Equals(uri, "/docProps/custom.xml", StringComparison.OrdinalIgnoreCase))
-            {
-                var userProps = word.EnumerateCustomDocPropertyNames()
-                    .Where(n => !n.StartsWith("OfficeCLI.", StringComparison.Ordinal))
-                    .ToList();
-                if (userProps.Count > 0)
-                {
-                    warnings.Add(new DocxUnsupportedWarning(
-                        Element: "customDocProperty",
-                        Path: uri,
-                        Reason: $"user-defined custom document properties dropped on dump ({string.Join(", ", userProps)})"));
-                }
-                continue;
-            }
 
             // Look up the catalogued reason; if none matches, emit a generic
             // "unknown part" warning so silent loss never goes unreported.

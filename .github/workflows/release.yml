@@ -1,0 +1,54 @@
+# A GitHub release is a deploy: the desktop updater installs releases/latest of this repository at
+# the next launch, with no prompt. Push a tag only after the checks pass and the release has been
+# approved. The tag is always v plus extension/manifest.json's version.
+name: Publish BRXT
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # macOS arm64: the bundle carries the macOS arm64 OfficeCLI binary, so the
+    # functional test runs against exactly what ships.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.9"
+      - name: Refuse a tag that is not v plus the manifest version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("extension/manifest.json"))["version"])')
+          if [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "Tag $RELEASE_TAG does not equal v$version from extension/manifest.json" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build (checks versions, the engine pin and the notice files)
+        run: bash scripts/build_brxt.sh
+      - name: The bundle carries OfficeCLI's LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt
+        run: |
+          unzip -l dist/bioroffice.brxt
+          for f in LICENSE NOTICE licenses/OfficeCLI/LICENSE licenses/OfficeCLI/NOTICE licenses/OfficeCLI/THIRD-PARTY-NOTICES.txt; do
+            unzip -l dist/bioroffice.brxt | awk '{print $4}' | grep -qx "$f" || { echo "missing $f" >&2; exit 1; }
+          done
+      - name: Functional test and skill examples against the built bundle
+        run: |
+          ext="$RUNNER_TEMP/bioroffice-ext"
+          mkdir -p "$ext" && (cd "$ext" && unzip -q "$GITHUB_WORKSPACE/dist/bioroffice.brxt")
+          python3 scripts/functional_test.py "$ext" "$RUNNER_TEMP/bioroffice-out"
+          python3 scripts/check_skill_examples.py "$ext" "$RUNNER_TEMP/bioroffice-skills"
+      - name: Publish the stable and versioned assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            dist/bioroffice.brxt "dist/bioroffice-$VERSION.brxt" dist/SHA256SUMS \
+            --title "BiorOffice $RELEASE_TAG" --notes-file CHANGELOG.md --latest

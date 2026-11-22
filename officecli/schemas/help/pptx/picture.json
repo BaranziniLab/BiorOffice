@@ -2,6 +2,7 @@
   "$schema": "../_schema.json",
   "format": "pptx",
   "element": "picture",
+  "elementAliases": ["image", "img"],
   "parent": "slide",
   "operations": {
     "add": true,
@@ -106,6 +107,32 @@
       "readback": "decimal degrees (e.g. 45 or 22.5)",
       "enforcement": "report"
     },
+    "flipH": {
+      "type": "boolean",
+      "description": "mirror the picture horizontally (left-right). Mirrors shape/connector flip — stored on the same a:xfrm @flipH attribute. Pass false to clear.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop flipH=true",
+        "--prop flipH=false"
+      ],
+      "readback": "true when @flipH is set (omitted otherwise)",
+      "enforcement": "report"
+    },
+    "flipV": {
+      "type": "boolean",
+      "description": "mirror the picture vertically (top-bottom). Mirrors shape/connector flip — stored on the same a:xfrm @flipV attribute. Pass false to clear.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop flipV=true",
+        "--prop flipV=false"
+      ],
+      "readback": "true when @flipV is set (omitted otherwise)",
+      "enforcement": "report"
+    },
     "link": {
       "type": "string",
       "description": "click-hyperlink target attached to the picture's cNvPr (so the whole image is clickable). Accepts absolute URI (https://, mailto:), slide[N] for in-deck jumps, or named actions (firstslide, lastslide, nextslide, previousslide). Pass 'none' or empty to clear.",
@@ -132,9 +159,22 @@
       "readback": "string",
       "enforcement": "report"
     },
+    "opacity": {
+      "type": "number",
+      "description": "picture opacity. Input as a decimal 0.0-1.0 or a percent 2-100. Stored on the blip as a:alphaModFix @amt (value * 100000); readback emits the decimal 0.0-1.0 form.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop opacity=0.5",
+        "--prop opacity=80"
+      ],
+      "readback": "decimal in [0.0, 1.0]",
+      "enforcement": "report"
+    },
     "brightness": {
       "type": "number",
-      "description": "luminance offset in [-100, 100]. Stored on the blip as a:lumOff (value * 1000). Combine with `contrast` to mirror PowerPoint's Picture Format → Corrections.",
+      "description": "luminance brightness in [-100, 100]. Stored on the blip as a:lum @bright (value * 1000). Combine with `contrast` to mirror PowerPoint's Picture Format → Corrections.",
       "add": false,
       "set": true,
       "get": true,
@@ -147,7 +187,7 @@
     },
     "contrast": {
       "type": "number",
-      "description": "luminance modulation in [-100, 100]. Stored on the blip as a:lumMod (100000 + value * 1000). Combine with `brightness`.",
+      "description": "luminance contrast in [-100, 100]. Stored on the blip as a:lum @contrast (value * 1000). Combine with `brightness`.",
       "add": false,
       "set": true,
       "get": true,
@@ -160,7 +200,7 @@
     },
     "shadow": {
       "type": "string",
-      "description": "outer shadow as `color-blur-angle-dist-opacity` (mirrors shape `shadow`). color is hex (no `#`) or scheme; blur/dist in points; angle in degrees; opacity 0-100.",
+      "description": "outer shadow as `color-blur-angle-dist-opacity` (mirrors shape `shadow`). Input color is hex (with or without `#`, 6- or 8-digit `RRGGBBAA`) or a scheme name; blur/dist in points; angle in degrees; opacity 0-100. Readback emits `#RRGGBB-blur-angle-dist-opacity` (always `#`-prefixed 6-digit color; the alpha is carried solely by the trailing opacity field, never double-encoded as an alpha byte).",
       "add": false,
       "set": true,
       "get": true,
@@ -168,7 +208,7 @@
         "--prop shadow=000000-10-45-6-50",
         "--prop shadow=accent1-8-90-4-60"
       ],
-      "readback": "`color-blur-angle-dist-opacity`",
+      "readback": "`#RRGGBB-blur-angle-dist-opacity`",
       "enforcement": "report"
     },
     "glow": {
@@ -196,6 +236,18 @@
       ],
       "readback": "email | print | hqprint | screen",
       "enforcement": "report"
-    }
+    },
+    "phType": {"type": "string", "add": false, "set": false, "get": true, "description": "placeholder slot type when the picture fills a picture placeholder (PlaceholderShape/@type, e.g. picture); absent on free-standing pictures.", "readback": "placeholder type token", "enforcement": "report"},
+    "phIndex": {"type": "number", "add": false, "set": false, "get": true, "description": "placeholder slot index (PlaceholderShape/@idx) when the picture fills a placeholder.", "readback": "integer", "enforcement": "report"},
+    "phBare": {"type": "bool", "add": false, "set": false, "get": true, "description": "true when the picture carries a bare <p:ph/> with neither type nor idx.", "readback": "true only", "enforcement": "report"},
+    "effective.x": {"type": "length", "add": false, "set": false, "get": true, "description": "resolved x inherited from the layout/master placeholder slot when the element carries no own xfrm; absent when the element owns its frame (bare x is reported instead).", "readback": "length string", "enforcement": "report"},
+    "effective.x.src": {"type": "string", "add": false, "set": false, "get": true, "description": "slot that supplies effective.x, e.g. /slide[1]/layout/ph[@type=pic][@idx=1].", "readback": "path string", "enforcement": "report"},
+    "effective.y": {"type": "length", "add": false, "set": false, "get": true, "description": "resolved y inherited from the layout/master placeholder slot when the element carries no own xfrm; absent when the element owns its frame (bare y is reported instead).", "readback": "length string", "enforcement": "report"},
+    "effective.y.src": {"type": "string", "add": false, "set": false, "get": true, "description": "slot that supplies effective.y, e.g. /slide[1]/layout/ph[@type=pic][@idx=1].", "readback": "path string", "enforcement": "report"},
+    "effective.width": {"type": "length", "add": false, "set": false, "get": true, "description": "resolved width inherited from the layout/master placeholder slot when the element carries no own xfrm; absent when the element owns its frame (bare width is reported instead).", "readback": "length string", "enforcement": "report"},
+    "effective.width.src": {"type": "string", "add": false, "set": false, "get": true, "description": "slot that supplies effective.width, e.g. /slide[1]/layout/ph[@type=pic][@idx=1].", "readback": "path string", "enforcement": "report"},
+    "effective.height": {"type": "length", "add": false, "set": false, "get": true, "description": "resolved height inherited from the layout/master placeholder slot when the element carries no own xfrm; absent when the element owns its frame (bare height is reported instead).", "readback": "length string", "enforcement": "report"},
+    "effective.height.src": {"type": "string", "add": false, "set": false, "get": true, "description": "slot that supplies effective.height, e.g. /slide[1]/layout/ph[@type=pic][@idx=1].", "readback": "path string", "enforcement": "report"},
+    "hidden": {"type": "bool", "add": false, "set": false, "get": true, "description": "true when <p:cNvPr hidden=\"1\"> marks the element as not drawn; the HTML/SVG previews skip it. Not the slide-level hidden (show=\"0\").", "readback": "true only", "enforcement": "report"}
   }
 }

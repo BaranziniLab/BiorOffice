@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text;
@@ -41,6 +41,20 @@ public partial class WordHandler
         // null → fall back to MainDocumentPart (body path).
         public DocumentFormat.OpenXml.Packaging.OpenXmlPart? ImageHostPart { get; set; }
 
+        // Table-style run properties (base rPr + matching conditional-format
+        // rPr) for the cell currently being rendered, ordered lowest→highest
+        // priority. Per ECMA-376 §17.7.2 the run-property cascade is:
+        // docDefaults → table styles → paragraph styles → … → run direct.
+        // ResolveEffectiveRunPropertiesCore merges these layers in just after
+        // docDefaults so a firstRow/band cell's <w:caps/> + white <w:color/>
+        // reach the run (otherwise the run inherits only docDefaults color,
+        // e.g. the Invoice "PAYMENT OPTIONS" header rendering lowercase grey).
+        // null/empty → not inside a styled-table cell (body path). Saved and
+        // restored around RenderCellChild like ImageHostPart. Each layer is an
+        // rPr-shaped element (a style's <w:rPr> / a tblStylePr's <w:rPr>) merged
+        // as a source via MergeRunProperties.
+        public List<DocumentFormat.OpenXml.OpenXmlElement>? CurrentCellTableStyleRunProps { get; set; }
+
         // CJK line-break tracking: accumulate character widths and insert <br> at Word-compatible positions
         public double LineWidthPt { get; set; }      // available width for current line
         public double LineAccumPt { get; set; }       // accumulated width on current line
@@ -58,6 +72,20 @@ public partial class WordHandler
         // text lands at the absolute tab position regardless of leading-text
         // length. -1 means "not tracking" (reset per paragraph).
         public int CurrentParagraphTabSegmentStart { get; set; } = -1;
+
+        // Tab alignment band model: true while rendering a paragraph whose tab
+        // stops include a center/right (no-leader) positional stop — the
+        // three-part "Left \t Center \t Right" header shape. In this mode each
+        // <w:tab/> closes the current leading text in a flex band and the
+        // upcoming stop's Val decides the band's text-align, so segments stay
+        // on one line and land left/centre/right (see has-aligned-tab CSS).
+        // Reset per paragraph.
+        public bool CurrentParagraphAlignedTab { get; set; }
+
+        // CSS text-align for the CURRENT aligned-tab band (the text typed before
+        // the next <w:tab/>). Band 0 (before the first tab) is left-aligned; each
+        // tab sets this to its own Val (center/right) for the band it opens.
+        public string CurrentAlignedTabAlign { get; set; } = "left";
 
         public void ResetLineForParagraph(double contentWidthPt, double firstLineIndentPt, double defaultSizePt)
         {
@@ -87,12 +115,19 @@ public partial class WordHandler
     /// Generate a self-contained HTML file that previews the Word document
     /// with formatting, tables, images, and lists.
     /// </summary>
-    public string ViewAsHtml(string? pageFilter = null)
+    /// <param name="gridCols">When &gt; 0, render every page tiled into a
+    /// thumbnail contact-sheet grid this many columns wide (screenshot mode).
+    /// Mirrors pptx's HTML grid; <paramref name="pageFilter"/> is ignored
+    /// (the grid always shows the whole document).</param>
+    /// <param name="gridCellWpx">Exact thumbnail cell width in CSS px. The CLI
+    /// computes this from the viewport width and column count so the C# height
+    /// math and the in-browser layout agree exactly.</param>
+    public string ViewAsHtml(string? pageFilter = null, int gridCols = 0, int gridCellWpx = 0)
     {
         using var _cul = InvariantCultureScope.Enter();
         try
         {
-            return ViewAsHtmlCore(pageFilter);
+            return ViewAsHtmlCore(pageFilter, gridCols, gridCellWpx);
         }
         catch (System.Xml.XmlException)
         {
@@ -105,7 +140,7 @@ public partial class WordHandler
         }
     }
 
-    private string ViewAsHtmlCore(string? pageFilter)
+    private string ViewAsHtmlCore(string? pageFilter, int gridCols = 0, int gridCellWpx = 0)
     {
         _ctx = new HtmlRenderContext();
         ResolveThemeCjkFont();
@@ -148,6 +183,8 @@ public partial class WordHandler
         sb.AppendLine($"<html lang=\"{HtmlEncode(htmlLang)}\"{dirAttr}>");
         sb.AppendLine("<head>");
         sb.AppendLine("<meta charset=\"UTF-8\">");
+        // First thing after the charset: a meta policy only governs what follows.
+        sb.AppendLine(Core.PreviewCsp.MetaTag);
         sb.AppendLine("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">");
         sb.AppendLine($"<title>{HtmlEncode(Path.GetFileName(_filePath))}</title>");
         var pgLayout = GetPageLayout();
@@ -180,22 +217,59 @@ public partial class WordHandler
                 sb.Append(fontFaces);
                 sb.AppendLine("</style>");
             }
-            // Filter out system fonts for Google Fonts loading (they're already local)
-            var googleFonts = docFonts.Where(f =>
-                !f.Equals("Arial", StringComparison.OrdinalIgnoreCase)
-                && !f.Equals("Times New Roman", StringComparison.OrdinalIgnoreCase)
-                && !f.Equals("Tahoma", StringComparison.OrdinalIgnoreCase)
-                && !f.Equals("Courier New", StringComparison.OrdinalIgnoreCase)
-                && !f.StartsWith("Symbol") && !f.StartsWith("Wingding")).ToList();
-            if (googleFonts.Count > 0)
+            // Web-font loading: detect-then-inject, one request per family.
+            //
+            // Local-first: a font that resolves locally must NOT be replaced by
+            // Google's metric-compatible substitute. A plain stylesheet <link>
+            // can't express that — its @font-face parses after ours (same
+            // family + descriptors → last wins) and Google's css2 dropped
+            // local() fallbacks in 2020, so a successful load would shadow the
+            // genuine local font. Instead a tiny inline script canvas-measures
+            // each family against monospace AND serif fallbacks (dual-fallback
+            // so a font that IS the platform default for one generic family is
+            // still detected via the other) and only injects a css2 <link> for
+            // families that are genuinely absent locally.
+            //
+            // Per-family requests: css2 is all-or-nothing — one unknown family
+            // 400s the whole batch, so a 宋体+Open Sans document used to lose
+            // the perfectly servable Open Sans too. Split links fail (or hit)
+            // independently; a family Google doesn't carry costs one async 400
+            // and nothing else. Known-never-on-Google names are deliberately
+            // NOT filtered here: the skip would freeze today's Google catalog
+            // into the binary, and a doomed request is harmless post-split.
+            //
+            // CONSISTENCY(katex-mirror): officecli's caching proxy first
+            // (d.officecli.ai/fonts/css2 forwards to Google Fonts, rewrites the
+            // font URLs to the /gstatic hop, and CF-edge-caches both), Google
+            // direct as the onerror fallback, removal as the last resort — the
+            // local metric-override @font-face block above keeps layout stable
+            // without any web font (also the no-JS degradation).
+            var webFontCandidates = docFonts.Where(f =>
+                    !f.Equals("Arial", StringComparison.OrdinalIgnoreCase)
+                    && !f.Equals("Times New Roman", StringComparison.OrdinalIgnoreCase)
+                    && !f.Equals("Tahoma", StringComparison.OrdinalIgnoreCase)
+                    && !f.Equals("Courier New", StringComparison.OrdinalIgnoreCase)
+                    && !f.StartsWith("Symbol") && !f.StartsWith("Wingding"))
+                .Select(SanitizeFontName)
+                .Where(f => !string.IsNullOrEmpty(f))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (webFontCandidates.Count > 0)
             {
-                var families = string.Join("&", googleFonts
-                    .Select(SanitizeFontName)
-                    .Where(f => !string.IsNullOrEmpty(f))
-                    .Select(f => $"family={f.Replace(' ', '+')}:ital,wght@0,400;0,700;1,400;1,700"));
-                // media=print + onload swap → load asynchronously without blocking first paint
-                // (Google Fonts is unreachable in many networks and would otherwise stall render until TCP timeout).
-                sb.AppendLine($"<link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css2?{families}&display=swap\" media=\"print\" onload=\"this.media='all'\" onerror=\"this.remove()\">");
+                // Sanitized names contain only letters/digits/space/.-_ so plain
+                // quote-wrapping is JSON-safe (no escapable characters survive).
+                var famJson = "[" + string.Join(",", webFontCandidates.Select(f => $"\"{f}\"")) + "]";
+                sb.AppendLine($"<script{Core.PreviewCsp.NonceAttr}>(function(){{");
+                sb.AppendLine($"var fams={famJson};");
+                sb.AppendLine("function w(f,fb){var c=w.c||(w.c=document.createElement('canvas').getContext('2d'));c.font='72px '+(f?'\"'+f+'\",':'')+fb;return c.measureText('mmmmmmmmmmlliWW@#\\u5e05\\u6c38\\u306e\\ud55c').width;}");
+                sb.AppendLine("function has(f){try{return w(f,'monospace')!==w(null,'monospace')||w(f,'serif')!==w(null,'serif');}catch(e){return true;}}");
+                sb.AppendLine("var ax=':ital,wght@0,400;0,700;1,400;1,700&display=swap';");
+                sb.AppendLine("fams.forEach(function(f){if(has(f))return;");
+                sb.AppendLine("var q='family='+encodeURIComponent(f).replace(/%20/g,'+')+ax;");
+                sb.AppendLine("var l=document.createElement('link');l.rel='stylesheet';l.href='https://d.officecli.ai/fonts/css2?'+q;");
+                sb.AppendLine("l.onerror=function(){if(!l.dataset.f){l.dataset.f=1;l.href='https://fonts.googleapis.com/css2?'+q;}else{l.remove();}};");
+                sb.AppendLine("document.head.appendChild(l);});");
+                sb.AppendLine("})();</script>");
             }
         }
         // KaTeX for math rendering — only include when the document actually has formulas.
@@ -203,8 +277,8 @@ public partial class WordHandler
         bool hasMathFormulas = body.Descendants<M.OfficeMath>().Any();
         if (hasMathFormulas)
         {
-            sb.AppendLine("<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css\" media=\"print\" onload=\"this.media='all'\" onerror=\"this.remove()\">");
-            sb.AppendLine("<script defer src=\"https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js\" onerror=\"document.querySelectorAll('.katex-formula').forEach(function(el){el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666'})\"></script>");
+            // CONSISTENCY(katex-mirror): mirror-first with CDN fallback chain — see Core/KatexAssets.
+            sb.AppendLine(Core.KatexAssets.HeadTags("document.querySelectorAll('.katex-formula').forEach(function(el){el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666'})"));
         }
         sb.AppendLine("</head>");
         sb.AppendLine("<body>");
@@ -221,8 +295,10 @@ public partial class WordHandler
         // per page (titlePg → first-page header; evenAndOddHeaders →
         // parity-based; default otherwise).
         var allSectionsForHf = CollectSections(body);
-        var sectionHeaders = BuildSectionHfBundles(allSectionsForHf, isHeader: true);
-        var sectionFooters = BuildSectionHfBundles(allSectionsForHf, isHeader: false);
+        var sectionHeaders = BuildSectionHfBundles(allSectionsForHf, isHeader: true,
+            out var sectionHeaderFields);
+        var sectionFooters = BuildSectionHfBundles(allSectionsForHf, isHeader: false,
+            out var sectionFooterFields);
         var evenAndOddGlobal = _doc.MainDocumentPart?.DocumentSettingsPart?
             .Settings?.GetFirstChild<EvenAndOddHeaders>() != null;
         // Legacy fallback for docs that didn't come through CollectSections'
@@ -233,6 +309,12 @@ public partial class WordHandler
         var fallbackFooterSb = new StringBuilder();
         RenderHeaderFooterHtml(fallbackFooterSb, isHeader: false);
         var footerHtml = fallbackFooterSb.ToString();
+        // PAGE/NUMPAGES presence for the fallback parts — RenderHeaderFooterHtml
+        // emits only the FIRST content-bearing part, so probe the same one for
+        // its field flags. The digit-rewrite below is gated on these so a
+        // literal header/footer number is never mistaken for a page field.
+        var fallbackHeaderFields = FirstContentHeaderFooterFlags(isHeader: true);
+        var fallbackFooterFields = FirstContentHeaderFooterFlags(isHeader: false);
 
         // Render footnotes/endnotes
         var footnotesSb = new StringBuilder();
@@ -295,22 +377,15 @@ public partial class WordHandler
             }
         }
 
-        // Detect PAGE field in footer and replace with placeholder
-        // Footer typically contains: <span ...>1</span> where "1" is the cached PAGE field value
-        // We replace single-digit page numbers in the footer with a placeholder for per-page substitution
-        var footerHasPageNum = footerHtml.Contains("PAGE") || !string.IsNullOrEmpty(footerHtml);
-        // Match a single-digit-only run rendered as either <span> or <p>.
-        // The footer's PAGE field is typically a single run; the tag name
-        // depends on whether the run carries rPr styling.
-        // Wrap the matched digit run in a sentinel span so the per-page
-        // paginate JS can locate PAGE/NUMPAGES fields without clobbering
-        // unrelated digit-only content (e.g. "2026", "5 USD", chapter ids).
-        var pageNumPattern = new Regex(@"(<(?:span|p)[^>]*>)\s*\d+\s*(</(?:span|p)>)");
-        var footerTemplate = pageNumPattern.Replace(footerHtml,
-            "$1<span class=\"page-num-field\"><!--PAGE_NUM--></span>$2", 1);
-        var footerTemplateWithTotal = pageNumPattern.Replace(footerTemplate,
-            "$1<span class=\"num-pages-field\"><!--NUM_PAGES--></span>$2", 1);
-        footerTemplate = footerTemplateWithTotal;
+        // Replace the rendered PAGE / NUMPAGES result with a per-page
+        // substitution placeholder — but ONLY when the source footer part truly
+        // defines that field. Matching any digit-only run (the old behavior)
+        // clobbered literal numbers (a year "2014", a phone number, a price)
+        // that happened to be the first digit run, corrupting visible content.
+        // The tag name (span vs p) depends on whether the run carries rPr
+        // styling; ApplyPageNumFields handles both.
+        var footerTemplate = ApplyPageNumFields(
+            footerHtml, fallbackFooterFields.page, fallbackFooterFields.numPages);
 
         // Section-level multi-column layout: w:cols num=N sep=true.
         // BUG(first-section-cols): in a multi-section doc the page-body's initial
@@ -324,9 +399,12 @@ public partial class WordHandler
         // original behavior.
         var firstSection = CollectSections(body).FirstOrDefault()
             ?? _doc.MainDocumentPart?.Document?.Body?.GetFirstChild<SectionProperties>();
-        // CSS columns need a bounded height to balance — min-height alone
-        // leaves the body unbounded so all content stacks in column 1 and
-        // overflows the page. Use the doc-level pgLayout body height.
+        // CSS columns need a height floor to balance — with no height the body
+        // is unbounded so all content stacks in column 1 and overflows the page.
+        // BuildColBodyStyle applies this as `min-height` (not fixed `height`) so
+        // a section whose content exceeds two columns can grow the box downward
+        // instead of overprinting a wrapped-back third column (BUG(cols-overprint,
+        // R85)). Use the doc-level pgLayout body height as the floor.
         var colBodyHeightPt = pgLayout.HeightPt - pgLayout.MarginTopPt - pgLayout.MarginBottomPt;
 
         // Per-section page layout (#7a00): each page carries one or more
@@ -336,6 +414,16 @@ public partial class WordHandler
         var sections = CollectSections(body);
         var sectRegex = new Regex(@"<!--SECT:(\d+)-->");
         var activeLayout = pgLayout;
+        // Document-level page background (<w:background w:color="RRGGBB"/>).
+        // Real Word fills the whole page area; emit background-color on the
+        // .page div behind body/margins. Color is ST_HexColor (bare RRGGBB).
+        string pageBgCss = "";
+        var docBg = _doc.MainDocumentPart?.Document?.GetFirstChild<DocumentBackground>();
+        if (docBg?.Color?.Value is { Length: > 0 } bgColor
+            && !bgColor.Equals("auto", StringComparison.OrdinalIgnoreCase))
+        {
+            pageBgCss = $"background-color:{ParseHelpers.FormatHexColor(bgColor)};";
+        }
         // #10: per-section pgNumType — w:start resets the displayed page
         // counter at the section boundary; w:fmt swaps the number format
         // (decimalZero, upperRoman, …) applied to PAGE/NUMPAGES substitutions.
@@ -347,6 +435,27 @@ public partial class WordHandler
         {
             var pgContent = pageList[i];
             var sectMatches = sectRegex.Matches(pgContent);
+            // BUG(trailing-continuous-cols, R87): remember the FIRST section
+            // marker on this page before the markers are stripped below — the
+            // page-body column decision needs it to detect a fewer-col→multi-col
+            // continuous transition within one page (trailing 2-col leaking onto
+            // earlier 1-col content). -1 = no marker (inherits previous page).
+            int firstSectIdxOnPage = sectMatches.Count > 0
+                ? int.Parse(sectMatches[0].Groups[1].Value)
+                : -1;
+            // A page that OPENS with an oddPage/evenPage section must land on a
+            // page number of that parity; Word inserts a blank page before it
+            // when the running count says otherwise. The final page numbers are
+            // only known after client-side pagination, so tag the wrapper and
+            // let the paginator insert the blank (applyParityFillers).
+            string sectionStartAttr = "";
+            if (firstSectIdxOnPage > 0 && firstSectIdxOnPage < sections.Count
+                && pgContent.TrimStart().StartsWith($"<!--SECT:{firstSectIdxOnPage}-->", StringComparison.Ordinal))
+            {
+                var startType = sections[firstSectIdxOnPage].GetFirstChild<SectionType>()?.Val?.Value;
+                if (startType == SectionMarkValues.OddPage) sectionStartAttr = " data-section-start=\"odd\"";
+                else if (startType == SectionMarkValues.EvenPage) sectionStartAttr = " data-section-start=\"even\"";
+            }
             if (sectMatches.Count > 0)
             {
                 var lastIdx = int.Parse(sectMatches[^1].Groups[1].Value);
@@ -360,8 +469,17 @@ public partial class WordHandler
                     // Open XML SDK v3+: Enum.ToString() returns a
                     // debug string like "NumberFormatValues { }"; use
                     // InnerText to get the XML-level token ("decimalZero").
-                    if (pgNumType?.Format?.InnerText is { Length: > 0 } fmtStr)
-                        displayedFmt = fmtStr;
+                    //
+                    // Page number format does NOT inherit across sections:
+                    // each section's w:fmt is independent, defaulting to
+                    // "decimal" (ECMA-376 §17.6.12). A section with no
+                    // explicit w:fmt (or no pgNumType) must RESET to decimal
+                    // rather than keep the previous section's format —
+                    // otherwise a sect1 lowerRoman leaks into a sect2 body
+                    // that should number 4,5,6 (not iv,v,vi).
+                    displayedFmt = pgNumType?.Format?.InnerText is { Length: > 0 } fmtStr
+                        ? fmtStr
+                        : "decimal";
                 }
                 pgContent = sectRegex.Replace(pgContent, "");
                 pageList[i] = pgContent;
@@ -379,7 +497,15 @@ public partial class WordHandler
                 $"padding:{activeLayout.MarginTopPt.ToString("0.#", ci)}pt " +
                 $"{activeLayout.MarginRightPt.ToString("0.#", ci)}pt " +
                 $"{activeLayout.MarginBottomPt.ToString("0.#", ci)}pt " +
-                $"{activeLayout.MarginLeftPt.ToString("0.#", ci)}pt";
+                $"{activeLayout.MarginLeftPt.ToString("0.#", ci)}pt;" +
+                pageBgCss;
+            // Page border (<w:pgBorders> in the active section's sectPr).
+            // Real Word boxes the whole page; emit per-side border on the
+            // .page div so partial (some-sides-only) borders also work.
+            if (activeSectionIdx >= 0 && activeSectionIdx < sections.Count)
+                pageStyle += BuildPageBorderCss(sections[activeSectionIdx]);
+            else if (sections.Count > 0)
+                pageStyle += BuildPageBorderCss(sections[^1]);
             // #1: lnNumType — read per-section line-number settings and
             // expose them as data-* attributes so the JS paginator can
             // inject line numbers after layout settles. Only applies when
@@ -409,7 +535,7 @@ public partial class WordHandler
                         $" data-line-num-restart=\"{restart}\"";
                 }
             }
-            sb.AppendLine($"<div class=\"page-wrapper\" data-section=\"{i + 1}\" data-section-idx=\"{activeSectionIdx}\"{lineNumAttrs}>");
+            sb.AppendLine($"<div class=\"page-wrapper\" data-section=\"{i + 1}\" data-section-idx=\"{activeSectionIdx}\"{sectionStartAttr}{lineNumAttrs}>");
             sb.AppendLine($"<div class=\"page\" data-page=\"{i + 1}\" style=\"{pageStyle}\">");
             // #3: per-page header/footer selection. titlePg → first-page
             // variant; evenAndOddHeaders + even-numbered page → even
@@ -422,12 +548,14 @@ public partial class WordHandler
                 isFirstPageOfSection, pageIsEven, evenAndOddGlobal, fallbackHeaderHtml);
             // Same PAGE/NUMPAGES substitution as the footer path so headers
             // with field=page / field=numpages update per page instead of
-            // rendering the author-time cached literal "1".
-            var phdr = new Regex(@"(<(?:span|p)[^>]*>)\s*\d+\s*(</(?:span|p)>)");
-            var perPageHeaderTemplate = phdr.Replace(perPageHeader,
-                "$1<span class=\"page-num-field\"><!--PAGE_NUM--></span>$2", 1);
-            perPageHeaderTemplate = phdr.Replace(perPageHeaderTemplate,
-                "$1<span class=\"num-pages-field\"><!--NUM_PAGES--></span>$2", 1);
+            // rendering the author-time cached literal "1" — but only when the
+            // picked header variant truly carries the field (gate against
+            // literal header numbers).
+            var hdrFlags = PickHeaderFooterFlags(
+                sectionHeaders, sectionHeaderFields, sections, activeSectionIdx,
+                isFirstPageOfSection, pageIsEven, evenAndOddGlobal, fallbackHeaderFields);
+            var perPageHeaderTemplate = ApplyPageNumFields(
+                perPageHeader, hdrFlags.page, hdrFlags.numPages);
             sb.Append(perPageHeaderTemplate
                 .Replace("<!--PAGE_NUM-->", hdrPageNumStr)
                 .Replace("<!--NUM_PAGES-->", pageList.Count.ToString()));
@@ -438,6 +566,26 @@ public partial class WordHandler
             var colSectionForPage = (activeSectionIdx >= 0 && activeSectionIdx < sections.Count)
                 ? sections[activeSectionIdx]
                 : firstSection;
+            // BUG(trailing-continuous-cols, R87): when this page CONTAINS a
+            // continuous section transition from a fewer-col section into a
+            // multi-col one (e.g. a 1-col paper body whose trailing body sectPr
+            // is 2-col References), the multi-col content is already wrapped in
+            // its own scoped <div column-count> by RenderBodyHtml. Applying the
+            // active (last) section's multi-col to the WHOLE page-body here would
+            // reverse-leak it onto the earlier 1-col content. So when the page's
+            // FIRST section has fewer columns than the active section, the
+            // page-body keeps the FIRST section's column count and lets the inner
+            // scoped wrapper own the multi-col region. Single-section pages (first
+            // marker == active) and inline-multi-col pages (R85, active is already
+            // the multi-col inline section appearing first on its page) are
+            // unaffected.
+            if (firstSectIdxOnPage >= 0 && firstSectIdxOnPage < sections.Count
+                && firstSectIdxOnPage != activeSectionIdx
+                && GetSectionColumnCount(sections[firstSectIdxOnPage])
+                     < GetSectionColumnCount(colSectionForPage))
+            {
+                colSectionForPage = sections[firstSectIdxOnPage];
+            }
             var colBodyStyle = BuildColBodyStyle(colSectionForPage, colBodyHeightPt);
             sb.Append($"<div class=\"page-body\"{colBodyStyle}>");
             sb.Append(pageList[i]);
@@ -453,12 +601,13 @@ public partial class WordHandler
             var perPageFooter = PickHeaderFooter(
                 sectionFooters, sections, activeSectionIdx,
                 isFirstPageOfSection, pageIsEven, evenAndOddGlobal, footerHtml);
-            // Rebuild the PAGE field placeholder on the picked footer.
-            var pf = new Regex(@"(<(?:span|p)[^>]*>)\s*\d+\s*(</(?:span|p)>)");
-            var perPageFooterTemplate = pf.Replace(perPageFooter,
-                "$1<span class=\"page-num-field\"><!--PAGE_NUM--></span>$2", 1);
-            perPageFooterTemplate = pf.Replace(perPageFooterTemplate,
-                "$1<span class=\"num-pages-field\"><!--NUM_PAGES--></span>$2", 1);
+            // Rebuild the PAGE field placeholder on the picked footer — gated to
+            // footers that actually carry the field.
+            var ftrFlags = PickHeaderFooterFlags(
+                sectionFooters, sectionFooterFields, sections, activeSectionIdx,
+                isFirstPageOfSection, pageIsEven, evenAndOddGlobal, fallbackFooterFields);
+            var perPageFooterTemplate = ApplyPageNumFields(
+                perPageFooter, ftrFlags.page, ftrFlags.numPages);
             sb.Append(perPageFooterTemplate
                 .Replace("<!--PAGE_NUM-->", pageNumStr)
                 .Replace("<!--NUM_PAGES-->", pageList.Count.ToString()));
@@ -468,7 +617,7 @@ public partial class WordHandler
 
         // Auto-pagination script: split overflowing pages and KaTeX rendering
         var bodyHeightPt = pgLayout.HeightPt - pgLayout.MarginTopPt - pgLayout.MarginBottomPt;
-        sb.AppendLine("<script>");
+        sb.AppendLine($"<script{Core.PreviewCsp.NonceAttr}>");
         sb.AppendLine("function _wordInit(){");
         sb.AppendLine("  if(typeof katex!=='undefined'){");
         sb.AppendLine("    document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el){");
@@ -504,25 +653,34 @@ public partial class WordHandler
         sb.AppendLine("  })();");
         // Auto-pagination: measure content and split overflowing pages
         sb.AppendLine($"  var maxBodyH={bodyHeightPt:0.#}*96/72;"); // pt to px (96dpi)
+        // Top margin (= padding-top of .page, the w:top reserve below which the
+        // body starts) and header distance, in px — used by adjustHeaderPadding
+        // to detect when header content is taller than the top margin and must
+        // push the body down (Word behaviour) rather than overlap it.
+        sb.AppendLine($"  var topMarginPx={pgLayout.MarginTopPt:0.#}*96/72;");
+        sb.AppendLine($"  var headerDistPx={pgLayout.HeaderDistancePt:0.#}*96/72;");
         sb.AppendLine("  var ftpl=" + JsStringLiteral(footerTemplate) + ";");
         // Header template cloned per paginated page. Continuation pages (2+)
         // never carry the first-page (titlePg) header — use the section's
         // DEFAULT header so a first-page header doesn't bleed onto later
         // pages. fallbackHeaderHtml takes arbitrary part order and may be the
         // first-page variant; prefer the resolved Default of section 0.
-        var contHeaderHtml = (sectionHeaders.TryGetValue(0, out var hb0) && hb0.Default != null)
-            ? hb0.Default
-            : fallbackHeaderHtml;
+        var useSectionDefaultHeader = sectionHeaders.TryGetValue(0, out var hb0) && hb0.Default != null;
+        var contHeaderHtml = useSectionDefaultHeader ? hb0!.Default! : fallbackHeaderHtml;
+        // Flags for the continuation header — from section 0's Default when used,
+        // else the fallback part. Keeps the rewrite gated to real PAGE fields.
+        var contHeaderFlags = useSectionDefaultHeader
+            && sectionHeaderFields.TryGetValue(0, out var hf0)
+            ? hf0.Default
+            : fallbackHeaderFields;
         // Mirror the footer (ftpl) template exactly: emit named
         // page-num-field / num-pages-field spans rather than bare comments.
         // The JS replaces <!--PAGE_NUM--> per page and the renumber loop fills
         // both .page-num-field and .num-pages-field spans — a bare
         // <!--NUM_PAGES--> comment in the header was never substituted, so
         // continuation-page headers showed an empty NUMPAGES count.
-        var headerTemplate = pageNumPattern.Replace(contHeaderHtml,
-            "$1<span class=\"page-num-field\"><!--PAGE_NUM--></span>$2", 1);
-        headerTemplate = pageNumPattern.Replace(headerTemplate,
-            "$1<span class=\"num-pages-field\"><!--NUM_PAGES--></span>$2", 1);
+        var headerTemplate = ApplyPageNumFields(
+            contHeaderHtml, contHeaderFlags.page, contHeaderFlags.numPages);
         sb.AppendLine("  var htpl=" + JsStringLiteral(headerTemplate) + ";");
         // Even-page header/footer continuation templates. When the document
         // has evenAndOddHeaders enabled AND section 0 defines an even-type
@@ -536,17 +694,13 @@ public partial class WordHandler
         {
             if (sectionHeaders.TryGetValue(0, out var ehb) && ehb.Even != null)
             {
-                var t = pageNumPattern.Replace(ehb.Even,
-                    "$1<span class=\"page-num-field\"><!--PAGE_NUM--></span>$2", 1);
-                evenHeaderTemplate = pageNumPattern.Replace(t,
-                    "$1<span class=\"num-pages-field\"><!--NUM_PAGES--></span>$2", 1);
+                var ef = sectionHeaderFields.TryGetValue(0, out var ehf) ? ehf.Even : (page: false, numPages: false);
+                evenHeaderTemplate = ApplyPageNumFields(ehb.Even, ef.page, ef.numPages);
             }
             if (sectionFooters.TryGetValue(0, out var efb) && efb.Even != null)
             {
-                var t = pageNumPattern.Replace(efb.Even,
-                    "$1<span class=\"page-num-field\"><!--PAGE_NUM--></span>$2", 1);
-                evenFooterTemplate = pageNumPattern.Replace(t,
-                    "$1<span class=\"num-pages-field\"><!--NUM_PAGES--></span>$2", 1);
+                var ef = sectionFooterFields.TryGetValue(0, out var eff) ? eff.Even : (page: false, numPages: false);
+                evenFooterTemplate = ApplyPageNumFields(efb.Even, ef.page, ef.numPages);
             }
         }
         sb.AppendLine("  var etpl=" + JsStringLiteral(evenHeaderTemplate) + ";");
@@ -556,7 +710,101 @@ public partial class WordHandler
         sb.AppendLine("  function pickHtpl(n){return (etpl&&n%2===0)?etpl:htpl;}");
         sb.AppendLine("  function pickFtpl(n){return (eftpl&&n%2===0)?eftpl:ftpl;}");
         sb.AppendLine(@"
+  // Out-of-flow children (position:absolute/fixed — full-page background
+  // layers, behind-text watermarks, floating anchored drawings) are removed
+  // from the normal document flow and do NOT occupy vertical space for the
+  // content that follows them. A full-page background div
+  // (position:absolute;height:100%) reports offsetHeight==page-height, so if
+  // the pagination height math counted it as flow content it would think the
+  // hosting paragraph is a full page tall and push the real content (title,
+  // body) onto subsequent pages, splitting the cover and shifting the whole
+  // document down. Skip these elements when measuring flow height / picking
+  // split points so they paint where the renderer placed them without
+  // displacing in-flow siblings.
+  function isOutOfFlow(el){
+    if(!el||el.nodeType!==1)return false;
+    var pos=getComputedStyle(el).position;
+    return pos==='absolute'||pos==='fixed';
+  }
+  // A header child is a full-page background / watermark layer (paint-behind,
+  // must NOT push the body down — R47 full-bleed cover, behind-text watermark)
+  // when it spans ~the whole page. An ordinary header logo (inline OR anchored
+  // out-of-flow) is far smaller and MUST count toward header height so the body
+  // clears it. Distinguishing by SIZE (not merely position:absolute) is the
+  // R120 fix: the previous isOutOfFlow gate skipped EVERY absolute child, so an
+  // anchored/floated header logo reported zero header height and the body
+  // overlapped (then hid) it. We keep excluding the genuine full-page layers.
+  function isFullPageHeaderLayer(c,page){
+    if(c.classList&&(c.classList.contains('vml-watermark-layer')))return true;
+    var pr=page.getBoundingClientRect();
+    var cr=c.getBoundingClientRect();
+    // ≥85% of page width AND height → a full-bleed background/cover layer.
+    return cr.width>=pr.width*0.85 && cr.height>=pr.height*0.85;
+  }
+  // Tall-header reflow: Word pushes the body down when the header content is
+  // taller than the top margin lets it sit above the body. Our .doc-header is
+  // position:absolute (R47, so a full-bleed cover banner can paint behind the
+  // body without reserving space), which means normal-flow header content
+  // (logo + title, an address block) overlaps the body's first paragraph when
+  // it exceeds the top margin. Measure each header's REQUIRED bottom from its
+  // children, excluding only genuine full-page background / watermark layers
+  // (isFullPageHeaderLayer) — NOT every absolute child, so an anchored logo
+  // still counts (R120). The full-bleed cover stays behind the body (no push),
+  // exactly the R47 design. When the header bottom exceeds the page's current
+  // top padding, grow the page's padding-top so the flex .page-body starts
+  // below the header. Geometry is read via getBoundingClientRect relative to
+  // the page top so it is immune to offsetParent quirks. Idempotent: re-derives
+  // the needed padding from the header geometry each call (base = topMarginPx).
+  function adjustHeaderPadding(page){
+    var hdr=page.querySelector('.doc-header');
+    if(!hdr)return;
+    var pageTop=page.getBoundingClientRect().top;
+    var contentBottom=0;
+    Array.from(hdr.children).forEach(function(c){
+      if(isFullPageHeaderLayer(c,page))return; // skip full-page bg / watermark
+      var b=c.getBoundingClientRect().bottom-pageTop; // bottom relative to page top
+      if(b>contentBottom)contentBottom=b;
+    });
+    if(contentBottom<=0)return;
+    // Small bottom gap so body doesn't butt against the header's last line.
+    var needed=contentBottom+(headerDistPx*0.5);
+    var base=topMarginPx;
+    var pad=needed>base?needed:base;
+    page.style.paddingTop=pad+'px';
+  }
+  // oddPage / evenPage sections: the section's first page must have that
+  // parity, so Word puts a blank page in front of it when the running page
+  // count would give the other one. Rebuilt from scratch on every pass —
+  // an earlier page splitting flips the parity of everything after it.
+  function applyParityFillers(){
+    document.querySelectorAll('.page-wrapper[data-parity-filler]').forEach(function(w){w.remove();});
+    var count=0,prev=null;
+    Array.from(document.querySelectorAll('.page-wrapper')).forEach(function(w){
+      var want=w.getAttribute('data-section-start');
+      if(want&&prev&&((want==='odd')!==((count+1)%2===1))){
+        var fw=document.createElement('div');
+        fw.className='page-wrapper';
+        fw.setAttribute('data-parity-filler','1');
+        var fp=document.createElement('div');
+        fp.className='page';
+        var pp=prev.querySelector('.page');
+        if(pp)fp.style.cssText=pp.style.cssText;
+        var fb=document.createElement('div');
+        fb.className='page-body';
+        fp.appendChild(fb);
+        fw.appendChild(fp);
+        w.before(fw);
+        count++;
+      }
+      count++;
+      prev=w;
+    });
+  }
   function paginate(){
+    // Reflow tall headers BEFORE measuring body overflow so the pushed-down
+    // body height is accounted for when picking split points.
+    document.querySelectorAll('.page').forEach(adjustHeaderPadding);
+    syncFootnotes();
     var pages=document.querySelectorAll('.page');
     // Sync mode + page filter: bail once pages beyond max-requested exist
     // and pages 1..maxReq are stable. Avoids paginating 100-page docs to
@@ -574,18 +822,22 @@ public partial class WordHandler
           var sch=0;
           Array.from(sb_.children).forEach(function(c){
             if(c.classList.contains('footnotes'))return;
+            if(isOutOfFlow(c))return;
             var bt=c.offsetTop+c.offsetHeight-sb_.offsetTop;
             if(bt>sch)sch=bt;
           });
           if(sch>maxBodyH-sfH+2){settled=false;break;}
         }
-        if(settled){positionFootnotes();wrapFloats();applyLineNumbers();applyPageFilter();return;}
+        if(settled){positionFootnotes();wrapFloats();applyLineNumbers();applyPageFilter();if(window._gridCols>0){layoutGrid(window._gridCols);}else{flushScreenshotPage();}return;}
       }
     }
     for(var pi=0;pi<loopLim;pi++){
       var page=pages[pi];
       var body=page.querySelector('.page-body');
       if(!body)continue;
+      // Earlier splits in this pass may have carried references onto this
+      // page (or off the previous one); re-home their notes before measuring.
+      syncFootnotes();
       // Reserve space for footnotes at page bottom (like Word does)
       var fnEl=body.querySelector('.footnotes');
       var fnH=fnEl?fnEl.offsetHeight:0;
@@ -594,6 +846,7 @@ public partial class WordHandler
       var contentH=0;
       Array.from(body.children).forEach(function(c){
         if(c.classList.contains('footnotes'))return;
+        if(isOutOfFlow(c))return;
         var b=c.offsetTop+c.offsetHeight-body.offsetTop;
         if(b>contentH)contentH=b;
       });
@@ -608,6 +861,7 @@ public partial class WordHandler
       var splitIdx=-1;
       for(var ci=0;ci<children.length;ci++){
         if(children[ci].classList.contains('footnotes'))continue;
+        if(isOutOfFlow(children[ci]))continue;
         var bot=children[ci].offsetTop+children[ci].offsetHeight-body.offsetTop;
         if(bot>availH+2){splitIdx=ci;break;}
       }
@@ -730,6 +984,10 @@ public partial class WordHandler
         var movable=[];
         for(var mi=splitIdx;mi<children.length;mi++){
           if(children[mi].classList.contains('footnotes'))continue;
+          // Out-of-flow layers (full-page background, watermark, floating
+          // drawing) are positioned relative to THIS .page; leave them on the
+          // source page and don't let them participate in split height math.
+          if(isOutOfFlow(children[mi]))continue;
           movable.push({el:children[mi],top:children[mi].offsetTop-bodyT,h:children[mi].offsetHeight});
         }
         if(movable.length===0)continue;
@@ -790,7 +1048,9 @@ public partial class WordHandler
         // amortized across event loop turns).
         var toMove=[];
         for(var mi=splitIdx;mi<children.length;mi++){
-          if(!children[mi].classList.contains('footnotes'))toMove.push(children[mi]);
+          if(children[mi].classList.contains('footnotes'))continue;
+          if(isOutOfFlow(children[mi]))continue;
+          toMove.push(children[mi]);
         }
         if(toMove.length===0)continue;
         var nw=document.createElement('div');
@@ -819,6 +1079,7 @@ public partial class WordHandler
         else page.after(nw);
       }
     }
+    applyParityFillers();
     // Renumber pages
     var allPages=document.querySelectorAll('.page');
     allPages.forEach(function(p,i){
@@ -833,6 +1094,7 @@ public partial class WordHandler
     // another split when it has more than one visible child — otherwise the
     // single element is irreducible and we would recurse forever.
     var again=false;
+    syncFootnotes();
     var rcAll=document.querySelectorAll('.page');
     var rcLim=rcAll.length;
     if(window._wpSync&&window._requestedPages&&window._requestedPages.length){
@@ -848,12 +1110,16 @@ public partial class WordHandler
       var visibleCount=0;
       Array.from(b.children).forEach(function(c){
         if(c.classList.contains('footnotes'))return;
+        if(isOutOfFlow(c))return;
         var bt=c.offsetTop+c.offsetHeight-b.offsetTop;
         if(bt>ch)ch=bt;
         if(c.offsetHeight>0)visibleCount++;
       });
       if(ch>maxBodyH-fh+2 && visibleCount>1){again=true;break;}
     }
+    // Pages created in this (terminal, non-recursing) pass still need their
+    // cloned header reflowed — adjustHeaderPadding is idempotent.
+    if(!again)document.querySelectorAll('.page').forEach(adjustHeaderPadding);
     if(again){if(window._wpSync)paginate();else setTimeout(paginate,0);}
     else if(window._wpSync){
       positionFootnotes();wrapFloats();applyLineNumbers();
@@ -863,7 +1129,8 @@ public partial class WordHandler
       document.querySelectorAll('a[id^=""_Toc""]').forEach(function(a){
         for(var i=0;i<pgs.length;i++) if(pgs[i].contains(a)){pmap.push(a.id+'='+(i+1));break;}
       });
-      applyPageFilter();
+      if(window._gridCols>0){applyPageFilter();layoutGrid(window._gridCols);}
+      else{applyPageFilter();flushScreenshotPage();}
       document.title='PAGES:'+pgs.length+(pmap.length?'|MAP:'+pmap.join(','):'');
     }
     else{setTimeout(positionFootnotes,0);setTimeout(wrapFloats,0);setTimeout(applyLineNumbers,0);setTimeout(applyPageFilter,0);setTimeout(function(){scalePages(false);},0);}
@@ -980,6 +1247,40 @@ public partial class WordHandler
       runningNum=current+lineTops.length;
     });
   }
+  // Footnotes belong at the bottom of the page that holds their reference.
+  // The server emits every entry in one .footnotes block on the first page
+  // with a reference; re-home each #fnN next to its #fnrefN before every
+  // pagination measure, so a page reserves room only for its own notes.
+  function syncFootnotes(){
+    var blocks=Array.from(document.querySelectorAll('.page-body > .footnotes'));
+    if(!blocks.length)return;
+    var tmpl=blocks[0].cloneNode(false);
+    var sep=blocks[0].querySelector(':scope > hr');
+    var entries=[];
+    blocks.forEach(function(b){Array.from(b.children).forEach(function(c){
+      if(c.id&&c.id.indexOf('fn')===0&&c.id.indexOf('fnref')!==0)entries.push(c);});});
+    var byBody=new Map();
+    entries.forEach(function(e){
+      var ref=document.getElementById('fnref'+e.id.substring(2));
+      var host=ref&&!ref.closest('.footnotes')?ref.closest('.page-body'):null;
+      if(!host)host=e.closest('.page-body');
+      if(!host)return;
+      if(!byBody.has(host))byBody.set(host,[]);
+      byBody.get(host).push(e);
+    });
+    blocks.forEach(function(b){if(!byBody.has(b.parentNode))b.remove();});
+    byBody.forEach(function(list,body){
+      var blk=body.querySelector(':scope > .footnotes');
+      if(!blk){
+        blk=tmpl.cloneNode(false);blk.style.marginTop='';
+        if(sep)blk.appendChild(sep.cloneNode(true));
+        var en=body.querySelector(':scope > .endnotes');
+        if(en)body.insertBefore(blk,en);else body.appendChild(blk);
+      }
+      list.forEach(function(e){blk.appendChild(e);});
+      blk.style.marginTop='';
+    });
+  }
   function positionFootnotes(){
     document.querySelectorAll('.page').forEach(function(page){
       var body=page.querySelector('.page-body');
@@ -1001,9 +1302,85 @@ public partial class WordHandler
     var rf=window._requestedPages;
     if(!rf||rf.length===0)return;
     var rSet=new Set(rf);
-    document.querySelectorAll('.page').forEach(function(p,i){
+    var pgs=document.querySelectorAll('.page');
+    var shown=0;
+    pgs.forEach(function(p,i){
       if(!rSet.has(i+1))p.style.display='none';
+      else shown++;
     });
+    // None of the requested pages exists. The CLI rejects this up front when
+    // it can count the pages, but that needs a headless browser on the host;
+    // without one this file is the only place the count is known. Say so
+    // instead of leaving a blank preview.
+    var old=document.getElementById('page-filter-notice');
+    if(old)old.remove();
+    if(shown===0&&pgs.length>0){
+      var n=document.createElement('div');
+      n.id='page-filter-notice';
+      n.textContent='--page '+rf.join(',')+' is out of range: this document has '+pgs.length+(pgs.length===1?' page.':' pages.');
+      n.style.cssText='margin:48px auto;max-width:480px;padding:16px 20px;font:14px/1.5 system-ui,sans-serif;color:#7a2e0e;background:#fff4e5;border:1px solid #f0c48a;border-radius:6px;text-align:center';
+      document.body.insertBefore(n,document.body.firstChild);
+    }
+  }
+  // Single-page screenshot: clip the one visible page to its page box and drop
+  // the chrome (gray body padding, drop-shadow, rounded corners, wrapper margin)
+  // so the capture is flush, for ANY page (not just page 1) — matching pptx.
+  // The screenshot viewport is sized to the page's native pixels.
+  function flushScreenshotPage(){
+    if(!SCREENSHOT)return;
+    // offsetParent is null when the page OR its wrapper is display:none, so this
+    // counts only genuinely-visible pages (page-1 path hides wrappers; page-N
+    // path hides .page elements via applyPageFilter).
+    var vis=Array.prototype.filter.call(document.querySelectorAll('.page'),function(p){return p.offsetParent!==null;});
+    if(vis.length!==1)return;
+    var page=vis[0];
+    page.style.height=page.style.minHeight;page.style.overflow='hidden';
+    page.style.boxShadow='none';page.style.borderRadius='0';
+    document.body.style.padding='0';
+    var w=page.closest('.page-wrapper');if(w)w.style.margin='0';
+    document.querySelectorAll('.page-wrapper').forEach(function(pw){if(pw!==w)pw.style.display='none';});
+  }
+  // Contact-sheet grid: scale every page down to a fixed cell width and let the
+  // body flex-wrap tile them into _gridCols columns. cellW comes from the CLI
+  // (window._gridCellW) so the captured viewport height (computed C#-side from
+  // page count) matches the laid-out grid exactly. Mirrors flushScreenshotPage's
+  // chrome-stripping but for ALL pages instead of clipping to one.
+  function layoutGrid(cols){
+    if(!cols||cols<1)return;
+    var gap=12,pad=12;
+    // Derive cellW from the live content width (excludes any scrollbar) so the
+    // requested column count always fits — trusting a CLI-passed width risks the
+    // scrollbar/rounding pushing the last column to a new row. Floor for safety.
+    var avail=document.body.clientWidth-2*pad;
+    var cellW=Math.floor((avail-(cols-1)*gap)/cols);
+    if(cellW<1)cellW=window._gridCellW||220;
+    // A --page range hides the pages outside it (applyPageFilter); their
+    // wrappers must not take a cell, so hide them too and tile the rest.
+    var wraps=Array.prototype.filter.call(document.querySelectorAll('.page-wrapper'),function(w){
+      if(w.offsetParent===null)return false;
+      var pg=w.querySelector('.page');
+      if(pg&&pg.style.display==='none'){w.style.display='none';return false;}
+      return true;
+    });
+    wraps.forEach(function(wrapper){
+      var page=wrapper.querySelector('.page');if(!page)return;
+      var pageW=page.offsetWidth,pageH=page.offsetHeight;
+      var s=pageW>0?cellW/pageW:1;
+      page.style.transition='none';page.style.transformOrigin='top left';
+      page.style.transform='scale('+s+')';
+      // The page centres itself with margin:0 auto; with a top-left scale that
+      // auto margin shifts the scaled page right by (cellW-pageW)/2 and clips
+      // it at one column (issue #483). The wrapper is the cell: pin the page.
+      page.style.margin='0';
+      page.style.boxShadow='none';page.style.borderRadius='0';
+      wrapper.style.transition='none';wrapper.style.margin='0';
+      wrapper.style.width=cellW+'px';wrapper.style.height=Math.round(pageH*s)+'px';
+      wrapper.style.overflow='hidden';
+    });
+    var b=document.body;
+    b.style.display='flex';b.style.flexWrap='wrap';
+    b.style.alignContent='flex-start';b.style.justifyContent='center';b.style.alignItems='flex-start';
+    b.style.gap=gap+'px';b.style.padding=pad+'px';
   }
   function _loadKatexLazy(cb){
     // Watch mode: doc may start formula-free (KaTeX tags omitted), then
@@ -1011,10 +1388,12 @@ public partial class WordHandler
     // re-invoke the caller so the new formula renders.
     if(window._katexLoading){window._katexCallbacks=window._katexCallbacks||[];window._katexCallbacks.push(cb);return;}
     window._katexLoading=true;window._katexCallbacks=[cb];
-    var link=document.createElement('link');link.rel='stylesheet';link.href='https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css';link.onerror=function(){this.remove();};document.head.appendChild(link);
-    var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js';
-    s.onload=function(){(window._katexCallbacks||[]).forEach(function(f){try{f();}catch(e){}});window._katexCallbacks=[];};
-    s.onerror=function(){document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el){el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666';el.classList.add('katex-rendered');});};
+    // CONSISTENCY(katex-mirror): mirror-first, CDN retry, then plain-text fallback.
+    var link=document.createElement('link');link.rel='stylesheet';link.href='{{KATEX_CSS}}';link.onerror=function(){if(!this.dataset.f){this.dataset.f=1;this.href='{{KATEX_CSS_CDN}}';}else{this.remove();}};document.head.appendChild(link);
+    var _kOk=function(){(window._katexCallbacks||[]).forEach(function(f){try{f();}catch(e){}});window._katexCallbacks=[];};
+    var _kFail=function(){document.querySelectorAll('.katex-formula:not(.katex-rendered)').forEach(function(el){el.textContent=el.dataset.formula;el.style.fontFamily='monospace';el.style.color='#666';el.classList.add('katex-rendered');});};
+    var s=document.createElement('script');s.src='{{KATEX_JS}}';s.onload=_kOk;
+    s.onerror=function(){var s2=document.createElement('script');s2.src='{{KATEX_JS_CDN}}';s2.onload=_kOk;s2.onerror=_kFail;document.head.appendChild(s2);};
     document.head.appendChild(s);
   }
   function renderNewContent(){
@@ -1047,7 +1426,13 @@ public partial class WordHandler
     });
   }
   window._wordPaginate=function(){renderNewContent();setTimeout(paginate,0);};
-");
+"
+            // CONSISTENCY(katex-mirror): the verbatim block above can't interpolate;
+            // substitute the KaTeX asset URLs (mirror + CDN fallback) afterwards.
+            .Replace("{{KATEX_CSS}}", Core.KatexAssets.CssUrl)
+            .Replace("{{KATEX_CSS_CDN}}", Core.KatexAssets.CdnCssUrl)
+            .Replace("{{KATEX_JS}}", Core.KatexAssets.JsUrl)
+            .Replace("{{KATEX_JS_CDN}}", Core.KatexAssets.CdnJsUrl));
         // Responsive scaling: shrink pages to fit viewport (like PPT's scaleSlides)
         sb.AppendLine(@"  function scalePages(animate){
     var bs=getComputedStyle(document.body);
@@ -1090,15 +1475,27 @@ public partial class WordHandler
         // Pass requested pages to JS for post-pagination filtering
         if (requestedPages != null && requestedPages.Count > 0)
             sb.AppendLine($"  window._requestedPages=[{string.Join(",", requestedPages)}];");
-        sb.AppendLine(@"  var SCREENSHOT=location.hash.indexOf('screenshot')>=0;
+        // Contact-sheet grid: tile every page into gridCols columns. cellW is
+        // supplied by the CLI (not derived from clientWidth) so the C# viewport
+        // height math and the in-browser layout use the identical cell size.
+        if (gridCols > 0)
+        {
+            sb.AppendLine($"  window._gridCols={gridCols};");
+            if (gridCellWpx > 0) sb.AppendLine($"  window._gridCellW={gridCellWpx};");
+        }
+        sb.AppendLine(@"  var SCREENSHOT=location.hash.indexOf('screenshot')>=0||navigator.webdriver||/HeadlessChrome/.test(navigator.userAgent);
   window._wpSync=SCREENSHOT;
   if(SCREENSHOT){
     var rp=window._requestedPages;
-    if(rp&&rp.length===1&&rp[0]===1){
-      var first=document.querySelector('.page');
-      if(first){first.style.height=first.style.minHeight;first.style.overflow='hidden';}
+    if(window._gridCols>0){paginate();}
+    else if(rp&&rp.length===1&&rp[0]===1){
+      // Page 1 is the first .page before pagination — flush it directly, skipping
+      // the full paginate pass. Other single pages go through paginate and flush
+      // at its sync completion. flushScreenshotPage clips + drops the chrome.
       document.querySelectorAll('.page-wrapper:not(:first-of-type)').forEach(function(w){w.style.display='none';});
+      var _p1=document.querySelector('.page');if(_p1)adjustHeaderPadding(_p1);
       positionFootnotes();wrapFloats();applyLineNumbers();
+      flushScreenshotPage();
     }else{paginate();}
   }else{setTimeout(paginate,100);}");
         sb.AppendLine("}");
@@ -1127,6 +1524,21 @@ public partial class WordHandler
         var result = GetPageLayoutFor(sectPr);
         if (_ctx != null) _ctx.CachedPageLayout = result;
         return result;
+    }
+
+    /// <summary>
+    /// First-section page size in CSS pixels at 96 DPI (page pt × 96/72) — the
+    /// size a page renders at in the HTML preview. The screenshot path sizes a
+    /// single-page viewport to this so the PNG is the page, with no letterbox
+    /// padding. Mirrors PowerPointHandler.GetSlideNativePixels. Falls back to
+    /// US-Letter (816×1056).
+    /// </summary>
+    internal (int width, int height) GetPageNativePixels()
+    {
+        var pg = GetPageLayout();
+        int w = (int)Math.Round(pg.WidthPt * 96.0 / 72.0);
+        int h = (int)Math.Round(pg.HeightPt * 96.0 / 72.0);
+        return w > 0 && h > 0 ? (w, h) : (816, 1056);
     }
 
     // OpenXML typed-value accessors throw on malformed raw attrs
@@ -1172,8 +1584,21 @@ public partial class WordHandler
             return justify != null ? $" style=\"justify-content:{justify}\"" : "";
         var colSep = sectCols?.Separator?.Value == true;
         var colSpacing = sectCols?.Space?.Value;
+        // BUG(cols-overprint, R85): use min-height (not fixed height) so the
+        // multi-column box can GROW past the page body height when the section's
+        // content exceeds two columns worth. With a fixed `height`, CSS
+        // multi-column has no page break to flow into — once both columns fill
+        // to that height, the overflow opens a THIRD column that wraps back to
+        // the top of the SAME bounded box and visually overprints the existing
+        // columns (right ~40% became unreadable). min-height keeps the same
+        // balanced height for short content (columns still balance at the
+        // minimum) but lets tall content extend the box downward so later
+        // columns stack below instead of overlapping. HTML has no true
+        // page break, so this multi-column block renders taller than Word's
+        // real paginated layout — accepted (content-visible > exact height,
+        // same no-clip principle as the rest of this campaign).
         return $" style=\"column-count:{colCount}"
-            + $";height:{colBodyHeightPt.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)}pt"
+            + $";min-height:{colBodyHeightPt.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)}pt"
             + (colSep ? ";column-rule:1px solid #000" : "")
             + (int.TryParse(colSpacing, out var csp) && csp > 0 ? $";column-gap:{csp / 20.0:0.##}pt" : "")
             + "\"";
@@ -1206,6 +1631,66 @@ public partial class WordHandler
         return new PageLayout(
             wTwips * c, hTwips * c, tTwips * c, bTwips * c, lTwips * c, rTwips * c, hdTwips * c, fdTwips * c,
             wTwips * p, hTwips * p, tTwips * p, bTwips * p, lTwips * p, rTwips * p, hdTwips * p, fdTwips * p);
+    }
+
+    /// <summary>
+    /// Build the per-side CSS for a section's page border (<w:pgBorders>).
+    /// Real Word draws a box around the whole page; we map each present
+    /// side element (top/left/bottom/right) to a border-&lt;side&gt; rule.
+    ///   sz   — 1/8 pt → pt
+    ///   color — ST_HexColor (auto → black) → #hex
+    ///   val  — single/thick/etc. → solid; the *Thick*Gap / double-ish
+    ///          variants → double (best-effort, OOXML art borders collapse).
+    /// offsetFrom is approximated: page-relative borders (the common case)
+    /// hug the page edge, so we leave the border on the .page box itself
+    /// (which sits at the page edge). text-relative would inset to the
+    /// margin, but the box-on-page rendering is the close-enough default.
+    /// Returns "" when no pgBorders / no sides present.
+    /// </summary>
+    private static string BuildPageBorderCss(SectionProperties? sectPr)
+    {
+        var pb = sectPr?.GetFirstChild<PageBorders>();
+        if (pb == null) return "";
+        var ci = System.Globalization.CultureInfo.InvariantCulture;
+        var sb = new System.Text.StringBuilder();
+        void Emit(BorderType? b, string side)
+        {
+            if (b == null) return;
+            // val: "none"/"nil" means no border on that side.
+            var val = b.Val?.InnerText ?? "single";
+            if (val.Equals("none", StringComparison.OrdinalIgnoreCase)
+                || val.Equals("nil", StringComparison.OrdinalIgnoreCase))
+                return;
+            // sz is in eighths of a point; default ~4 (0.5pt) when absent.
+            double szEighths = 4;
+            if (b.Size?.Value is { } szv) szEighths = szv;
+            else if (b.Size?.InnerText is { Length: > 0 } szt
+                     && double.TryParse(szt, System.Globalization.NumberStyles.Any, ci, out var szp))
+                szEighths = szp;
+            var widthPt = szEighths / 8.0;
+            if (widthPt <= 0) widthPt = 0.5;
+            // color: ST_HexColor; "auto" or empty → black.
+            var rawColor = b.Color?.InnerText;
+            string color = string.IsNullOrEmpty(rawColor)
+                || rawColor.Equals("auto", StringComparison.OrdinalIgnoreCase)
+                ? "#000000"
+                : ParseHelpers.FormatHexColor(rawColor);
+            // style: the "...Gap" double-line art variants → double; the
+            // explicit double → double; everything else → solid.
+            var style = val.IndexOf("double", StringComparison.OrdinalIgnoreCase) >= 0
+                || val.IndexOf("Gap", StringComparison.OrdinalIgnoreCase) >= 0
+                ? "double"
+                : "solid";
+            // CSS double needs >=3px to show two lines; bump the doubled
+            // art borders so both rules render instead of collapsing.
+            if (style == "double" && widthPt < 3) widthPt = 3;
+            sb.Append($"border-{side}:{widthPt.ToString("0.##", ci)}pt {style} {color};");
+        }
+        Emit(pb.TopBorder, "top");
+        Emit(pb.LeftBorder, "left");
+        Emit(pb.BottomBorder, "bottom");
+        Emit(pb.RightBorder, "right");
+        return sb.ToString();
     }
 
     /// <summary>
@@ -1246,14 +1731,14 @@ public partial class WordHandler
         var rPr = defs?.RunPropertiesDefault?.RunPropertiesBaseStyle;
         var defaultRPr = defaultStyle?.StyleRunProperties;
 
-        // Font: docDefaults rFonts → Normal style rFonts → theme minor font → fallback
+        // Font: Normal style rFonts → docDefaults rFonts → theme minor font → fallback.
+        // OOXML cascade: the default paragraph (Normal) style overrides docDefaults,
+        // so Normal's rFonts must win when present (matches ResolveEffectiveRunPropertiesCore).
         var fonts = rPr?.RunFonts;
-        var font = NonEmpty(fonts?.EastAsia?.Value) ?? NonEmpty(fonts?.Ascii?.Value) ?? NonEmpty(fonts?.HighAnsi?.Value);
+        var nFonts = defaultRPr?.RunFonts;
+        var font = NonEmpty(nFonts?.EastAsia?.Value) ?? NonEmpty(nFonts?.Ascii?.Value) ?? NonEmpty(nFonts?.HighAnsi?.Value);
         if (font == null)
-        {
-            var nFonts = defaultRPr?.RunFonts;
-            font = NonEmpty(nFonts?.EastAsia?.Value) ?? NonEmpty(nFonts?.Ascii?.Value) ?? NonEmpty(nFonts?.HighAnsi?.Value);
-        }
+            font = NonEmpty(fonts?.EastAsia?.Value) ?? NonEmpty(fonts?.Ascii?.Value) ?? NonEmpty(fonts?.HighAnsi?.Value);
         if (font == null)
         {
             try
@@ -1264,12 +1749,13 @@ public partial class WordHandler
             catch (System.Xml.XmlException) { }
         }
 
-        // Size: docDefaults → Normal style → fallback (half-points → pt)
+        // Size: Normal style → docDefaults → fallback (half-points → pt).
+        // Same cascade rationale as font above — Normal's sz overrides docDefaults.
         double sizePt = 0;
-        if (rPr?.FontSize?.Val?.Value is string sz && int.TryParse(sz, out var hp))
-            sizePt = hp / 2.0;
-        if (sizePt == 0 && defaultRPr?.FontSize?.Val?.Value is string nsz && int.TryParse(nsz, out var nhp))
+        if (defaultRPr?.FontSize?.Val?.Value is string nsz && int.TryParse(nsz, out var nhp))
             sizePt = nhp / 2.0;
+        if (sizePt == 0 && rPr?.FontSize?.Val?.Value is string sz && int.TryParse(sz, out var hp))
+            sizePt = hp / 2.0;
         // OOXML §17.7.4.5 default: 20 half-points = 10pt when neither
         // rPrDefault nor Normal carries a size.
         if (sizePt == 0) sizePt = 10.0;
@@ -1297,11 +1783,17 @@ public partial class WordHandler
                 gridLinePitchPt = lp / 20.0; // twips to pt
         }
 
-        // Default text color: docDefaults → theme dk1
+        // Default text color: explicit docDefaults w:color only; otherwise black.
+        // Word does NOT derive the default run color from theme dk1 — an
+        // uncolored run is "auto" (rendered black on a light backdrop). A
+        // brand-colored dk1 (e.g. srgbClr B82326) must not bleed onto every
+        // run that lacks an explicit w:color / themeColor. Runs that DO carry
+        // w:themeColor="text1"/"dark1" still resolve to dk1 via ResolveRunColor;
+        // auto-on-dark-bg reverse-out (R39) is handled separately in
+        // ResolveEffectiveBackgroundForRun.
         var color = "#000000";
         var cv = rPr?.Color?.Val?.Value;
         if (cv != null && cv != "auto" && IsHexColor(cv)) color = $"#{cv}";
-        else if (GetThemeColors().TryGetValue("dk1", out var dk1) && IsHexColor(dk1)) color = $"#{dk1}";
 
         // Space after: Normal style pPr → docDefaults pPr → 0
         double spaceAfterPt = 0;
@@ -1334,37 +1826,110 @@ public partial class WordHandler
     private HashSet<string> CollectDocumentFonts()
     {
         var fonts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // Theme fonts, read once — both added to the set and used to resolve
+        // theme-token literals below. Malformed theme1.xml shouldn't taint
+        // the font set.
+        string? majLatin = null, minLatin = null, majEa = null, minEa = null, majCs = null, minCs = null;
+        try
+        {
+            var theme = _doc.MainDocumentPart?.ThemePart?.Theme?.ThemeElements?.FontScheme;
+            majLatin = theme?.MajorFont?.LatinFont?.Typeface?.Value;
+            minLatin = theme?.MinorFont?.LatinFont?.Typeface?.Value;
+            majEa = theme?.MajorFont?.EastAsianFont?.Typeface?.Value;
+            minEa = theme?.MinorFont?.EastAsianFont?.Typeface?.Value;
+            majCs = theme?.MajorFont?.ComplexScriptFont?.Typeface?.Value;
+            minCs = theme?.MinorFont?.ComplexScriptFont?.Typeface?.Value;
+        }
+        catch (System.Xml.XmlException) { }
+
+        // Wild documents park theme-token ENUM literals in the plain
+        // ascii/eastAsia attributes (where only asciiTheme/eastAsiaTheme
+        // should carry them). Taken verbatim they leak to @font-face and the
+        // web-font requests as fake family names ("minorHAnsi"), and the
+        // local metric-override lookup misses. Resolve to the theme font;
+        // an unresolvable token is dropped, never emitted verbatim.
+        void Add(string? raw)
+        {
+            var mapped = raw switch
+            {
+                "majorAscii" or "majorHAnsi" => majLatin,
+                "minorAscii" or "minorHAnsi" => minLatin,
+                "majorEastAsia" => majEa,
+                "minorEastAsia" => minEa,
+                "majorBidi" => majCs,
+                "minorBidi" => minCs,
+                _ => raw,
+            };
+            var name = NormalizeHarvestedFontName(mapped);
+            if (name != null) fonts.Add(name);
+        }
+
         // From styles
         var styles = _doc.MainDocumentPart?.StyleDefinitionsPart?.Styles;
         if (styles != null)
             foreach (var rf in styles.Descendants<RunFonts>())
             {
-                if (!string.IsNullOrEmpty(rf.Ascii?.Value)) fonts.Add(rf.Ascii.Value);
-                if (!string.IsNullOrEmpty(rf.HighAnsi?.Value)) fonts.Add(rf.HighAnsi.Value);
-                if (!string.IsNullOrEmpty(rf.EastAsia?.Value)) fonts.Add(rf.EastAsia.Value);
+                Add(rf.Ascii?.Value);
+                Add(rf.HighAnsi?.Value);
+                Add(rf.EastAsia?.Value);
             }
         // From document body
         var body = _doc.MainDocumentPart?.Document?.Body;
         if (body != null)
             foreach (var rf in body.Descendants<RunFonts>())
             {
-                if (!string.IsNullOrEmpty(rf.Ascii?.Value)) fonts.Add(rf.Ascii.Value);
-                if (!string.IsNullOrEmpty(rf.HighAnsi?.Value)) fonts.Add(rf.HighAnsi.Value);
+                Add(rf.Ascii?.Value);
+                Add(rf.HighAnsi?.Value);
             }
-        // From theme (malformed theme1.xml shouldn't taint the font set).
-        try
-        {
-            var theme = _doc.MainDocumentPart?.ThemePart?.Theme?.ThemeElements?.FontScheme;
-            var majFont = theme?.MajorFont?.LatinFont?.Typeface?.Value;
-            if (!string.IsNullOrEmpty(majFont)) fonts.Add(majFont);
-            var minFont = theme?.MinorFont?.LatinFont?.Typeface?.Value;
-            if (!string.IsNullOrEmpty(minFont)) fonts.Add(minFont);
-        }
-        catch (System.Xml.XmlException) { }
+        Add(majLatin);
+        Add(minLatin);
         // Remove fonts that have no usable @font-face (symbols, wingdings)
         fonts.RemoveWhere(f => f.StartsWith("Symbol") || f.StartsWith("Wingding"));
         return fonts;
     }
+
+    /// <summary>
+    /// Junk gate for font names harvested from wild documents. rFonts values
+    /// in real-world files carry OOXML control-char escapes (_x000B_), CSS
+    /// keywords ("sans-serif", "inherit"), CSS fragments ("var(--x)",
+    /// "font-weight 400", "auto 16px 1.4"), and mojibake — all observed being
+    /// sent upstream as font families. Returns the cleaned name, or null when
+    /// the value cannot be a font name.
+    /// </summary>
+    internal static string? NormalizeHarvestedFontName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        // Bad producers park escaped control chars in rFonts (_x000B_ = VT).
+        var s = System.Text.RegularExpressions.Regex.Replace(raw, "_x[0-9A-Fa-f]{4}_", "").Trim();
+        // Real family names are short; longer strings are style blobs.
+        if (s.Length == 0 || s.Length > 64) return null;
+        // CSS-fragment characters never appear in genuine family names.
+        if (s.IndexOfAny(CssFragmentChars) >= 0) return null;
+        if (s.Contains("--")) return null; // var(--custom-prop) residue
+        if (!s.Any(char.IsLetter)) return null;
+        // CSS-wide keywords / generic families / non-names.
+        if (CssKeywordNonFonts.Contains(s)) return null;
+        // Style-shorthand residue: "font-weight 400", "auto 16px 1.4".
+        if (s.StartsWith("font-", StringComparison.OrdinalIgnoreCase)) return null;
+        if (System.Text.RegularExpressions.Regex.IsMatch(s, @"\d+(\.\d+)?(px|pt|em|rem)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) return null;
+        return s;
+    }
+
+    private static readonly char[] CssFragmentChars = { '(', ')', ':', ';', ',', '{', '}', '"', '\'', '<', '>', '/', '\\' };
+
+    private static readonly HashSet<string> CssKeywordNonFonts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // NOTE: "fangsong" is deliberately ABSENT although CSS4 lists it as a
+        // generic family — it is also the real ASCII name of the FangSong
+        // (仿宋) font, and killing it would drop the font's metric-override
+        // and web-font fallback. A generic-keyword leak of that spelling is
+        // far less likely than the genuine font name.
+        "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui",
+        "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "math", "emoji",
+        "inherit", "initial", "unset", "revert", "revert-layer",
+        "auto", "normal", "none", "undefined", "null", "inline",
+    };
 
     /// <summary>
     /// Resolve CJK font from theme supplemental font list (like libra's ThemeHandler).
@@ -1452,10 +2017,19 @@ public partial class WordHandler
             var overrides = ascentPct > 0
                 ? $" ascent-override: {ascentPct:0.##}%; descent-override: {descentPct:0.##}%; line-gap-override: 0%;"
                 : "";
-            sb.AppendLine($"@font-face {{ font-family: '{safeFont}'; src: local('{safeFont}');{overrides} }}");
-            sb.AppendLine($"@font-face {{ font-family: '{safeFont}'; font-weight: bold; src: local('{safeFont} Bold');{overrides} }}");
-            sb.AppendLine($"@font-face {{ font-family: '{safeFont}'; font-style: italic; src: local('{safeFont} Italic');{overrides} }}");
-            sb.AppendLine($"@font-face {{ font-family: '{safeFont}'; font-weight: bold; font-style: italic; src: local('{safeFont} Bold Italic');{overrides} }}");
+            // "Calibri Light"-style names are separate families in Word but
+            // rarely separate installed fonts; fall back to the base family
+            // locally so a machine with plain Calibri still renders close.
+            var baseFont = safeFont.EndsWith(" Light", StringComparison.OrdinalIgnoreCase) && safeFont.Length > 6
+                ? safeFont[..^6].TrimEnd()
+                : null;
+            string Src(string suffix) => baseFont != null
+                ? $"local('{safeFont}{suffix}'), local('{baseFont}{suffix}')"
+                : $"local('{safeFont}{suffix}')";
+            sb.AppendLine($"@font-face {{ font-family: '{safeFont}'; src: {Src("")};{overrides} }}");
+            sb.AppendLine($"@font-face {{ font-family: '{safeFont}'; font-weight: bold; src: {Src(" Bold")};{overrides} }}");
+            sb.AppendLine($"@font-face {{ font-family: '{safeFont}'; font-style: italic; src: {Src(" Italic")};{overrides} }}");
+            sb.AppendLine($"@font-face {{ font-family: '{safeFont}'; font-weight: bold; font-style: italic; src: {Src(" Bold Italic")};{overrides} }}");
         }
         return sb.ToString();
     }
@@ -1567,11 +2141,19 @@ public partial class WordHandler
             {
                 if (hp.Header == null) continue;
                 if (!HeaderFooterHasContent(hp.Header)) continue;
-                sb.AppendLine($"<div class=\"{cssClass}\">");
                 var savedHost = _ctx.ImageHostPart;
                 _ctx.ImageHostPart = hp;
-                RenderHeaderFooterBody(sb, hp.Header);
+                // Watermark spans are collected separately so they can be
+                // emitted OUTSIDE the .doc-header div — the watermark must
+                // be centered on the whole page (.page is its positioning
+                // ancestor), not pinned inside the narrow header band.
+                var headerBodySb = new StringBuilder();
+                var watermarkSb = new StringBuilder();
+                RenderHeaderFooterBody(headerBodySb, hp.Header, watermarkSb);
                 _ctx.ImageHostPart = savedHost;
+                sb.Append(watermarkSb);
+                sb.AppendLine($"<div class=\"{cssClass}\">");
+                sb.Append(headerBodySb);
                 sb.AppendLine("</div>");
                 break;
             }
@@ -1584,15 +2166,176 @@ public partial class WordHandler
             {
                 if (fp.Footer == null) continue;
                 if (!HeaderFooterHasContent(fp.Footer)) continue;
-                sb.AppendLine($"<div class=\"{cssClass}\">");
                 var savedHost = _ctx.ImageHostPart;
                 _ctx.ImageHostPart = fp;
-                RenderHeaderFooterBody(sb, fp.Footer);
+                var footerBodySb = new StringBuilder();
+                var watermarkSb = new StringBuilder();
+                RenderHeaderFooterBody(footerBodySb, fp.Footer, watermarkSb);
                 _ctx.ImageHostPart = savedHost;
+                sb.Append(watermarkSb);
+                sb.AppendLine($"<div class=\"{cssClass}\">");
+                sb.Append(footerBodySb);
                 sb.AppendLine("</div>");
                 break;
             }
         }
+    }
+
+    /// <summary>
+    /// Detect whether a header/footer part actually contains a PAGE and/or
+    /// NUMPAGES field. Only when the source part carries the real field may the
+    /// digit-only run it rendered be rewritten into a dynamic .page-num-field /
+    /// .num-pages-field span. Without this gate the digit-matching regex would
+    /// clobber literal numbers (a year "2014", a phone number, a price) that
+    /// happen to be the first digit run in the header/footer.
+    ///
+    /// Both <c>&lt;w:fldSimple w:instr="...PAGE..."&gt;</c> and the
+    /// <c>&lt;w:instrText&gt;PAGE&lt;/w:instrText&gt;</c> (fldChar) forms are
+    /// matched. NUMPAGES is checked first so a "NUMPAGES" instruction is not
+    /// miscounted as a plain "PAGE".
+    /// </summary>
+    private static (bool hasPage, bool hasNumPages) HeaderFooterFieldFlags(OpenXmlElement? hf)
+    {
+        bool hasPage = false, hasNumPages = false;
+        if (hf == null) return (false, false);
+        // fldSimple: instruction lives in the w:instr attribute.
+        foreach (var fld in hf.Descendants<SimpleField>())
+            Classify(fld.Instruction?.Value);
+        // fldChar field: instruction lives in <w:instrText> runs.
+        foreach (var instr in hf.Descendants<FieldCode>())
+            Classify(instr.Text);
+        return (hasPage, hasNumPages);
+
+        void Classify(string? instr)
+        {
+            if (string.IsNullOrEmpty(instr)) return;
+            // Word field instructions are case-insensitive; tokens are
+            // whitespace-delimited (e.g. "PAGE \* MERGEFORMAT").
+            var tokens = instr.Split(new[] { ' ', '\t', '\r', '\n' },
+                StringSplitOptions.RemoveEmptyEntries);
+            foreach (var tok in tokens)
+            {
+                if (tok.Equals("NUMPAGES", StringComparison.OrdinalIgnoreCase)) hasNumPages = true;
+                else if (tok.Equals("PAGE", StringComparison.OrdinalIgnoreCase)) hasPage = true;
+            }
+        }
+    }
+
+    /// <summary>Classify a Word field instruction string: 1 = PAGE,
+    /// 2 = NUMPAGES, 0 = neither. NUMPAGES is tested first so a NUMPAGES
+    /// instruction is never miscounted as a plain PAGE. Tokens are
+    /// whitespace-delimited and case-insensitive
+    /// (e.g. "PAGE \* MERGEFORMAT").</summary>
+    private static int ClassifyPageFieldInstruction(string? instr)
+    {
+        if (string.IsNullOrEmpty(instr)) return 0;
+        var tokens = instr.Split(new[] { ' ', '\t', '\r', '\n' },
+            StringSplitOptions.RemoveEmptyEntries);
+        foreach (var tok in tokens)
+        {
+            if (tok.Equals("NUMPAGES", StringComparison.OrdinalIgnoreCase)) return 2;
+            if (tok.Equals("PAGE", StringComparison.OrdinalIgnoreCase)) return 1;
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Rewrite the rendered PAGE / NUMPAGES field-result run into a dynamic
+    /// page-number / total-pages span. The result run was tagged at render time
+    /// with a <c>page-num-result</c> / <c>num-pages-result</c> class
+    /// (<see cref="RenderParagraphContentHtml"/>), so the rewrite targets the
+    /// real field scope — never a literal header/footer number (a date "01", a
+    /// course code "001", a year "2021") that merely happens to be the first
+    /// digit run in document order.
+    ///
+    /// <paramref name="hasPage"/> / <paramref name="hasNumPages"/> still gate the
+    /// rewrite: only field kinds the source part actually carries are rewritten.
+    /// A legacy fallback regex handles parts whose result run carries no tag
+    /// (e.g. an empty/uncached field result, or a field whose result digits were
+    /// rendered outside a tagged run) — but it is now scoped to a tagged result
+    /// span first, and only falls through to the first-digit-run heuristic when
+    /// no tagged result span exists, so the date-corruption case never reaches it.
+    /// </summary>
+    private static string ApplyPageNumFields(string html, bool hasPage, bool hasNumPages)
+    {
+        if (string.IsNullOrEmpty(html) || (!hasPage && !hasNumPages)) return html;
+
+        // Primary path: the result run was tagged with its field-kind class.
+        // Replace the whole tagged span's inner content with the dynamic
+        // placeholder span (keeping the renumber-loop class hooks intact).
+        //
+        // The body alternation `(?:[^<]|<span[^>]*>[^<]*</span>)*` is required
+        // because RenderRunHtml wraps a formatted result run (e.g. the cached
+        // PAGE digit carrying the Footer style's color) in its OWN inner
+        // `<span style=...>…</span>`. A naive `.*?</span>` (non-greedy) would
+        // stop at that INNER `</span>`, replace only up to it, and leak the
+        // cached digit out as a stray span — rendering "Page 2" as "Page 22"
+        // (live number + leftover cache). Matching the wrapper's balanced
+        // close (allowing zero-or-more nested formatting spans) consumes the
+        // whole result run so the cached digit never survives.
+        var pageTag = new Regex(
+            @"<span class=""page-num-result"">(?:[^<]|<span[^>]*>[^<]*</span>)*</span>",
+            RegexOptions.Singleline);
+        var numPagesTag = new Regex(
+            @"<span class=""num-pages-result"">(?:[^<]|<span[^>]*>[^<]*</span>)*</span>",
+            RegexOptions.Singleline);
+        bool didPage = false, didNumPages = false;
+        if (hasPage && pageTag.IsMatch(html))
+        {
+            html = pageTag.Replace(html,
+                "<span class=\"page-num-field\"><!--PAGE_NUM--></span>", 1);
+            didPage = true;
+        }
+        if (hasNumPages && numPagesTag.IsMatch(html))
+        {
+            html = numPagesTag.Replace(html,
+                "<span class=\"num-pages-field\"><!--NUM_PAGES--></span>", 1);
+            didNumPages = true;
+        }
+        // Strip any leftover (unmatched) result tags so they don't leak the
+        // raw class into the preview; the inner digits stay visible.
+        html = pageTag.Replace(html, m =>
+            m.Value.Substring("<span class=\"page-num-result\">".Length,
+                m.Value.Length - "<span class=\"page-num-result\">".Length - "</span>".Length));
+        html = numPagesTag.Replace(html, m =>
+            m.Value.Substring("<span class=\"num-pages-result\">".Length,
+                m.Value.Length - "<span class=\"num-pages-result\">".Length - "</span>".Length));
+
+        // Legacy fallback: only when the field carried no tagged result run
+        // (e.g. fldSimple with a cached <w:t>, where the result isn't a
+        // begin/separate/end run sequence). Scoped exactly as before.
+        var pat = new Regex(@"(<(?:span|p)[^>]*>)\s*\d+\s*(</(?:span|p)>)");
+        if (hasPage && !didPage)
+            html = pat.Replace(html,
+                "$1<span class=\"page-num-field\"><!--PAGE_NUM--></span>$2", 1);
+        if (hasNumPages && !didNumPages)
+            html = pat.Replace(html,
+                "$1<span class=\"num-pages-field\"><!--NUM_PAGES--></span>$2", 1);
+        return html;
+    }
+
+    /// <summary>PAGE/NUMPAGES flags for the FIRST content-bearing header/footer
+    /// part — the same one <see cref="RenderHeaderFooterHtml"/> renders into the
+    /// fallback HTML. Keeps the fallback digit-rewrite gated to real fields.</summary>
+    private (bool page, bool numPages) FirstContentHeaderFooterFlags(bool isHeader)
+    {
+        if (isHeader)
+        {
+            var headerParts = _doc.MainDocumentPart?.HeaderParts;
+            if (headerParts != null)
+                foreach (var hp in headerParts)
+                    if (hp.Header != null && HeaderFooterHasContent(hp.Header))
+                        return HeaderFooterFieldFlags(hp.Header);
+        }
+        else
+        {
+            var footerParts = _doc.MainDocumentPart?.FooterParts;
+            if (footerParts != null)
+                foreach (var fp in footerParts)
+                    if (fp.Footer != null && HeaderFooterHasContent(fp.Footer))
+                        return HeaderFooterFieldFlags(fp.Footer);
+        }
+        return (false, false);
     }
 
     /// <summary>Returns true if the header/footer has any visible content:
@@ -1611,6 +2354,11 @@ public partial class WordHandler
                 // it carries no plain text and no DrawingML Drawing element.
                 if (p.Descendants<Picture>().Any()) return true;
             }
+            // Watermarks live inside <w:sdt><w:sdtContent><w:p><w:pict>…
+            // descend through SDT block wrappers so they aren't treated as
+            // empty headers.
+            if (child is SdtBlock sdt && sdt.SdtContentBlock is { } content
+                && HeaderFooterHasContent(content)) return true;
         }
         return false;
     }
@@ -1618,10 +2366,29 @@ public partial class WordHandler
     /// <summary>Iterate header/footer children in order, rendering paragraphs
     /// and tables. Previously only paragraphs were emitted, dropping layout
     /// tables and image-only paragraphs.</summary>
-    private void RenderHeaderFooterBody(StringBuilder sb, OpenXmlElement hf)
+    private void RenderHeaderFooterBody(StringBuilder sb, OpenXmlElement hf, StringBuilder? watermarkSb = null)
     {
+        // List items in a header/footer previously rendered as bare paragraphs
+        // (RenderParagraphHtml carries no list machinery) — every bullet/number
+        // marker was silently dropped while the body and table-cell paths
+        // rendered them. Reuse the cell path's per-container list state: same
+        // container-matrix defect class as the text-box display-math gap.
+        string? hfListTag = null;
+        var hfOlState = new OrderedListNumberingState();
+        void CloseHfList()
+        {
+            if (hfListTag != null) { sb.Append($"</{hfListTag}>"); hfListTag = null; }
+        }
         foreach (var child in hf.ChildElements)
         {
+            if (TryEmitContainerBookmarkAnchor(sb, child)) continue;
+            // Watermark paragraphs are nested inside <w:sdt><w:sdtContent>;
+            // recurse so they render the same as direct paragraph children.
+            if (child is SdtBlock sdt && sdt.SdtContentBlock is { } content)
+            {
+                RenderHeaderFooterBody(sb, content, watermarkSb);
+                continue;
+            }
             if (child is Paragraph para)
             {
                 // Legacy VML watermark: a <v:shape> in a <w:pict> with
@@ -1629,22 +2396,99 @@ public partial class WordHandler
                 // (DRAFT / CONFIDENTIAL / …). DrawingML text boxes are
                 // already handled by the shape renderer; VML is a
                 // parallel deprecated format we must detect by name.
-                var watermarkText = ExtractVmlWatermarkText(para);
-                if (watermarkText != null)
+                var watermark = ExtractVmlWatermark(para);
+                if (watermark is (var watermarkText, var watermarkColor))
                 {
-                    sb.Append($"<span class=\"vml-watermark\" style=\"position:absolute;" +
-                              "top:50%;left:50%;transform:translate(-50%,-50%) rotate(-45deg);" +
-                              "color:#d0d0d0;font-size:7em;font-weight:bold;" +
-                              "z-index:0;pointer-events:none;white-space:nowrap;" +
-                              "user-select:none\">");
-                    sb.Append(HtmlEncode(watermarkText));
-                    sb.Append("</span>");
+                    var colorCss = string.IsNullOrWhiteSpace(watermarkColor)
+                        ? "#d0d0d0"
+                        : NormalizeVmlColorCss(watermarkColor!);
+                    // The watermark must be centered over the whole page, so it
+                    // is wrapped in a full-page layer (position:absolute;inset:0)
+                    // that the caller emits as a direct child of .page — NOT
+                    // inside .doc-header (whose narrow band would pin the
+                    // top:50%/left:50% anchor to the header strip, leaving the
+                    // watermark in the upper-left quadrant). The inner span's
+                    // 50%/50% then resolves against this full-page layer.
+                    var watermarkHtml =
+                        "<div class=\"vml-watermark-layer\" style=\"position:absolute;inset:0;" +
+                        "z-index:0;pointer-events:none\">" +
+                        $"<span class=\"vml-watermark\" style=\"position:absolute;" +
+                        "top:50%;left:50%;transform:translate(-50%,-50%) rotate(-45deg);" +
+                        $"color:{colorCss};font-size:7em;font-weight:bold;" +
+                        "pointer-events:none;white-space:nowrap;user-select:none\">" +
+                        HtmlEncode(watermarkText) +
+                        "</span></div>";
+                    // Prefer the dedicated watermark buffer (emitted outside
+                    // .doc-header); fall back to inline if a caller didn't
+                    // provide one (keeps older call paths working).
+                    (watermarkSb ?? sb).Append(watermarkHtml);
+                    // The same paragraph may carry other in-flow content
+                    // alongside the VML watermark — most notably a DrawingML
+                    // logo (<a:blip r:embed>) in a first-page header that packs
+                    // the brand mark and the "EXAMPLE"/"DRAFT" watermark into a
+                    // single <w:p>. Render that residual content (it walks runs
+                    // via Descendants<Drawing>(), which skips the VML
+                    // <w:pict>/<v:textpath>, so the watermark is not
+                    // double-rendered). Skip the paragraph entirely when the
+                    // watermark is its only content, to avoid emitting a blank
+                    // <p> in the header band (prior behaviour: bare `continue`).
+                    if (ParagraphHasNonWatermarkContent(para))
+                    {
+                        CloseHfList();
+                        RenderParagraphHtml(sb, para);
+                    }
                     continue;
                 }
+                var hfListStyle = GetParagraphListStyle(para);
+                if (hfListStyle != null)
+                {
+                    RenderCellListItem(sb, para, hfListStyle, ref hfListTag, hfOlState);
+                    continue;
+                }
+                CloseHfList();
                 RenderParagraphHtml(sb, para);
             }
             else if (child is Table tbl)
-                RenderTableHtml(sb, tbl);
+            {
+                CloseHfList();
+                RenderTableHtmlPaged(sb, tbl);
+            }
+        }
+        CloseHfList();
+    }
+
+    /// <summary>
+    /// Render a top-level (body) table, then neutralize any page-break markers
+    /// that originated inside its cells.
+    ///
+    /// R130: a <c>&lt;w:br w:type="page"/&gt;</c> inside a table cell emits the
+    /// <c>&lt;!--PAGE_BREAK--&gt;</c> marker via <see cref="RenderParagraphContentHtml"/>
+    /// (it can't know it's inside a cell). When the body buffer is later split on
+    /// that marker (<see cref="ViewAsHtmlCore"/>), the page-wrapper/page/page-body
+    /// boundary divs would be injected while the <c>&lt;td&gt;</c>/<c>&lt;table&gt;</c>
+    /// is still open — producing invalid nested HTML AND two bogus blank A4 pages.
+    /// Real Word renders an in-cell page break as a soft line/paragraph break and
+    /// keeps the whole table on one page (a table can't be split mid-cell across a
+    /// hard page boundary the way the body flow can).
+    ///
+    /// Every PAGE_BREAK marker produced during a table render is necessarily
+    /// in-cell (tables themselves never emit the marker — only the per-paragraph
+    /// content renderer does, and inside a table that only runs for cell
+    /// paragraphs). The in-cell emit shape is <c>&lt;/p&gt;&lt;!--PAGE_BREAK--&gt;&lt;p…&gt;</c>,
+    /// so dropping just the marker leaves a valid <c>&lt;/p&gt;&lt;p…&gt;</c>
+    /// paragraph boundary inside the cell. Body-level page breaks are unaffected:
+    /// they are emitted directly into the body buffer outside any table wrapper.
+    /// </summary>
+    private void RenderTableHtmlPaged(StringBuilder sb, Table table, string? dataPath = null, OrderedListNumberingState? olState = null)
+    {
+        int start = sb.Length;
+        RenderTableHtml(sb, table, dataPath: dataPath, olState: olState);
+        // Strip in-cell page-break markers from just-appended table fragment.
+        var fragment = sb.ToString(start, sb.Length - start);
+        if (fragment.Contains("<!--PAGE_BREAK-->"))
+        {
+            sb.Length = start;
+            sb.Append(fragment.Replace("<!--PAGE_BREAK-->", ""));
         }
     }
 
@@ -1652,7 +2496,7 @@ public partial class WordHandler
     /// Return the watermark text from a legacy VML <c>w:pict &gt; v:shape &gt;
     /// v:textpath</c> structure, or null if the paragraph does not carry one.
     /// </summary>
-    private static string? ExtractVmlWatermarkText(Paragraph para)
+    private static (string text, string? color)? ExtractVmlWatermark(Paragraph para)
     {
         foreach (var pict in para.Descendants<Picture>())
         {
@@ -1663,9 +2507,62 @@ public partial class WordHandler
                 && e.NamespaceUri == "urn:schemas-microsoft-com:vml");
             if (textPath == null) continue;
             var str = textPath.GetAttributes().FirstOrDefault(a => a.LocalName == "string").Value;
-            if (!string.IsNullOrWhiteSpace(str)) return str;
+            if (string.IsNullOrWhiteSpace(str)) continue;
+            // fillcolor on v:shape lives in the default (no-prefix) namespace.
+            var fillcolor = shape.GetAttributes().FirstOrDefault(a => a.LocalName == "fillcolor").Value;
+            return (str, string.IsNullOrWhiteSpace(fillcolor) ? null : fillcolor);
         }
         return null;
+    }
+
+    /// <summary>
+    /// Turn a VML color attribute value into a valid CSS color. VML
+    /// <c>fillcolor</c> accepts both hex (<c>#C0C0C0</c>, <c>C0C0C0</c>,
+    /// <c>#ccc</c>) and CSS named colors (<c>silver</c>, <c>red</c>, …).
+    /// Only bare 3/6-digit hex gets a <c>#</c> prepended; named colors pass
+    /// through unchanged. Blindly prepending <c>#</c> turned <c>silver</c>
+    /// into the invalid <c>#silver</c>, which browsers drop → solid black.
+    /// </summary>
+    private static string NormalizeVmlColorCss(string color)
+    {
+        var c = color.Trim();
+        if (c.StartsWith("#")) return c;
+        bool isHex = (c.Length == 3 || c.Length == 6)
+            && c.All(ch => (ch >= '0' && ch <= '9')
+                || (ch >= 'a' && ch <= 'f')
+                || (ch >= 'A' && ch <= 'F'));
+        return isHex ? "#" + c : c;
+    }
+
+    /// <summary>
+    /// True when a paragraph that carries a VML watermark (<c>v:textpath</c>)
+    /// ALSO carries renderable in-flow content — a DrawingML drawing
+    /// (<c>&lt;w:drawing&gt;</c>, e.g. a header logo) or any visible text.
+    /// Used to decide whether to fall through to <c>RenderParagraphHtml</c>
+    /// after emitting the watermark span: a watermark-only paragraph is
+    /// skipped to avoid a blank <c>&lt;p&gt;</c>, while a paragraph mixing the
+    /// watermark with a logo still renders the logo.
+    /// </summary>
+    private static bool ParagraphHasNonWatermarkContent(Paragraph para)
+    {
+        // DrawingML (real picture/shape) — SDK Descendants<Drawing>() does not
+        // see the VML <w:pict>, so any hit here is non-watermark content.
+        if (para.Descendants<Drawing>().Any()) return true;
+        // Any visible text run.
+        if (para.Descendants<Text>().Any(t => !string.IsNullOrEmpty(t.Text))) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// True when a paragraph carries renderable content (visible text or a
+    /// DrawingML drawing). Used by the R116 pre-break multi-column scan to tell
+    /// a content-bearing section (wrap its preceding content in columns) apart
+    /// from an empty leading section-delimiter paragraph (handled after-break).
+    /// </summary>
+    private static bool ParagraphHasRenderableContent(Paragraph para)
+    {
+        if (para.Descendants<Drawing>().Any()) return true;
+        return para.Descendants<Text>().Any(t => !string.IsNullOrEmpty(t.Text));
     }
 
     // ==================== Body Rendering ====================
@@ -1680,15 +2577,15 @@ public partial class WordHandler
         int? currentNumId = null; // track numId for cross-numId nesting
         int prevOoxmlIlvl = 0; // previous list item's RAW (pre-offset) ilvl — nesting depth follows ilvl, not numId indent
         var numIdLevelOffset = new Dictionary<int, int>(); // numId → effective ilvl offset for cross-numId nesting
-        var olCountPerLevel = new Dictionary<int, int>(); // ilvl → running <ol> item count for `start` attribute
-        // Per-(abstractNumId, ilvl) running counter. Persists across numId
-        // changes so that two num instances pointing at the same abstractNum
-        // share a counter (Word's "continue" behavior) UNLESS the new num
-        // carries an explicit <w:lvlOverride><w:startOverride/></w:lvlOverride>,
-        // in which case we reset to the override value.
-        var absNumLevelCounters = new Dictionary<int, Dictionary<int, int>>();
-        var multiLevelCounters = new Dictionary<int, int>(); // ilvl → counter for multi-level numbering
-        var headingCounters = new Dictionary<int, int>(); // ilvl → counter for heading auto-numbering from style numPr
+        // Ordered-list counters shared with the plain-text walker via
+        // SeedOrderedStart / AdvanceOrderedCounter / RenderOrderedMarker
+        // (CONSISTENCY(list-marker)). olState.OlCountPerLevel holds the running
+        // <ol> item count per ilvl; .MultiLevelCounters feeds the lvlText
+        // template; .AbsNumLevelCounters persists across numId changes so two
+        // num instances on the same abstractNum continue numbering (Word's
+        // "continue" behavior) unless a <w:lvlOverride><w:startOverride/>
+        // resets it. The HTML path keeps currentNumId locally for nesting.
+        var olState = new OrderedListNumberingState();
         bool pendingLiClose = false; // defer </li> to allow nested lists inside
         bool inMultiColumn = false; // track whether we're inside a multi-column div
 
@@ -1696,6 +2593,78 @@ public partial class WordHandler
         // The last section's cols come from the body sectPr
         var bodySectPr = body.GetFirstChild<SectionProperties>();
         var bodyColCount = GetSectionColumnCount(bodySectPr);
+
+        // BUG(content-before-multicol-break, R116): an inline `continuous`
+        // multi-column sectPr applies its column layout to the content that
+        // PRECEDES it (the section ending AT that paragraph). The mechanism-2
+        // branch below (and the page-body BuildColBodyStyle) only cover the
+        // opposite shape — the multi-col section's content FOLLOWING an empty
+        // leading delimiter paragraph (vacancy, R85), or a multi-col section
+        // that owns a whole page. When the multi-col section has real content
+        // BEFORE its break AND a fewer-col section follows on the SAME server
+        // page (an IEEE 2-col body whose 1-col References tail shares the page),
+        // the page-body picks the LAST (1-col) section so the whole body renders
+        // single-column, and the after-break div wraps the wrong (later) content
+        // — emitting an empty `<div column-count:2>` while the 2-col body escapes
+        // it. Detect those sections here and wrap exactly their paragraph range
+        // (section start → break paragraph) in a scoped column-count div.
+        //
+        // Discriminator vs the vacancy (after-break) shape: a "pre-break" section
+        // has renderable content in the elements BEFORE its closing sectPr-bearing
+        // paragraph. The vacancy 2-col delimiter paragraph is the ONLY element of
+        // its section (no prior content) → not matched here, still handled by the
+        // existing after-break branch.
+        var preBreakColOpenAt = new Dictionary<int, (int cols, string gap, bool sep)>();
+        var preBreakColCloseAfter = new HashSet<int>();
+        {
+            int sectionStartIdx = 0; // first element index of the current section
+            for (int ei = 0; ei < elements.Count; ei++)
+            {
+                if (elements[ei] is Paragraph bp
+                    && bp.ParagraphProperties?.GetFirstChild<SectionProperties>() is SectionProperties bpSect)
+                {
+                    var bpType = bpSect.GetFirstChild<SectionType>()?.Val?.Value;
+                    var bpCols = GetSectionColumnCount(bpSect);
+                    // BUG(first-section-double-col): skip the FIRST section
+                    // (sectionStartIdx == 0). Page 1's page-body already adopts
+                    // section 0's column layout (firstSection / activeSectionIdx
+                    // starts at 0), so emitting a scoped pre-break column div for
+                    // section 0 too nests `column-count:2` inside `column-count:2`,
+                    // halving the usable width again — a 44pt title in a leading
+                    // 2-col continuous section (e.g. a cover table) then renders
+                    // into a ~110pt sub-column and wraps mid-word. The R116
+                    // pre-break wrapper exists only for LATER multi-col sections
+                    // whose columns the page-body does NOT own (it picked a
+                    // different/fewer-col active section); section 0 is always
+                    // owned by the page-body, so its wrapper is pure redundancy.
+                    if (bpType == SectionMarkValues.Continuous && bpCols > 1
+                        && sectionStartIdx > 0)
+                    {
+                        // Does this section carry real content BEFORE its break?
+                        bool hasContentBefore = false;
+                        for (int k = sectionStartIdx; k < ei; k++)
+                        {
+                            if (elements[k] is Table) { hasContentBefore = true; break; }
+                            if (elements[k] is Paragraph kp && ParagraphHasRenderableContent(kp))
+                            { hasContentBefore = true; break; }
+                        }
+                        if (hasContentBefore)
+                        {
+                            var sc = bpSect.GetFirstChild<Columns>();
+                            var sep = sc?.Separator?.Value == true;
+                            var space = sc?.Space?.Value;
+                            var gap = int.TryParse(space, out var sp) && sp > 0
+                                ? (sp / 20.0).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
+                                : "36";
+                            preBreakColOpenAt[sectionStartIdx] = (bpCols, gap, sep);
+                            preBreakColCloseAfter.Add(ei);
+                        }
+                    }
+                    sectionStartIdx = ei + 1; // next section starts after this break
+                }
+            }
+        }
+        bool inPreBreakMultiCol = false;
 
         int wParaCount = 0, wTableCount = 0;
         int wBlockCount = 0;
@@ -1721,6 +2690,19 @@ public partial class WordHandler
         for (int ei = 0; ei < elements.Count; ei++)
         {
             var element = elements[ei];
+
+            // BUG(content-before-multicol-break, R116): close the scoped
+            // pre-break multi-column div once its section-closing paragraph
+            // (emitted in the PREVIOUS iteration) has rendered. Mirrors the
+            // section-advance timing below so the break paragraph stays inside
+            // the columns it belongs to.
+            if (inPreBreakMultiCol && ei > 0 && preBreakColCloseAfter.Contains(ei - 1))
+            {
+                sb.AppendLine("</div>");
+                inPreBreakMultiCol = false;
+            }
+            // (open emitted below, AFTER the section-advance PAGE_BREAK so a
+            // section starting on a fresh page keeps the <div> on the new page)
 
             // Emit body-level <w:bookmarkStart> as a navigable <a id="...">.
             // Word places bookmarkStart directly under <w:body> when the
@@ -1762,16 +2744,99 @@ public partial class WordHandler
             if (ei > 0 && elements[ei - 1] is Paragraph prevP
                 && prevP.ParagraphProperties?.GetFirstChild<SectionProperties>() is SectionProperties prevInlineSectPr)
             {
-                var sectType = prevInlineSectPr.GetFirstChild<SectionType>();
-                if (sectType?.Val?.Value == SectionMarkValues.NextPage
-                    || sectType?.Val?.Value == SectionMarkValues.EvenPage
-                    || sectType?.Val?.Value == SectionMarkValues.OddPage)
+                // ECMA-376 §17.6.22: an omitted <w:type> defaults to
+                // "nextPage" — the section break still starts a new page.
+                // Only "continuous" and the same-page "nextColumn" variant
+                // stay on the current page. Treating a missing type as
+                // "no break" merged consecutive sections onto one page, so the
+                // page's LAST <!--SECT:N--> marker (picked by sectMatches[^1])
+                // pointed at a later section than the page's real owner —
+                // flipping page-1 header/footer selection to the wrong
+                // section's variant.
+                //
+                // The type that decides this is the one on the section being
+                // ENTERED: a sectPr's <w:type> says how its own section starts
+                // (§17.6.22), not how the next one does. Reading it off the
+                // sectPr that closes the section being left shifted every break
+                // by one section — a trailing `continuous` section after a
+                // nextPage one got a page of its own.
+                //
+                // A continuous section whose page size or orientation differs
+                // from the section before it cannot share that page, so Word
+                // starts it on a new page regardless of its type.
+                var enteredSectPr = currentSectionIdx + 1 < allSections.Count
+                    ? allSections[currentSectionIdx + 1] : null;
+                var sectTypeVal = enteredSectPr?.GetFirstChild<SectionType>()?.Val?.Value;
+                bool staysOnPage = sectTypeVal == SectionMarkValues.Continuous
+                    || sectTypeVal == SectionMarkValues.NextColumn;
+                if (staysOnPage && enteredSectPr != null)
+                {
+                    var leftPage = GetPageLayoutFor(prevInlineSectPr);
+                    var enteredPage = GetPageLayoutFor(enteredSectPr);
+                    if (Math.Abs(leftPage.WidthPt - enteredPage.WidthPt) > 0.5
+                        || Math.Abs(leftPage.HeightPt - enteredPage.HeightPt) > 0.5)
+                        staysOnPage = false;
+                }
+                if (!staysOnPage)
                 {
                     sb.Append("<!--PAGE_BREAK-->");
                 }
                 currentSectionIdx++;
                 sb.Append($"<!--SECT:{currentSectionIdx}-->");
                 ApplySectionFnSettings(allSections, currentSectionIdx);
+
+                // BUG(trailing-continuous-cols, R87): the TRAILING body sectPr
+                // (body.GetFirstChild<SectionProperties>(), the LAST entry of
+                // CollectSections) is never inline on a paragraph, so it never
+                // hits the inline-break multi-column branch below — that branch
+                // only fires for an inline sectPr ON a section-closing paragraph.
+                // When that trailing section is `continuous` AND multi-col (a
+                // 2-col References tail under a 1-col paper body), its multi-col
+                // layout otherwise falls through ONLY to the page-body-level
+                // BuildColBodyStyle, which applies it to the WHOLE page —
+                // reverse-leaking 2 columns onto the earlier 1-col body. Scope it
+                // here with its own column-count div so only the trailing content
+                // is multi-col; the page-body decision (above) keeps the earlier
+                // section's column count for the rest of the page.
+                // Narrowly gated to: (a) entering the LAST section, (b) which is
+                // the trailing body sectPr (not inline → not handled below),
+                // (c) a true column INCREASE vs the section we left. This cannot
+                // touch the inline-multi-col path (R85, handled by the branch
+                // below) or single-section docs (no advance happens).
+                var trailingBodySectPr = body.GetFirstChild<SectionProperties>();
+                if (!inMultiColumn
+                    && currentSectionIdx == allSections.Count - 1
+                    && allSections.Count >= 2
+                    && ReferenceEquals(allSections[currentSectionIdx], trailingBodySectPr))
+                {
+                    var enteredCols = GetSectionColumnCount(allSections[currentSectionIdx]);
+                    var leftCols = GetSectionColumnCount(allSections[currentSectionIdx - 1]);
+                    if (enteredCols > 1 && enteredCols > leftCols)
+                    {
+                        var sc = allSections[currentSectionIdx].GetFirstChild<Columns>();
+                        var sep = sc?.Separator?.Value == true;
+                        var space = sc?.Space?.Value;
+                        var gap = int.TryParse(space, out var sp) && sp > 0
+                            ? (sp / 20.0).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
+                            : "36";
+                        sb.AppendLine($"<div style=\"column-count:{enteredCols};column-gap:{gap}pt"
+                            + (sep ? ";column-rule:1px solid #000" : "") + "\">");
+                        inMultiColumn = true;
+                    }
+                }
+            }
+
+            // BUG(content-before-multicol-break, R116): open the scoped pre-break
+            // multi-column div at the START of a section whose content precedes
+            // its multi-col continuous break. Emitted AFTER the section-advance
+            // PAGE_BREAK above so a section starting on a fresh page keeps the
+            // <div> on the new page (never split across the page boundary).
+            if (!inPreBreakMultiCol && !inMultiColumn
+                && preBreakColOpenAt.TryGetValue(ei, out var pbc))
+            {
+                sb.AppendLine($"<div style=\"column-count:{pbc.cols};column-gap:{pbc.gap}pt"
+                    + (pbc.sep ? ";column-rule:1px solid #000" : "") + "\">");
+                inPreBreakMultiCol = true;
             }
 
             // Emit invisible anchors for watch scroll targeting. #6: a
@@ -1822,16 +2887,46 @@ public partial class WordHandler
             // to the section it terminates.
             if (element is Paragraph sectPara && sectPara.ParagraphProperties?.GetFirstChild<SectionProperties>() is SectionProperties inlineSectPr)
             {
-                var nextCols = GetNextSectionColumnCount(elements, ei, bodyColCount);
-                if (nextCols > 1 && !inMultiColumn)
+                // A `continuous` section break's own w:cols defines the column
+                // layout for content FOLLOWING the break in the same page. The
+                // next-sectPr scan returns the body sectPr fallback (usually 1
+                // column), missing the change. Read this sectPr's own w:cols.
+                //
+                // R116 exception: when THIS break's multi-col section is the one
+                // whose CONTENT PRECEDED it (handled by the scoped pre-break div
+                // above), its own w:cols describes the content already wrapped,
+                // NOT the content that follows. Reading it here would re-open a
+                // multi-col div over the next (fewer-col) section. Fall through to
+                // the next-section scan so the following content gets its real
+                // column count.
+                var sectType = inlineSectPr.GetFirstChild<SectionType>()?.Val?.Value;
+                var nextCols = (sectType == SectionMarkValues.Continuous
+                                && !preBreakColCloseAfter.Contains(ei))
+                    ? GetSectionColumnCount(inlineSectPr)
+                    : GetNextSectionColumnCount(elements, ei, bodyColCount);
+                // BUG(content-before-multicol-break, R116): GetNextSectionColumnCount
+                // looks PAST this break to the next inline sectPr's w:cols. When the
+                // next section is a "pre-break" multi-col one (its content precedes
+                // its OWN closing break, e.g. an IEEE 2-col body that follows a
+                // nextPage title section), that scan returns the 2-col count and this
+                // branch would open a multi-col div HERE — on the wrong content, and
+                // set inMultiColumn=true so the scoped pre-break div (which actually
+                // wraps that section) is blocked from opening (its open guard is
+                // !inMultiColumn). The pre-break branch owns that section, so skip
+                // this inline open/close entirely when the section START immediately
+                // following this break (ei+1) is a pre-break key.
+                if (!preBreakColOpenAt.ContainsKey(ei + 1))
                 {
-                    sb.AppendLine($"<div style=\"column-count:{nextCols};column-gap:36pt\">");
-                    inMultiColumn = true;
-                }
-                else if (nextCols <= 1 && inMultiColumn)
-                {
-                    sb.AppendLine("</div>");
-                    inMultiColumn = false;
+                    if (nextCols > 1 && !inMultiColumn)
+                    {
+                        sb.AppendLine($"<div style=\"column-count:{nextCols};column-gap:36pt\">");
+                        inMultiColumn = true;
+                    }
+                    else if (nextCols <= 1 && inMultiColumn)
+                    {
+                        sb.AppendLine("</div>");
+                        inMultiColumn = false;
+                    }
                 }
             }
 
@@ -1899,6 +2994,18 @@ public partial class WordHandler
                     var picBulletUri = listStyle == "bullet" ? GetPicBulletDataUri(numId, ilvl) : null;
                     var tag = listStyle == "bullet" ? "ul" : "ol";
 
+                    // Re-arm per-instance startOverrides whenever the active num
+                    // changes (including the first list): the override fires on
+                    // the first DIRECT advance of its level under the new num,
+                    // even when a deeper item carried the level over. Mirrors the
+                    // text path (GetListPrefix), which arms on every CurrentNumId
+                    // change — both feed the same AdvanceOrderedCounter.
+                    // EnterOrderedNum keys on the SHARED state's active num, so a
+                    // list switch that happened inside a table cell (#512) is
+                    // seen here too — the body list after the cell list used to
+                    // continue the cell list's count (4, 5 instead of 1, 2).
+                    EnterOrderedNum(olState, numId);
+
                     // When numId changes, decide: nesting or new list
                     if (currentNumId != null && numId != currentNumId)
                     {
@@ -1922,15 +3029,15 @@ public partial class WordHandler
                             else
                             {
                                 CloseAllLists(sb, listStack, ref currentListType, ref pendingLiClose);
-                                olCountPerLevel.Clear();
-                                multiLevelCounters.Clear();
+                                olState.OlCountPerLevel.Clear();
+                                olState.MultiLevelCounters.Clear();
                             }
                         }
                         else if (listStack.Count == 0)
                         {
                             // Previous list was closed by non-list content — reset counters for new list
-                            olCountPerLevel.Clear();
-                            multiLevelCounters.Clear();
+                            olState.OlCountPerLevel.Clear();
+                            olState.MultiLevelCounters.Clear();
                             numIdLevelOffset.Clear();
                         }
                     }
@@ -1962,8 +3069,10 @@ public partial class WordHandler
                         pendingLiClose = false;
                     }
 
-                    // Get indentation from numbering level definition
-                    var (lvlLeft, lvlHanging) = GetListLevelIndentFull(numId, ilvl);
+                    // Get indentation from numbering level definition, then let
+                    // the paragraph's own <w:ind> override it (BUG-R105:
+                    // paragraph-direct indentation supersedes the level value).
+                    var (lvlLeft, lvlHanging) = ResolveListIndent(para, numId, ilvl);
                     var parentLeft = ilvl > 0 ? GetListLevelIndent(numId, ilvl - 1) : 0;
                     double indentPt;
                     if (isMultiLevel)
@@ -1990,40 +3099,30 @@ public partial class WordHandler
                     else if (tag == "ul")
                     {
                         listStyleParts += ";list-style-image:none"; // reset inherited picture bullet
-                        // Map Word bullet character to CSS list-style-type
-                        var bulletType = lvlText switch
-                        {
-                            "o" => "circle",
-                            "\u25E6" => "circle", // U+25E6 WHITE BULLET (Word outline level 1)
-                            "\uf0a7" or "▪" or "\u25AA" => "square",
-                            _ => "disc"
-                        };
+                        // Map Word bullet character to CSS list-style-type.
+                        // CONSISTENCY(bullet-glyph-map): shared with table-cell
+                        // path and GetCustomListStyleString; default disc.
+                        // Symbol-font bullets resolve to the custom glyph string
+                        // so an inline keyword doesn't override the ::marker.
+                        var bulletType = GetUlListStyleTypeCss(numId, ilvl, lvlText);
                         listStyleParts += $";list-style-type:{bulletType}";
+                        // CONSISTENCY(bullet-text-indent-reset): a bullet uses the
+                        // native ::marker (outside the content box), so it must NOT
+                        // carry a hanging text-indent. When a bullet list nests
+                        // under an ordered item, the parent <li>'s negative
+                        // text-indent (calc(-markerWidth - padding)) inherits into
+                        // this <ul> and pulls the first line left OVER the disc,
+                        // hiding the marker behind the text. Reset to 0 here so the
+                        // disc sits in the padding where Word draws it. Ordered
+                        // children re-establish their own hanging indent per item.
+                        listStyleParts += ";text-indent:0";
                     }
                     var indentStyle = $" style=\"{listStyleParts}\"";
 
-                    // Seed per-level counter. Three-way precedence:
-                    //   1. olCountPerLevel survives within the current <ol> stack.
-                    //   2. lvlOverride/startOverride on this num → restart from value.
-                    //   3. abstractNum-level running counter → continuation across
-                    //      sibling num instances on the same abstractNum (the
-                    //      `continue=true` path through the API; matches Word's
-                    //      default "list continues from previous list using the
-                    //      same template" behavior).
-                    //   4. Otherwise, abstractNum's level start (typically 1).
+                    // Counter seeding precedence (in-run → startOverride →
+                    // abstractNum continuation → level start) lives in
+                    // SeedOrderedStart, shared with the text walker.
                     var seedAbsId = GetAbstractNumId(numId);
-                    int SeedStart(int forIlvl)
-                    {
-                        if (olCountPerLevel.TryGetValue(forIlvl, out var prev) && prev > 0)
-                            return prev;
-                        var ovr = GetNumStartOverride(numId, forIlvl);
-                        if (ovr.HasValue) return ovr.Value - 1;
-                        if (seedAbsId.HasValue
-                            && absNumLevelCounters.TryGetValue(seedAbsId.Value, out var byIlvl)
-                            && byIlvl.TryGetValue(forIlvl, out var running) && running > 0)
-                            return running;
-                        return (GetStartValue(numId, forIlvl) ?? 1) - 1;
-                    }
 
                     while (listStack.Count < ilvl + 1)
                     {
@@ -2061,40 +3160,19 @@ public partial class WordHandler
                         listStack.Push(tag);
                     }
 
-                    // Track counters
+                    // Advance the ordered counter (increment level, reset
+                    // deeper levels, mirror to the abstractNum store) via the
+                    // shared state machine — identical to the text walker.
                     if (tag == "ol")
-                    {
-                        var seed = SeedStart(ilvl);
-                        olCountPerLevel[ilvl] = olCountPerLevel.GetValueOrDefault(ilvl, seed) + 1;
-                        multiLevelCounters[ilvl] = olCountPerLevel[ilvl];
-                        // Reset deeper level counters
-                        for (int lk = ilvl + 1; lk <= 8; lk++)
-                        {
-                            if (olCountPerLevel.ContainsKey(lk)) olCountPerLevel[lk] = 0;
-                            if (multiLevelCounters.ContainsKey(lk)) multiLevelCounters[lk] = 0;
-                        }
-                        // Mirror the running count into the per-abstractNum
-                        // store so a later sibling num on the same template
-                        // can pick it up (continuation). Reset the deeper
-                        // levels there too — Word resets all sub-levels when
-                        // a shallower level ticks.
-                        if (seedAbsId.HasValue)
-                        {
-                            if (!absNumLevelCounters.TryGetValue(seedAbsId.Value, out var byIlvl))
-                            {
-                                byIlvl = new Dictionary<int, int>();
-                                absNumLevelCounters[seedAbsId.Value] = byIlvl;
-                            }
-                            byIlvl[ilvl] = olCountPerLevel[ilvl];
-                            for (int lk = ilvl + 1; lk <= 8; lk++)
-                                if (byIlvl.ContainsKey(lk)) byIlvl[lk] = 0;
-                        }
-                    }
+                        AdvanceOrderedCounter(olState, numId, seedAbsId, ilvl);
 
                     currentListType = listStyle;
                     currentListLevel = ilvl;
                     prevOoxmlIlvl = ilvlOoxml;
                     currentNumId = numId;
+                    // Keep the shared state's active num in step so a table-cell
+                    // list after this body list sees the switch (EnterOrderedNum).
+                    olState.CurrentNumId = numId;
                     sb.Append("<li");
                     sb.Append($" data-path=\"/body/p[{wParaCount}]\"");
                     // Marker class wires up the ::marker rule emitted by
@@ -2135,14 +3213,7 @@ public partial class WordHandler
                     string? olMarkerSpan = null;
                     if (tag == "ol")
                     {
-                        var template = string.IsNullOrEmpty(lvlText) ? $"%{ilvl + 1}" : lvlText!;
-                        var marker = System.Text.RegularExpressions.Regex.Replace(template, @"%(\d)", m =>
-                        {
-                            var k = int.Parse(m.Groups[1].Value) - 1;
-                            var lvlFmt = GetNumberingFormat(numId, k);
-                            var counter = multiLevelCounters.GetValueOrDefault(k, 0);
-                            return OfficeCli.Core.WordNumFmtRenderer.Render(counter, lvlFmt);
-                        });
+                        var marker = RenderOrderedMarker(olState, numId, ilvl, lvlText);
                         var suff = GetLevelSuffix(numId, ilvl);
                         var jc = GetLevelJustification(numId, ilvl);
                         var markerWidth = hangingPt > 0 ? $"{hangingPt:0.#}pt" : "3em";
@@ -2230,7 +3301,10 @@ public partial class WordHandler
                     // Heading 1 etc. carry <w:b/> in their style → keep h1's
                     // browser-default bold.
                     var pStyleId = para.ParagraphProperties?.ParagraphStyleId?.Val?.Value;
-                    if (ResolveStyleBold(pStyleId) != true)
+                    // Only force normal when the style chain EXPLICITLY resolves to
+                    // non-bold (false). null = style not in doc → defer to browser
+                    // <hN> bold default instead of stomping it.
+                    if (ResolveStyleBold(pStyleId) == false)
                         hStyle = string.IsNullOrEmpty(hStyle) ? "font-weight:normal" : $"{hStyle};font-weight:normal";
                     if (!string.IsNullOrEmpty(hStyle))
                         sb.Append($" style=\"{hStyle}\"");
@@ -2247,21 +3321,20 @@ public partial class WordHandler
                     var hNumPr = IsNumberingSuppressed(para) ? null : ResolveNumPrFromStyle(para);
                     if (hNumPr is { } hn)
                     {
-                        headingCounters[hn.Ilvl] = headingCounters.GetValueOrDefault(hn.Ilvl, 0) + 1;
-                        // Reset deeper level counters whenever a shallower heading ticks.
-                        for (int lk = hn.Ilvl + 1; lk <= 8; lk++)
-                            if (headingCounters.ContainsKey(lk)) headingCounters[lk] = 0;
+                        // A style-numbered heading is an item of its list like
+                        // any other: advance the SHARED ordered-list state so a
+                        // later list paragraph on the same abstractNum sees the
+                        // level-0 count the headings reached ("3.9", not "1.9"),
+                        // exactly as the text walker already does.
+                        var hAbsId = GetAbstractNumId(hn.NumId);
+                        EnterOrderedNum(olState, hn.NumId);
+                        AdvanceOrderedCounter(olState, hn.NumId, hAbsId, hn.Ilvl);
+                        olState.CurrentNumId = hn.NumId;
 
                         var lvlText = GetLevelText(hn.NumId, hn.Ilvl);
                         if (!string.IsNullOrEmpty(lvlText))
                         {
-                            var numStr = System.Text.RegularExpressions.Regex.Replace(lvlText, @"%(\d)", m =>
-                            {
-                                var lk = int.Parse(m.Groups[1].Value) - 1;
-                                var lvlFmt = GetNumberingFormat(hn.NumId, lk);
-                                var counter = headingCounters.GetValueOrDefault(lk, 0);
-                                return OfficeCli.Core.WordNumFmtRenderer.Render(counter, lvlFmt);
-                            });
+                            var numStr = RenderOrderedMarker(olState, hn.NumId, hn.Ilvl, lvlText);
                             // Skip the auto-num span when the paragraph text
                             // already begins with the computed number, so a
                             // user-typed "1. Overview" does not render as
@@ -2306,12 +3379,22 @@ public partial class WordHandler
                         continue;
                     }
 
-                    sb.Append("<p");
+                    // Block-level drawings (anchored textboxes / charts / shapes)
+                    // emit float:left <div>s. A <div> inside <p> is invalid HTML
+                    // and browsers auto-close the <p> before the <div>, breaking
+                    // float layout. Promote to <div> when the paragraph contains
+                    // any block-level drawing. CONSISTENCY: mirrors RenderParagraphHtml.
+                    var pTag = HasBlockLevelDrawing(para) ? "div" : "p";
+                    sb.Append("<").Append(pTag);
                     sb.Append($" data-path=\"/body/p[{wParaCount}]\"");
-                    // Add CSS class for TOC paragraphs (suppress hyperlink styling, enable dot leaders)
+                    // Add CSS class for TOC paragraphs (suppress hyperlink styling, enable dot leaders).
+                    // Match by resolved style NAME too, not just styleId prefix: WPS / localized
+                    // Word emit numeric styleIds (e.g. "28") whose display name is "toc 1", so a
+                    // styleId-only test silently misses their TOC entries and leaks the Hyperlink
+                    // character-style color. See IsTocParagraphStyle in HtmlPreview.Text.cs.
                     var paraStyleId = para.ParagraphProperties?.ParagraphStyleId?.Val?.Value;
                     var classNames = new List<string>();
-                    if (paraStyleId != null && paraStyleId.StartsWith("TOC", StringComparison.OrdinalIgnoreCase))
+                    if (IsTocParagraphStyle(paraStyleId, GetStyleName(para)))
                         classNames.Add("toc");
                     // CONSISTENCY(run-special-content): body-path render must
                     // also flag has-ptab so the paragraph becomes a flex
@@ -2323,9 +3406,20 @@ public partial class WordHandler
                         classNames.Add("has-ptab");
                     if (ParagraphHasLeaderTab(para))
                         classNames.Add("has-leader-tab");
+                    else if (ParagraphHasAlignedTab(para))
+                        classNames.Add("has-aligned-tab");
                     if (classNames.Count > 0)
                         sb.Append($" class=\"{string.Join(" ", classNames)}\"");
                     var pStyle = GetParagraphInlineCss(para);
+                    // A body paragraph that anchors a wrapNone shape positioned
+                    // relative to the column/paragraph (see
+                    // ComputeParagraphAnchorAbsoluteCss) is the position:relative
+                    // containing block for those absolutely positioned shapes —
+                    // mirrors BuildParagraphOpenTag (header/footer path) and the
+                    // table-cell <td> path. Without it the shapes resolve against
+                    // the .page box and lose their per-shape posOffset.
+                    if (ParagraphAnchorsSubParagraphShape(para))
+                        pStyle = string.IsNullOrEmpty(pStyle) ? "position:relative" : pStyle + ";position:relative";
                     if (!string.IsNullOrEmpty(pStyle))
                         sb.Append($" style=\"{pStyle}\"");
                     sb.Append(">");
@@ -2337,8 +3431,8 @@ public partial class WordHandler
                     var lenBefore = sb.Length;
                     RenderParagraphContentHtml(sb, para);
                     if (sb.Length == lenBefore) sb.Append("&nbsp;");
-                    sb.AppendLine("</p>");
-                    AppendW14ReflectionBlock(sb, para, "p", pStyle);
+                    sb.Append("</").Append(pTag).AppendLine(">");
+                    AppendW14ReflectionBlock(sb, para, pTag, pStyle);
                 }
             }
             else if (element.LocalName == "oMathPara" || element is M.Paragraph)
@@ -2350,7 +3444,10 @@ public partial class WordHandler
             else if (element is Table table)
             {
                 CloseAllLists(sb, listStack, ref currentListType, ref pendingLiClose);
-                RenderTableHtml(sb, table, dataPath: $"/body/table[{wTableCount}]");
+                // Thread the body walk's ordered-list counter so a table cell's
+                // <ol> continues document-flow numbering (Word advances the
+                // counter through table paragraphs too). (CONSISTENCY(list-marker))
+                RenderTableHtmlPaged(sb, table, dataPath: $"/body/table[{wTableCount}]", olState: olState);
             }
             else if (element is AltChunk altChunk)
             {
@@ -2363,6 +3460,7 @@ public partial class WordHandler
         if (pendingBlockClose > 0) sb.Append($"<span class=\"we\" data-block=\"{pendingBlockClose}\" style=\"display:none\"></span>");
         if (inList) sb.Append($"<span class=\"we\" data-block=\"{wBlockCount}\" style=\"display:none\"></span>");
         if (inMultiColumn) sb.AppendLine("</div>");
+        if (inPreBreakMultiCol) sb.AppendLine("</div>"); // R116: section ran to doc end
         if (dropCapWrapRemaining > 0) sb.Append("</div>");
         CloseAllLists(sb, listStack, ref currentListType, ref pendingLiClose);
     }
@@ -2387,8 +3485,23 @@ public partial class WordHandler
     /// #3: per-section header/footer bundle. Missing types fall back to
     /// the default variant at lookup time; missing default returns null
     /// so the legacy fallback can kick in.
+    /// <paramref name="EvenExplicit"/> records that an even-type
+    /// header/footer reference exists for this section even when its
+    /// content is empty (so <see cref="Even"/> stays null). An explicitly
+    /// referenced-but-empty even header means Word renders a BLANK even
+    /// page — it must NOT inherit the odd/default content.
     /// </summary>
-    private record HeaderFooterBundle(string? First, string? Default, string? Even);
+    private record HeaderFooterBundle(
+        string? First, string? Default, string? Even, bool EvenExplicit = false);
+
+    /// <summary>Per-variant PAGE / NUMPAGES presence flags, mirroring the three
+    /// HTML slots in <see cref="HeaderFooterBundle"/>. A slot is set only when
+    /// the corresponding source part actually defines that field, so the
+    /// digit-rewrite is gated and never clobbers literal numbers.</summary>
+    private record HeaderFooterFieldBundle(
+        (bool page, bool numPages) First,
+        (bool page, bool numPages) Default,
+        (bool page, bool numPages) Even);
 
     /// <summary>
     /// #3: walk each section's HeaderReference or FooterReference elements,
@@ -2396,14 +3509,19 @@ public partial class WordHandler
     /// type. Returns a dict keyed by section index.
     /// </summary>
     private Dictionary<int, HeaderFooterBundle> BuildSectionHfBundles(
-        List<SectionProperties> sections, bool isHeader)
+        List<SectionProperties> sections, bool isHeader,
+        out Dictionary<int, HeaderFooterFieldBundle> fieldFlags)
     {
         var result = new Dictionary<int, HeaderFooterBundle>();
+        fieldFlags = new Dictionary<int, HeaderFooterFieldBundle>();
+        var noField = (false, false);
         var mainPart = _doc.MainDocumentPart;
         if (mainPart == null) return result;
         for (int i = 0; i < sections.Count; i++)
         {
             string? first = null, def = null, even = null;
+            bool evenExplicit = false;
+            (bool, bool) firstF = noField, defF = noField, evenF = noField;
             var refs = isHeader
                 ? sections[i].Elements<HeaderReference>().Cast<OpenXmlElement>()
                 : sections[i].Elements<FooterReference>().Cast<OpenXmlElement>();
@@ -2412,44 +3530,119 @@ public partial class WordHandler
                 var rId = @ref.GetAttributes().FirstOrDefault(a => a.LocalName == "id").Value;
                 var typeAttr = @ref.GetAttributes().FirstOrDefault(a => a.LocalName == "type").Value;
                 if (string.IsNullOrEmpty(rId)) continue;
+                // BUG-evenheader: an even-type reference that resolves to a
+                // real part marks the section as explicitly defining its even
+                // header/footer EVEN when the part is empty (no content →
+                // html stays null below). Word renders a blank even page in
+                // that case; the explicit flag suppresses odd/default bleed.
+                if (typeAttr == "even")
+                {
+                    try
+                    {
+                        if (isHeader && mainPart.GetPartById(rId) is HeaderPart ehp && ehp.Header != null)
+                            evenExplicit = true;
+                        else if (!isHeader && mainPart.GetPartById(rId) is FooterPart efp && efp.Footer != null)
+                            evenExplicit = true;
+                    }
+                    catch { /* part missing; not explicit */ }
+                }
                 string? html = null;
+                (bool, bool) flags = noField;
                 try
                 {
                     if (isHeader && mainPart.GetPartById(rId) is HeaderPart hp && hp.Header != null
                         && HeaderFooterHasContent(hp.Header))
                     {
                         var sb = new StringBuilder();
-                        sb.Append("<div class=\"doc-header\">");
                         var savedHost = _ctx.ImageHostPart;
                         _ctx.ImageHostPart = hp;
-                        RenderHeaderFooterBody(sb, hp.Header);
+                        // Watermark lifted out of .doc-header so it centers on
+                        // the whole page (see RenderHeaderFooterHtml).
+                        var bodySb = new StringBuilder();
+                        var watermarkSb = new StringBuilder();
+                        RenderHeaderFooterBody(bodySb, hp.Header, watermarkSb);
                         _ctx.ImageHostPart = savedHost;
+                        sb.Append(watermarkSb);
+                        sb.Append("<div class=\"doc-header\">");
+                        sb.Append(bodySb);
                         sb.Append("</div>");
                         html = sb.ToString();
+                        flags = HeaderFooterFieldFlags(hp.Header);
                     }
                     else if (!isHeader && mainPart.GetPartById(rId) is FooterPart fp && fp.Footer != null
                         && HeaderFooterHasContent(fp.Footer))
                     {
                         var sb = new StringBuilder();
-                        sb.Append("<div class=\"doc-footer\">");
                         var savedHost = _ctx.ImageHostPart;
                         _ctx.ImageHostPart = fp;
-                        RenderHeaderFooterBody(sb, fp.Footer);
+                        var bodySb = new StringBuilder();
+                        var watermarkSb = new StringBuilder();
+                        RenderHeaderFooterBody(bodySb, fp.Footer, watermarkSb);
                         _ctx.ImageHostPart = savedHost;
+                        sb.Append(watermarkSb);
+                        sb.Append("<div class=\"doc-footer\">");
+                        sb.Append(bodySb);
                         sb.Append("</div>");
                         html = sb.ToString();
+                        flags = HeaderFooterFieldFlags(fp.Footer);
                     }
                 }
                 catch { /* part missing; skip */ }
                 if (html == null) continue;
                 switch (typeAttr)
                 {
-                    case "first": first = html; break;
-                    case "even":  even = html; break;
-                    default:      def = html; break;
+                    case "first": first = html; firstF = flags; break;
+                    case "even":  even = html; evenF = flags; break;
+                    default:      def = html; defF = flags; break;
                 }
             }
-            result[i] = new HeaderFooterBundle(first, def, even);
+            result[i] = new HeaderFooterBundle(first, def, even, evenExplicit);
+            fieldFlags[i] = new HeaderFooterFieldBundle(firstF, defF, evenF);
+        }
+        // ECMA-376 §17.10.1: a section that does not define its own
+        // header/footer reference of a given type inherits. In practice
+        // (and in Word's rendering) a doc with refs on only one section
+        // applies them to all sections — propagate forward, then backward,
+        // so sections lacking own refs pick up whatever the document
+        // actually defines instead of falling through to fallbackHtml.
+        for (int i = 1; i < sections.Count; i++)
+        {
+            var prev = result[i - 1];
+            var cur = result[i];
+            // Inherit the field flags alongside the HTML they describe: when a
+            // slot's HTML is inherited from a neighbour, its PAGE/NUMPAGES flags
+            // must come from the same neighbour, not stay at this section's
+            // (empty) default.
+            var prevF = fieldFlags[i - 1];
+            var curF = fieldFlags[i];
+            result[i] = new HeaderFooterBundle(
+                cur.First ?? prev.First,
+                cur.Default ?? prev.Default,
+                cur.Even ?? prev.Even,
+                // A section with no even definition of its own (neither content
+                // nor an explicit empty reference) inherits the neighbour's
+                // explicit-even flag along with its Even html.
+                cur.EvenExplicit || (cur.Even == null && prev.EvenExplicit));
+            fieldFlags[i] = new HeaderFooterFieldBundle(
+                cur.First != null ? curF.First : prevF.First,
+                cur.Default != null ? curF.Default : prevF.Default,
+                cur.Even != null ? curF.Even : prevF.Even);
+        }
+        for (int i = sections.Count - 2; i >= 0; i--)
+        {
+            var next = result[i + 1];
+            var cur = result[i];
+            var nextF = fieldFlags[i + 1];
+            var curF = fieldFlags[i];
+            result[i] = new HeaderFooterBundle(
+                cur.First ?? next.First,
+                cur.Default ?? next.Default,
+                cur.Even ?? next.Even,
+                cur.EvenExplicit || (cur.Even == null && next.EvenExplicit));
+            fieldFlags[i] = new HeaderFooterFieldBundle(
+                cur.First != null ? curF.First : nextF.First,
+                cur.Default != null ? curF.Default : nextF.Default,
+                cur.Even != null ? curF.Even : nextF.Even);
         }
         return result;
     }
@@ -2475,9 +3668,65 @@ public partial class WordHandler
         // would show the wrong content.
         if (isFirstPageOfSection && sectHasTitlePg)
             return bundle.First ?? string.Empty;
-        if (evenAndOddGlobal && pageIsEven && bundle.Even != null)
-            return bundle.Even;
+        // BUG-R101: titlePg OFF (or absent). Per ECMA-376 §17.10.6, the
+        // "first" variant is used ONLY when titlePg is set; with titlePg off
+        // the first page uses the DEFAULT header/footer (or nothing when no
+        // default is defined). Resolve to bundle.Default ?? "" here — never to
+        // fallbackHtml, which is the first content-bearing part in arbitrary
+        // part order and may be the "first" variant (e.g. a DRAFT watermark
+        // header referenced only as type="first"). Letting it leak put the
+        // first-page header on page 1 even though titlePg was off.
+        if (isFirstPageOfSection)
+            return bundle.Default ?? string.Empty;
+        if (evenAndOddGlobal && pageIsEven)
+        {
+            if (bundle.Even != null) return bundle.Even;
+            // Even header/footer explicitly referenced but empty → Word
+            // renders a BLANK even page. Do NOT fall through to Default,
+            // which would bleed the odd-page content onto even pages.
+            if (bundle.EvenExplicit) return string.Empty;
+        }
         return bundle.Default ?? fallbackHtml;
+    }
+
+    /// <summary>PAGE/NUMPAGES flags for the variant that
+    /// <see cref="PickHeaderFooter"/> would return on the same page — used to
+    /// gate the digit-rewrite to parts that truly carry the field.
+    /// <paramref name="fallbackFlags"/> applies when the section has no bundle
+    /// (mirroring the fallbackHtml return).</summary>
+    private static (bool page, bool numPages) PickHeaderFooterFlags(
+        Dictionary<int, HeaderFooterBundle> htmlBundles,
+        Dictionary<int, HeaderFooterFieldBundle> flagBundles,
+        List<SectionProperties> sections,
+        int sectionIdx,
+        bool isFirstPageOfSection,
+        bool pageIsEven,
+        bool evenAndOddGlobal,
+        (bool page, bool numPages) fallbackFlags)
+    {
+        if (!flagBundles.TryGetValue(sectionIdx, out var flags)
+            || !htmlBundles.TryGetValue(sectionIdx, out var html))
+            return fallbackFlags;
+        var sectHasTitlePg = sectionIdx >= 0 && sectionIdx < sections.Count
+            && sections[sectionIdx].GetFirstChild<TitlePage>() != null;
+        if (isFirstPageOfSection && sectHasTitlePg)
+            return flags.First;
+        // BUG-R101 mirror: titlePg off → first page uses Default (or none).
+        // Match PickHeaderFooter's "return bundle.Default ?? string.Empty":
+        // no fallback-part leak. When Default html is absent the empty string
+        // carries no field, so flags are (false, false).
+        if (isFirstPageOfSection)
+            return html.Default != null ? flags.Default : (false, false);
+        if (evenAndOddGlobal && pageIsEven)
+        {
+            if (html.Even != null) return flags.Even;
+            // Explicit-but-empty even page renders blank (see PickHeaderFooter)
+            // → no field carrier, mirror the empty-string return with no flags.
+            if (html.EvenExplicit) return (false, false);
+        }
+        // bundle.Default ?? fallbackHtml — when Default html is absent the
+        // fallback HTML is used, so the fallback's flags apply too.
+        return html.Default != null ? flags.Default : fallbackFlags;
     }
 
     /// <summary>
@@ -2522,13 +3771,19 @@ public partial class WordHandler
             var part = _doc.MainDocumentPart?.GetPartById(rId)
                        as AlternativeFormatImportPart;
             if (part == null) return;
-            using var stream = part.GetStream();
-            using var reader = new StreamReader(stream);
-            var content = reader.ReadToEnd();
             var contentType = (part.ContentType ?? "").ToLowerInvariant();
             // Strip media-type parameters (e.g. "text/html; charset=utf-8")
             // before comparison: Pandoc/non-Word authors commonly emit them.
             var mediaType = contentType.Split(';', 2)[0].Trim();
+            // An altChunk stores the source bytes verbatim, so the payload is
+            // whatever the authoring tool wrote — windows-1252 and friends are
+            // routine, which is why the content type carries a charset at all.
+            // Decoding everything as UTF-8 turned `café` and em-dashes into
+            // U+FFFD in the preview; honour the declaration (and any BOM or
+            // <meta charset> inside the payload) instead.
+            using var stream = part.GetStream();
+            var content = OfficeCli.Core.CharsetDecoder.Decode(
+                stream, OfficeCli.Core.CharsetDecoder.ParseCharset(contentType));
 
             if (mediaType is "text/html" or "application/xhtml+xml"
                 || mediaType.EndsWith("+xml") && mediaType.Contains("xhtml"))
@@ -2559,7 +3814,7 @@ public partial class WordHandler
                 // RTF etc.: strip control words and braces, emit as plain-text block.
                 var plain = Regex.Replace(content, @"\\[a-zA-Z]+-?\d*\s?|[{}]", " ");
                 plain = Regex.Replace(plain, @"\s+", " ").Trim();
-                if (plain.Length > 1000) plain = plain[..1000] + "…";
+                plain = OfficeCli.Core.DisplayText.Truncate(plain, 1000);
                 sb.AppendLine(
                     $"<div class=\"alt-chunk-fallback\" " +
                     $"style=\"border:1px dashed #bbb;padding:4px;font-style:italic;color:#555\">" +
@@ -2619,4 +3874,29 @@ public partial class WordHandler
     }
 
     private int GetListLevelIndent(int numId, int ilvl) => GetListLevelIndentFull(numId, ilvl).left;
+
+    /// <summary>BUG-R105: a list paragraph's own &lt;w:ind&gt; OVERRIDES the
+    /// numbering-level indentation (ECMA-376 §17.3.1.12 — paragraph-direct
+    /// indentation supersedes the value inherited from the referenced
+    /// &lt;w:lvl&gt;&lt;w:pPr&gt;&lt;w:ind&gt;). Override is per-attribute: a
+    /// paragraph that specifies only w:left keeps the level's hanging, etc.
+    /// Returns (left, hanging) in twips, starting from the numbering-level
+    /// values and replacing each slot the paragraph defines.</summary>
+    private (int left, int hanging) ResolveListIndent(
+        Paragraph para, int numId, int ilvl)
+    {
+        var (left, hanging) = GetListLevelIndentFull(numId, ilvl);
+        var ind = para.ParagraphProperties?.Indentation;
+        if (ind == null) return (left, hanging);
+        if (ind.Left?.Value is string ls && int.TryParse(ls, out var lt))
+            left = lt;
+        // hanging and firstLine are mutually exclusive in OOXML. A direct
+        // w:hanging replaces the level hanging; a direct w:firstLine clears
+        // any hanging (first-line indent is the negative-hanging counterpart).
+        if (ind.Hanging?.Value is string hs && int.TryParse(hs, out var ht))
+            hanging = ht;
+        else if (ind.FirstLine?.Value is string fs && int.TryParse(fs, out _))
+            hanging = 0;
+        return (left, hanging);
+    }
 }

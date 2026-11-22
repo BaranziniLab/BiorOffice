@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using DocumentFormat.OpenXml;
@@ -52,9 +52,21 @@ public partial class WordHandler
                                 @"opacity=""[^""]*""", $@"opacity=""{value}""");
                             break;
                         case "rotation":
+                        {
+                            // Normalize into 0-360 (schema: -45 → 315) and
+                            // reject non-numeric input; mirrors AddWatermark.
+                            if (!double.TryParse(value,
+                                    System.Globalization.NumberStyles.Float,
+                                    System.Globalization.CultureInfo.InvariantCulture, out var wmSetRot))
+                                throw new ArgumentException(
+                                    $"Invalid 'rotation' value: '{value}'. Expected a number in degrees (e.g. 315 or -45).");
+                            wmSetRot %= 360;
+                            if (wmSetRot < 0) wmSetRot += 360;
+                            var wmSetRotStr = wmSetRot.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
                             xml = System.Text.RegularExpressions.Regex.Replace(xml,
-                                @"rotation\s*:\s*-?\d+(?:\.\d+)?", $@"rotation:{value}");
+                                @"rotation\s*:\s*-?\d+(?:\.\d+)?", $@"rotation:{wmSetRotStr}");
                             break;
+                        }
                         case "size":
                             // BUG-R36-B3: font-size on the v:textpath. Accept bare or pt-suffixed.
                             var sz = value.EndsWith("pt", StringComparison.OrdinalIgnoreCase) ? value : value + "pt";
@@ -129,9 +141,9 @@ public partial class WordHandler
         // CONSISTENCY(chart-position-set): same vocabulary as Excel and
         // PPTX. x/y are silently dropped (flagged as unsupported) since
         // inline mode has no absolute position.
-        if (!isSeriesPath && chartInfo.Inline != null)
+        if (!isSeriesPath && chartInfo.Container != null)
         {
-            ApplyWordChartPositionSet(chartInfo.Inline, chartProps, unsupported);
+            ApplyWordChartPositionSet(chartInfo, chartProps, unsupported);
             // Drop ALL position keys (x/y/width/height) from chartProps
             // after handling — unsupported ones were already reported by
             // ApplyWordChartPositionSet. Forwarding them to ChartHelper
@@ -154,7 +166,10 @@ public partial class WordHandler
         }
         else
         {
+            // #452: keep an embedded chart workbook in step with the data.
+            var embeddedData = Core.ChartEmbeddedDataSync.Capture(chartInfo.StandardPart!);
             unsupported.AddRange(Core.ChartHelper.SetChartProperties(chartInfo.StandardPart!, chartProps));
+            Core.ChartEmbeddedDataSync.Restore(chartInfo.StandardPart!, embeddedData);
         }
         SaveDoc();
         return unsupported;
@@ -371,6 +386,7 @@ public partial class WordHandler
                 // accept the same set or `--prop code=...` becomes silent
                 // unsupported here while it succeeds on Add.
                 case "instruction" or "instr" or "code":
+                    OfficeCli.Core.ParseHelpers.ValidateXmlText(value, "instr");
                     field.InstrCode.Text = value.StartsWith(" ") ? value : $" {value} ";
                     // Auto-mark dirty when instruction changes
                     var beginCharI = field.BeginRun.GetFirstChild<FieldChar>();
@@ -591,7 +607,45 @@ public partial class WordHandler
         var markRPr = pProps.ParagraphMarkRunProperties ?? pProps.AppendChild(new ParagraphMarkRunProperties());
         foreach (var (key, value) in properties)
         {
+            // foreach iterates the base Dictionary enumerator, which bypasses the
+            // TrackingPropertyDictionary override — register each iterated key so
+            // genuinely-consumed props aren't reported as false unsupported_property.
+            properties.ContainsKey(key);
             if (key.Equals("text", StringComparison.OrdinalIgnoreCase)) continue;
+            // BUG-DUMP-R42-1: `referenceStyle` is consumed at note-creation time
+            // (AddFootnote/AddEndnote stamps it as the ref-mark run's <w:rStyle>).
+            // It is not a paragraph/run format key, so skip it here rather than
+            // reporting it as unsupported.
+            if (key.Equals("referenceStyle", StringComparison.OrdinalIgnoreCase)) continue;
+            // referenceRPr / referenceMarkRPr are consumed at note-creation time
+            // (AddFootnote/AddEndnote rebuild the reference runs from them).
+            if (key.Equals("referenceRPr", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("referenceMarkRPr", StringComparison.OrdinalIgnoreCase)) continue;
+            // referenceCustomMark / referenceCustomMarkFollows are likewise
+            // consumed at note-creation time (AddFootnote/AddEndnote stamp the
+            // body ref run's w:customMarkFollows + sibling <w:t> glyph). The dump
+            // forwards both on every custom-mark note, so without this skip a
+            // round-trip falsely reports them as unsupported_property.
+            if (key.Equals("referenceCustomMark", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("referenceCustomMarkFollows", StringComparison.OrdinalIgnoreCase)) continue;
+            // Explicit paragraph-mark-only formatting (the dotted markRPr.* form
+            // the dump forwards from the note's first paragraph) writes ONLY to
+            // the ¶ mark, never to the content runs — mirrors ApplyCommentFormatKeys.
+            if (key.StartsWith("markRPr.", StringComparison.OrdinalIgnoreCase))
+            {
+                ApplyRunFormatting(markRPr, key.Substring("markRPr.".Length), value);
+                continue;
+            }
+            // BUG-DUMP: an explicit empty `style` means the source note paragraph
+            // had no pStyle. Strip AddFootnote/AddEndnote's hard-coded
+            // FootnoteText/EndnoteText default so the note inherits the document
+            // default paragraph style (and its spacing) like the source did.
+            if (key.Equals("style", StringComparison.OrdinalIgnoreCase)
+                && string.IsNullOrEmpty(value))
+            {
+                pProps.RemoveAllChildren<ParagraphStyleId>();
+                continue;
+            }
             if (ApplyParagraphLevelProperty(pProps, key, value)) continue;
             bool runApplied = false;
             foreach (var run in contentRuns)
@@ -626,11 +680,39 @@ public partial class WordHandler
         if (firstPara == null) return;
         var pProps = firstPara.ParagraphProperties ?? firstPara.PrependChild(new ParagraphProperties());
         var contentRuns = comment.Descendants<Run>().ToList();
+        // BUG-DUMP-R45-3: snapshot whether the SOURCE comment paragraph already
+        // carried a paragraph-mark rPr BEFORE we lazily create one below. The
+        // dump emitter rides the comment body's first-run rPr (italic/bold/…) on
+        // `add comment`; without this guard the bare run keys below were mirrored
+        // onto the ¶ mark unconditionally — hoisting run-level direct formatting
+        // into the comment paragraph-mark rPr (reb gained <w:pPr><w:rPr><w:i/>>
+        // the source never had). Mirrors SetElementParagraph's markRPrPreExisted
+        // precedent: bare run keys only touch markRPr when the source already had
+        // one, or there are no content runs to carry the formatting. Genuine mark
+        // rPr round-trips through the explicit `markRPr.*` dotted keys below.
+        bool markRPrPreExisted = pProps.ParagraphMarkRunProperties != null;
         var markRPr = pProps.ParagraphMarkRunProperties ?? pProps.AppendChild(new ParagraphMarkRunProperties());
         foreach (var (key, value) in properties)
         {
+            // Register each iterated key with the tracking comparer (foreach uses
+            // the base Dictionary enumerator, bypassing the tracking override).
+            properties.ContainsKey(key);
             var lk = key.ToLowerInvariant();
-            if (lk == "text" || lk == "author" || lk == "initials" || lk == "date") continue;
+            // done/resolved (w15:done) + parentId (w15:paraIdParent) are handled
+            // by SetElementComment / AddComment against commentsExtended.xml, not
+            // here — skip so they aren't mis-flagged as unsupported comment props.
+            if (lk == "text" || lk == "author" || lk == "initials" || lk == "date"
+                || lk == "done" || lk == "resolved" || lk == "parentid") continue;
+            // BUG-DUMP-R45-3: explicit paragraph-mark-only formatting (the dotted
+            // `markRPr.*` form Navigation emits when the source comment paragraph
+            // genuinely carries a <w:pPr><w:rPr>). Writes ONLY to the ¶ mark,
+            // never to the content runs — mirrors the body paragraph markRPr.*
+            // case in SetElementParagraph.
+            if (lk.StartsWith("markrpr.", StringComparison.OrdinalIgnoreCase))
+            {
+                ApplyRunFormatting(markRPr, key.Substring("markRPr.".Length), value);
+                continue;
+            }
             // R21-WB-1c: direction is the canonical key for comment paragraph
             // bidi. Use explicit-override semantics so direction=ltr leaves a
             // readable <w:bidi w:val="0"/> marker (mirrors legacy rtl=false
@@ -656,7 +738,14 @@ public partial class WordHandler
             }
             if (runApplied)
             {
-                ApplyRunFormatting(markRPr, key, value);
+                // BUG-DUMP-R45-3: keep run-level direct formatting on the RUN.
+                // Only mirror onto the ¶ mark when the source paragraph already
+                // had a mark rPr (preserve existing-document semantics) or when
+                // there are no content runs (the lone ¶ glyph is the only place
+                // the formatting can live). Otherwise the bare run keys would
+                // fabricate a mark rPr the source comment never carried.
+                if (markRPrPreExisted || contentRuns.Count == 0)
+                    ApplyRunFormatting(markRPr, key, value);
                 continue;
             }
             unsupported.Add(key);
@@ -721,8 +810,13 @@ public partial class WordHandler
         var unsupported = new List<string>();
         var secIdxStr = secSetMatch.Groups[1].Success ? secSetMatch.Groups[1].Value
             : (secSetMatch.Groups[2].Success ? secSetMatch.Groups[2].Value : "1");
-        var secIdx = int.Parse(secIdxStr);
         var sectionProps = FindSectionProperties();
+        // /section[last()] resolves to the final section (mirrors p[last()]).
+        // On an empty doc (no sectPr yet) last() falls through to 1 so the
+        // auto-create-section-1 branch below still fires.
+        var secIdx = secIdxStr.Equals("last()", StringComparison.OrdinalIgnoreCase)
+            ? (sectionProps.Count >= 1 ? sectionProps.Count : 1)
+            : int.Parse(secIdxStr);
 
         // If no section properties exist and requesting section 1, create one
         if (sectionProps.Count == 0 && secIdx == 1)
@@ -762,7 +856,12 @@ public partial class WordHandler
                 // CONSISTENCY(section-type-alias).
                 case "type":
                 case "break":
-                    var st = sectPr.GetFirstChild<SectionType>() ?? sectPr.PrependChild(new SectionType());
+                    var st = sectPr.GetFirstChild<SectionType>();
+                    if (st == null)
+                    {
+                        st = new SectionType();
+                        InsertSectPrChildInOrder(sectPr, st); // w:type ranks after footnotePr/endnotePr
+                    }
                     st.Val = value.ToLowerInvariant() switch
                     {
                         "nextpage" or "next" or "newpage" or "page" => SectionMarkValues.NextPage,
@@ -835,8 +934,8 @@ public partial class WordHandler
                     // Equal-width columns: "3" or "3,720" (count,space in twips)
                     var eqCols = EnsureColumns(sectPr);
                     var colParts = value.Split(',');
-                    if (!short.TryParse(colParts[0], out var colCount) || colCount < 1)
-                        throw new ArgumentException($"Invalid 'columns' value: '{value}'. Expected a positive integer (>= 1), optionally followed by ',space' (e.g. '3' or '3,720').");
+                    if (!short.TryParse(colParts[0], out var colCount) || colCount < 1 || colCount > 45)
+                        throw new ArgumentException($"Invalid 'cols' value: '{value}'. cols must be between 1 and 45 (OOXML CT_Columns/@num MaxInclusive=45), optionally followed by ',space' (e.g. '3' or '3,720').");
                     eqCols.ColumnCount = (Int16Value)colCount;
                     eqCols.EqualWidth = true;
                     if (colParts.Length > 1)
@@ -1020,9 +1119,12 @@ public partial class WordHandler
                     // TrySetSectionLayout — countBy can be set without
                     // touching restart mode. Auto-create LineNumberType with
                     // restart=continuous when it doesn't exist yet.
-                    if (!int.TryParse(value, out var ncb) || ncb < 1)
+                    // BUGFIX (NumericBoundaryScanTests): CountBy is an Int16; a
+                    // value above 32767 silently overflowed the (short) cast to a
+                    // negative number → schema-invalid w:countBy. Bound the range.
+                    if (!int.TryParse(value, out var ncb) || ncb < 1 || ncb > 32767)
                         throw new ArgumentException(
-                            $"Invalid lineNumberCountBy value: '{value}'. Must be a positive integer.");
+                            $"Invalid lineNumberCountBy value: '{value}'. Must be a positive integer (1-32767).");
                     var lnNum = sectPr.GetFirstChild<LineNumberType>();
                     if (lnNum == null)
                     {
@@ -1107,6 +1209,19 @@ public partial class WordHandler
                     // set section-level footnote/endnote numbering. Shared helper
                     // keeps the body / and per-section paths identical.
                     TrySetFootnoteEndnoteNumProps(sectPr, key, value);
+                    break;
+                }
+                case "pgborders" or "pageborders":
+                case var pgK when pgK.StartsWith("pgborders.", StringComparison.OrdinalIgnoreCase)
+                              || pgK.StartsWith("pageborders.", StringComparison.OrdinalIgnoreCase):
+                {
+                    // CONSISTENCY(add-set-symmetry): pgBorders is implemented in
+                    // TrySetSectionLayout (used by /-path Add); the /section[N]
+                    // and /body/sectPr Set paths must accept the same vocabulary.
+                    // Normalize pageborders→pgborders alias before delegating.
+                    var keyLc = key.ToLowerInvariant().Replace("pageborders", "pgborders");
+                    if (!TrySetSectionLayout(keyLc, value))
+                        unsupported.Add(key);
                     break;
                 }
                 default:
@@ -1574,7 +1689,7 @@ public partial class WordHandler
                 // lives in rPr/<w:rtl/>. Mirrors AddStyle's character branch.
                 if (style.Type?.Value == StyleValues.Character)
                 {
-                    var rpr = style.StyleRunProperties ?? style.AppendChild(new StyleRunProperties());
+                    var rpr = EnsureStyleRunProperties(style);
                     rpr.RemoveAllChildren<RightToLeftText>();
                     InsertRunPropInSchemaOrder(rpr, styleRtl
                         ? new RightToLeftText()
@@ -1621,11 +1736,24 @@ public partial class WordHandler
                 continue;
             }
 
+            // CONSISTENCY(style-snaptogrid-pPr): see AddStyle (BUG-DUMP-STYLE-SNAPGRID).
+            // snapToGrid is dual-valid (CT_PPr + CT_RPr); for a paragraph/table
+            // style it disables grid-snapping for the whole paragraph and must
+            // land in pPr. ApplyRunFormatting below would mis-route it to rPr, so
+            // intercept it here first. Character styles fall through to rPr.
+            if (string.Equals(key, "snapToGrid", StringComparison.OrdinalIgnoreCase)
+                && (style.Type?.Value == StyleValues.Paragraph || style.Type?.Value == StyleValues.Table))
+            {
+                var pPrSnap = style.StyleParagraphProperties ?? EnsureStyleParagraphProperties(style);
+                pPrSnap.SnapToGrid = new SnapToGrid { Val = OnOffValue.FromBoolean(IsTruthy(value)) };
+                continue;
+            }
+
             var rPrProbeFmt = new StyleRunProperties();
             if (ApplyRunFormatting(rPrProbeFmt, key, value))
             {
                 ApplyRunFormatting(
-                    style.StyleRunProperties ?? style.AppendChild(new StyleRunProperties()),
+                    EnsureStyleRunProperties(style),
                     key, value);
                 continue;
             }
@@ -1640,19 +1768,19 @@ public partial class WordHandler
                 // though Get exposes `styleName` as a canonical readback
                 // key. Same alias-trap pattern policy 19b3dd5b banned.
                 case "name" or "stylename":
-                    var sn = style.StyleName ?? style.AppendChild(new StyleName());
+                    var sn = style.StyleName ?? InsertStyleChild(style, new StyleName());
                     sn.Val = value;
                     break;
                 case "basedon":
-                    var bo = style.BasedOn ?? style.AppendChild(new BasedOn());
+                    var bo = style.BasedOn ?? InsertStyleChild(style, new BasedOn());
                     bo.Val = value;
                     break;
                 case "next":
-                    var ns = style.NextParagraphStyle ?? style.AppendChild(new NextParagraphStyle());
+                    var ns = style.NextParagraphStyle ?? InsertStyleChild(style, new NextParagraphStyle());
                     ns.Val = value;
                     break;
                 case "linked" or "link":
-                    var lk = style.LinkedStyle ?? style.AppendChild(new LinkedStyle());
+                    var lk = style.LinkedStyle ?? InsertStyleChild(style, new LinkedStyle());
                     lk.Val = value;
                     break;
                 case "align" or "alignment":
@@ -1669,6 +1797,21 @@ public partial class WordHandler
                     var sp3 = pPr3.SpacingBetweenLines ?? (pPr3.SpacingBetweenLines = new SpacingBetweenLines());
                     sp3.After = SpacingConverter.ParseWordSpacing(value).ToString();
                     break;
+                // BUG-DUMP-R46-1: style-level auto-spacing toggles (mirror BUG-DUMP-R44-4 paragraph path)
+                case "spacebeforeauto" or "spaceBeforeAuto" or "beforeautospacing":
+                {
+                    var pPrBa = style.StyleParagraphProperties ?? EnsureStyleParagraphProperties(style);
+                    var spBa = pPrBa.SpacingBetweenLines ?? (pPrBa.SpacingBetweenLines = new SpacingBetweenLines());
+                    spBa.BeforeAutoSpacing = OnOffValue.FromBoolean(IsTruthy(value));
+                    break;
+                }
+                case "spaceafterauto" or "spaceAfterAuto" or "afterautospacing":
+                {
+                    var pPrAa = style.StyleParagraphProperties ?? EnsureStyleParagraphProperties(style);
+                    var spAa = pPrAa.SpacingBetweenLines ?? (pPrAa.SpacingBetweenLines = new SpacingBetweenLines());
+                    spAa.AfterAutoSpacing = OnOffValue.FromBoolean(IsTruthy(value));
+                    break;
+                }
                 case "linespacing" or "lineSpacing":
                 {
                     var pPr4 = style.StyleParagraphProperties ?? EnsureStyleParagraphProperties(style);
@@ -1798,6 +1941,7 @@ public partial class WordHandler
                 }
                 case "pbdr.top" or "pbdr.bottom" or "pbdr.left" or "pbdr.right" or "pbdr.between" or "pbdr.bar" or "pbdr.all" or "pbdr":
                 case "border.all" or "border" or "border.top" or "border.bottom" or "border.left" or "border.right" or "border.between" or "border.bar":
+                case "border.color" or "border.sz" or "border.size" or "border.space" or "border.val" or "border.style":
                 {
                     var pPrB = style.StyleParagraphProperties ?? EnsureStyleParagraphProperties(style);
                     ApplyStyleParagraphBorders(pPrB, key, value);
@@ -1899,7 +2043,7 @@ public partial class WordHandler
                 // produces a single rFonts element with both attrs.
                 case "font.ascii" or "font.hansi" or "font.eastasia" or "font.cs":
                 {
-                    var rPrFonts = style.StyleRunProperties ?? style.AppendChild(new StyleRunProperties());
+                    var rPrFonts = EnsureStyleRunProperties(style);
                     rPrFonts.RunFonts ??= new RunFonts();
                     switch (key.ToLowerInvariant())
                     {
@@ -1969,7 +2113,7 @@ public partial class WordHandler
                         var rPrAttrProbe = new StyleRunProperties();
                         if (Core.TypedAttributeFallback.TrySet(rPrAttrProbe, key, value))
                         {
-                            var rPrReal = style.StyleRunProperties ?? style.AppendChild(new StyleRunProperties());
+                            var rPrReal = EnsureStyleRunProperties(style);
                             Core.TypedAttributeFallback.TrySet(rPrReal, key, value);
                             break;
                         }
@@ -1985,7 +2129,7 @@ public partial class WordHandler
                     var rPrProbe = new StyleRunProperties();
                     if (Core.GenericXmlQuery.TryCreateTypedChild(rPrProbe, key, value))
                     {
-                        var rPrReal = style.StyleRunProperties ?? style.AppendChild(new StyleRunProperties());
+                        var rPrReal = EnsureStyleRunProperties(style);
                         Core.GenericXmlQuery.TryCreateTypedChild(rPrReal, key, value);
                         break;
                     }

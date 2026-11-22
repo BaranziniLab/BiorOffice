@@ -1,6 +1,7 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Diagnostics;
 using System.Text.Json;
 
 namespace OfficeCli;
@@ -10,8 +11,60 @@ namespace OfficeCli;
 /// </summary>
 public static class McpInstaller
 {
-    private static string OfficecliPath =>
-        Environment.ProcessPath ?? (OperatingSystem.IsWindows() ? "officecli.exe" : "officecli");
+    // Path to record as the MCP server command. Must stay valid across
+    // upgrades, so resolve to a STABLE location in priority order:
+    //   1. The canonical self-install path (~/.local/bin/officecli) — self-
+    //      install overwrites that file in place, so the path never changes.
+    //   2. `officecli` as found on PATH. For a package-manager install this is
+    //      the stable wrapper/symlink (e.g. /opt/homebrew/bin/officecli), which
+    //      `brew upgrade` repoints without changing the path. We must NOT use
+    //      Environment.ProcessPath here: it resolves the symlink to the
+    //      versioned target (…/Cellar/officecli/1.0.106/…) which rots on upgrade.
+    //   3. The running binary — last resort for a download/dev build that has
+    //      not been installed anywhere on PATH yet.
+    private static string OfficecliPath
+    {
+        get
+        {
+            var exe = OperatingSystem.IsWindows() ? "officecli.exe" : "officecli";
+
+            var installed = Core.Installer.InstalledBinaryPath;
+            if (File.Exists(installed))
+                return installed;
+
+            var onPath = ResolveOnPath(exe);
+            if (onPath != null)
+                return onPath;
+
+            return Environment.ProcessPath ?? exe;
+        }
+    }
+
+    /// <summary>First <paramref name="exe"/> found across PATH entries, or null.
+    /// Returns the PATH-relative location verbatim (a symlink is NOT resolved),
+    /// mirroring `which` — so package-manager wrappers stay version-stable.</summary>
+    private static string? ResolveOnPath(string exe)
+    {
+        var pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrEmpty(pathEnv)) return null;
+        // Windows launchers are usually `.cmd` / `.exe` wrappers; honour
+        // PATHEXT so the lookup matches what the shell would run.
+        var exts = new List<string> { "" };
+        if (OperatingSystem.IsWindows() && !Path.HasExtension(exe))
+            exts.AddRange((Environment.GetEnvironmentVariable("PATHEXT") ?? ".EXE;.CMD;.BAT")
+                .Split(';', StringSplitOptions.RemoveEmptyEntries));
+        foreach (var dir in pathEnv.Split(Path.PathSeparator))
+        {
+            if (string.IsNullOrEmpty(dir)) continue;
+            foreach (var ext in exts)
+            {
+                string candidate;
+                try { candidate = Path.Combine(dir, exe + ext); } catch { continue; }
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+        return null;
+    }
 
     /// <summary>Returns true if the target was recognized; false on unknown
     /// target (so the CLI can surface a non-zero exit code).</summary>
@@ -31,6 +84,9 @@ public static class McpInstaller
             case "vscode" or "copilot":
                 InstallVsCode();
                 return true;
+            case "opencode":
+                InstallOpenCode();
+                return true;
             case "list":
                 ListStatus();
                 return true;
@@ -40,11 +96,11 @@ public static class McpInstaller
                 // WriteEarlyDispatchUsage. Otherwise scripts that capture stdout
                 // see the error text mixed into normal output.
                 Console.Error.WriteLine("Usage: officecli mcp uninstall <target>");
-                Console.Error.WriteLine("Targets: lms, claude, cursor, vscode");
+                Console.Error.WriteLine("Targets: lms, claude, cursor, vscode, opencode");
                 return false;
             default:
                 Console.Error.WriteLine($"Unknown target: {target}");
-                Console.Error.WriteLine("Supported: lms (LM Studio), claude (Claude Code), cursor, vscode (Copilot)");
+                Console.Error.WriteLine("Supported: lms (LM Studio), claude (Claude Code), cursor, vscode (Copilot), opencode");
                 Console.Error.WriteLine("Use 'officecli mcp list' to see current status.");
                 return false;
         }
@@ -60,13 +116,16 @@ public static class McpInstaller
                 UninstallLmStudio();
                 return true;
             case "claude" or "claude-code":
-                UninstallJson("claude", GetClaudeSettingsPath(), "mcpServers");
+                UninstallClaude();
                 return true;
             case "cursor":
                 UninstallJson("cursor", GetCursorMcpPath(), "mcpServers");
                 return true;
             case "vscode" or "copilot":
                 UninstallJson("vscode", GetVsCodeMcpPath(), "mcpServers");
+                return true;
+            case "opencode":
+                UninstallJson("OpenCode", GetOpenCodeConfigPath(), "mcp");
                 return true;
             default:
                 Console.Error.WriteLine($"Unknown target: {target}");
@@ -117,11 +176,106 @@ public static class McpInstaller
 
     // ==================== Claude Code ====================
 
-    private static string GetClaudeSettingsPath() =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", "settings.json");
+    // Claude Code reads user-scoped MCP servers from ~/.claude.json (top-level
+    // "mcpServers"), NOT from ~/.claude/settings.json — settings.json has no
+    // mcpServers key and Claude Code silently ignores it (the server never
+    // appears in `claude mcp list`). This is the same file `claude mcp add -s
+    // user` writes to, which is why the status check reads it directly.
+    private static string GetClaudeConfigPath() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude.json");
 
-    private static void InstallClaude() =>
-        InstallJson("Claude Code", GetClaudeSettingsPath(), "mcpServers");
+    // Prefer the official `claude` CLI: it owns ~/.claude.json's format and
+    // handles concurrent writes from a running Claude Code instance — unlike
+    // the static config files of the other targets, ~/.claude.json is live
+    // state we don't own. Fall back to a direct write only when `claude` isn't
+    // on PATH, so registration still works without the CLI installed.
+    private static void InstallClaude()
+    {
+        // Idempotent re-register: drop any stale entry first so re-running picks
+        // up the current binary path (`claude mcp add` errors if the name
+        // exists). A false return means `claude` isn't on PATH → fall back.
+        if (!TryClaudeCli(["mcp", "remove", "-s", "user", "officecli"], out _, out _, out _))
+        {
+            InstallJson("Claude Code", GetClaudeConfigPath(), "mcpServers");
+            return;
+        }
+
+        if (TryClaudeCli(["mcp", "add", "-s", "user", "officecli", "--", OfficecliPath, "mcp"],
+                out var stdout, out var stderr, out var code) && code == 0)
+        {
+            Console.WriteLine("Registered officecli MCP in Claude Code.");
+            Console.WriteLine("  Via: claude mcp add -s user (config: ~/.claude.json)");
+            return;
+        }
+
+        var msg = (string.IsNullOrWhiteSpace(stderr) ? stdout : stderr).Trim();
+        if (msg.Length > 0)
+            Console.Error.WriteLine($"  claude CLI present but `mcp add` failed: {msg}");
+        Console.Error.WriteLine("  Falling back to direct ~/.claude.json write.");
+        InstallJson("Claude Code", GetClaudeConfigPath(), "mcpServers");
+    }
+
+    private static void UninstallClaude()
+    {
+        // `claude mcp remove` returns non-zero when no such server exists; in
+        // that case still sweep ~/.claude.json directly, covering entries an
+        // older officecli wrote without the CLI.
+        if (TryClaudeCli(["mcp", "remove", "-s", "user", "officecli"], out _, out _, out var code)
+            && code == 0)
+        {
+            Console.WriteLine("Removed officecli MCP from Claude Code.");
+            return;
+        }
+        UninstallJson("Claude Code", GetClaudeConfigPath(), "mcpServers");
+    }
+
+    /// <summary>Runs `claude` with the given args. Returns false only when the
+    /// process could not be started (claude not on PATH); true otherwise, with
+    /// the captured streams and exit code.</summary>
+    private static bool TryClaudeCli(string[] args, out string stdout, out string stderr, out int exitCode)
+    {
+        stdout = ""; stderr = ""; exitCode = -1;
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "claude",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                // CONSISTENCY(child-stream-encoding): see BlankDocCreator.
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                StandardErrorEncoding = System.Text.Encoding.UTF8,
+                UseShellExecute = false,
+            };
+            foreach (var a in args) psi.ArgumentList.Add(a);
+            // A bare executable name is resolved by .NET relative to the
+            // working directory before PATH on macOS/Linux, so the launch
+            // failed with "No such file or directory" even though the shell
+            // finds the CLI. Resolve it through PATH ourselves.
+            psi.FileName = ResolveOnPath(psi.FileName) ?? psi.FileName;
+            using var p = Process.Start(psi);
+            if (p == null) return false;
+            // Async-drain both streams and bound the wait: the serial
+            // ReadToEnd pair deadlocked when the child CLI interleaved large
+            // stderr output with stdout, and the unbounded WaitForExit hung
+            // officecli for as long as the child lived.
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(30_000))
+            {
+                try { p.Kill(true); } catch { }
+                return false;
+            }
+            stdout = outTask.Result;
+            stderr = errTask.Result;
+            exitCode = p.ExitCode;
+            return true;
+        }
+        catch
+        {
+            return false; // claude not found / not executable
+        }
+    }
 
     // ==================== Cursor ====================
 
@@ -139,9 +293,30 @@ public static class McpInstaller
     private static void InstallVsCode() =>
         InstallJson("VS Code Copilot", GetVsCodeMcpPath(), "mcpServers");
 
+    // ==================== OpenCode ====================
+
+    // Global config: <xdg config>/opencode/opencode.json — the same directory
+    // SkillInstaller targets. OpenCode merges config.json, opencode.json and
+    // opencode.jsonc from that directory, so writing opencode.json keeps a
+    // user's opencode.jsonc (comments and all) untouched. The entry shape is
+    // OpenCode's McpLocalConfig: {"type":"local","command":[exe,"mcp"]}.
+    private static string GetOpenCodeConfigPath() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "opencode", "opencode.json");
+
+    private static void InstallOpenCode() =>
+        InstallJson("OpenCode", GetOpenCodeConfigPath(), "mcp", openCodeShape: true,
+            schemaUrl: "https://opencode.ai/config.json");
+
     // ==================== Generic JSON installer ====================
 
-    private static void InstallJson(string clientName, string configPath, string serversKey)
+    private static readonly JsonDocumentOptions LenientJson = new()
+    {
+        CommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
+    private static void InstallJson(string clientName, string configPath, string serversKey,
+        bool openCodeShape = false, string? schemaUrl = null)
     {
         var dir = Path.GetDirectoryName(configPath);
         if (dir != null) Directory.CreateDirectory(dir);
@@ -151,12 +326,14 @@ public static class McpInstaller
         {
             try
             {
-                using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
+                using var doc = JsonDocument.Parse(File.ReadAllText(configPath), LenientJson);
                 foreach (var prop in doc.RootElement.EnumerateObject())
                     root[prop.Name] = prop.Value.Clone();
             }
             catch { /* start fresh if parse fails */ }
         }
+        if (schemaUrl != null && !root.ContainsKey("$schema"))
+            root["$schema"] = JsonDocument.Parse($"\"{schemaUrl}\"").RootElement.Clone();
 
         // Build the mcpServers section
         var servers = new Dictionary<string, object>();
@@ -169,7 +346,7 @@ public static class McpInstaller
             }
         }
 
-        servers["officecli"] = new McpServerEntry { Command = OfficecliPath, Args = ["mcp"] };
+        servers["officecli"] = new McpServerEntry { Command = OfficecliPath, Args = ["mcp"], OpenCodeShape = openCodeShape };
         root[serversKey] = servers;
 
         // Write with proper formatting using Utf8JsonWriter
@@ -207,10 +384,21 @@ public static class McpInstaller
             else if (kv.Value is McpServerEntry entry)
             {
                 w.WriteStartObject();
-                w.WriteString("command", entry.Command);
-                w.WriteStartArray("args");
-                foreach (var a in entry.Args) w.WriteStringValue(a);
-                w.WriteEndArray();
+                if (entry.OpenCodeShape)
+                {
+                    w.WriteString("type", "local");
+                    w.WriteStartArray("command");
+                    w.WriteStringValue(entry.Command);
+                    foreach (var a in entry.Args) w.WriteStringValue(a);
+                    w.WriteEndArray();
+                }
+                else
+                {
+                    w.WriteString("command", entry.Command);
+                    w.WriteStartArray("args");
+                    foreach (var a in entry.Args) w.WriteStringValue(a);
+                    w.WriteEndArray();
+                }
                 w.WriteEndObject();
             }
         }
@@ -227,7 +415,7 @@ public static class McpInstaller
 
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
+            using var doc = JsonDocument.Parse(File.ReadAllText(configPath), LenientJson);
             using var ms = new MemoryStream();
             using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
             {
@@ -236,14 +424,17 @@ public static class McpInstaller
                 {
                     if (prop.Name == serversKey && prop.Value.ValueKind == JsonValueKind.Object)
                     {
+                        // Drop the serversKey entirely if officecli was the only
+                        // server — avoid leaving an empty "mcpServers": {} residue.
+                        var remaining = prop.Value.EnumerateObject()
+                            .Where(s => s.Name != "officecli").ToList();
+                        if (remaining.Count == 0)
+                            continue;
                         w.WriteStartObject(serversKey);
-                        foreach (var server in prop.Value.EnumerateObject())
+                        foreach (var server in remaining)
                         {
-                            if (server.Name != "officecli")
-                            {
-                                w.WritePropertyName(server.Name);
-                                server.Value.WriteTo(w);
-                            }
+                            w.WritePropertyName(server.Name);
+                            server.Value.WriteTo(w);
                         }
                         w.WriteEndObject();
                     }
@@ -274,13 +465,14 @@ public static class McpInstaller
         CheckStatus("LM Studio", Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".cache", "lm-studio", "extensions", "plugins", "mcp", "officecli", "manifest.json"));
-        CheckJsonStatus("Claude Code", GetClaudeSettingsPath());
+        CheckJsonStatus("Claude Code", GetClaudeConfigPath());
         CheckJsonStatus("Cursor", GetCursorMcpPath());
         CheckJsonStatus("VS Code", GetVsCodeMcpPath());
+        CheckJsonStatus("OpenCode", GetOpenCodeConfigPath(), "mcp");
 
         Console.WriteLine();
         Console.WriteLine("Commands:");
-        Console.WriteLine("  officecli mcp <target>              Register (lms, claude, cursor, vscode)");
+        Console.WriteLine("  officecli mcp <target>              Register (lms, claude, cursor, vscode, opencode)");
         Console.WriteLine("  officecli mcp uninstall <target>    Unregister");
     }
 
@@ -290,15 +482,15 @@ public static class McpInstaller
         Console.WriteLine($"  {(exists ? "✓" : "✗")} {name,-15} {(exists ? "registered" : "not registered")}");
     }
 
-    private static void CheckJsonStatus(string name, string path)
+    private static void CheckJsonStatus(string name, string path, string serversKey = "mcpServers")
     {
         var registered = false;
         if (File.Exists(path))
         {
             try
             {
-                using var doc = JsonDocument.Parse(File.ReadAllText(path));
-                registered = doc.RootElement.TryGetProperty("mcpServers", out var servers)
+                using var doc = JsonDocument.Parse(File.ReadAllText(path), LenientJson);
+                registered = doc.RootElement.TryGetProperty(serversKey, out var servers)
                     && servers.TryGetProperty("officecli", out _);
             }
             catch { }
@@ -312,5 +504,6 @@ public static class McpInstaller
     {
         public string Command { get; set; } = "";
         public string[] Args { get; set; } = [];
+        public bool OpenCodeShape { get; set; }
     }
 }

@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.CommandLine;
@@ -155,12 +155,22 @@ static partial class CommandBuilder
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
+                    // CONSISTENCY(child-stream-encoding): see BlankDocCreator.
+                    StandardOutputEncoding = System.Text.Encoding.UTF8,
+                    StandardErrorEncoding = System.Text.Encoding.UTF8,
                     CreateNoWindow = true,
                 }
             };
             p.Start();
-            var rawManifest = p.StandardOutput.ReadToEnd();
+            // Async-drain BOTH streams before waiting — the synchronous
+            // stdout-only read deadlocked when a plugin emitted verbose
+            // diagnostics on stderr (same pitfall PluginRegistry.TryReadManifest
+            // documents), and the Kill fallback sat unreachable behind it.
+            var manifestTask = p.StandardOutput.ReadToEndAsync();
+            var drainErrTask = p.StandardError.ReadToEndAsync();
             if (!p.WaitForExit(5000)) { try { p.Kill(true); } catch { } }
+            var rawManifest = manifestTask.Result;
+            _ = drainErrTask.Result;
 
             if (json)
             {
@@ -412,7 +422,7 @@ static partial class CommandBuilder
     private sealed record LintFinding(int Index, string Type, string Element, string Prop);
 
     private static string TruncateForLint(string s, int max) =>
-        s.Length <= max ? s : s.Substring(0, max) + "...";
+        OfficeCli.Core.DisplayText.Truncate(s, max, "...");
 
     /// <summary>
     /// Best-effort extraction of the leaf element type from a path like

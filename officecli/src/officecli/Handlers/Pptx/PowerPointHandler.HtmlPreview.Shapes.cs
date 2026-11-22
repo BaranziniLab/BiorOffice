@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text;
@@ -20,17 +20,21 @@ public partial class PowerPointHandler
     /// </summary>
     private static void RenderShape(StringBuilder sb, Shape shape, OpenXmlPart part,
         Dictionary<string, string> themeColors, (long x, long y, long cx, long cy)? overridePos = null,
-        string? dataPath = null, bool suppressText = false)
+        string? dataPath = null, bool suppressText = false, int? slideNumber = null)
     {
         // prst="line" auto-shapes are line-segment geometry; render as SVG
         // through the connector pipeline so they don't degrade to a div with
         // border (which fakes a thin filled rect and loses zero-width/height
         // line semantics — observed on slide 2 of test-samples/07.pptx).
         var prstGeomEarly = shape.ShapeProperties?.GetFirstChild<Drawing.PresetGeometry>();
-        if (overridePos == null && prstGeomEarly?.Preset?.HasValue == true
+        if (prstGeomEarly?.Preset?.HasValue == true
             && prstGeomEarly.Preset.InnerText == "line")
         {
-            RenderConnector(sb, shape.ShapeProperties, themeColors, dataPath);
+            // Forward the shape's text body: a prstGeom="line" sp can carry a <p:txBody>
+            // label (PowerPoint renders it over the line); the connector overlay draws it.
+            // Without this the label was silently dropped.
+            RenderConnector(sb, shape.ShapeProperties, themeColors, dataPath, overridePos,
+                cxnTextBody: shape.TextBody, style: shape.ShapeStyle, part: part);
             return;
         }
 
@@ -91,7 +95,7 @@ public partial class PowerPointHandler
         else
         {
             // No xfrm — try to inherit position from matching layout/master placeholder
-            var resolved = ResolveInheritedPosition(shape, part);
+            var resolved = SlideComposition.ResolveInheritedPosition(shape, part);
             if (resolved == null)
             {
                 // No text content → skip silently
@@ -101,6 +105,23 @@ public partial class PowerPointHandler
                 if (resolved == null) return;
             }
             (x, y, cx, cy) = resolved.Value;
+        }
+
+        // Zero-thickness rule: a shape whose box collapses to one dimension
+        // (cy==0 horizontal, cx==0 vertical) with an outline is a divider line.
+        // A border-box <div> can't draw a 1px line in the collapsed axis (the
+        // solid path renders a 2*width-tall strip; the SVG-dash path computes a
+        // negative rect height and vanishes). Route through the connector
+        // pipeline, which already draws zero-dimension lines with the correct
+        // color/width/dash (DashTypeToSvgDasharray). Only when the shape has no
+        // text — a text-bearing collapsed shape is unusual; keep the div path.
+        if ((cx == 0 || cy == 0)
+            && shape.ShapeProperties?.GetFirstChild<Drawing.Outline>() != null
+            && string.IsNullOrWhiteSpace(GetShapeText(shape)))
+        {
+            RenderConnector(sb, shape.ShapeProperties, themeColors, dataPath, overridePos,
+                style: shape.ShapeStyle, part: part);
+            return;
         }
 
         // Bug #8(A): a shape with <a:spAutoFit/> grows to fit its text in real
@@ -123,17 +144,69 @@ public partial class PowerPointHandler
 
         // Fill
         var fillCss = GetShapeFillCss(shape.ShapeProperties, part, themeColors);
+        // R12-5: a slide PLACEHOLDER with no own fill inherits the matching
+        // layout (then master) placeholder's fill. Parallels the R7
+        // ResolveInheritedPosition walk. Explicit slide fill still wins.
+        if (string.IsNullOrEmpty(fillCss))
+        {
+            var inheritedPh = SlideComposition.ResolveInheritedPlaceholderShape(shape, part);
+            if (inheritedPh != null)
+                fillCss = GetShapeFillCss(inheritedPh.ShapeProperties, part, themeColors);
+        }
+        // Style-matrix fallback (R11-1): when spPr carries no fill element, resolve the
+        // shape's <p:style>/<a:fillRef> against the theme FormatScheme. Explicit spPr
+        // fill always wins — only consult fillRef when GetShapeFillCss returned "".
+        if (string.IsNullOrEmpty(fillCss))
+            fillCss = GetStyleFillRefCss(shape.ShapeStyle, part, themeColors);
         if (!string.IsNullOrEmpty(fillCss))
             styles.Add(fillCss);
 
         // Border/outline — parse for later; solid goes to CSS, non-solid to SVG
         var outline = shape.ShapeProperties?.GetFirstChild<Drawing.Outline>();
+        // Gradient outline (<a:ln>/<a:gradFill>): a solid border can't represent
+        // the gradient, so render the stops + direction via CSS border-image with
+        // a linear-gradient — reusing the same stop/angle conversion the shape
+        // FILL gradient uses (GradientToCss). Takes precedence over the solid /
+        // SVG-dashed paths. Without this the gradient line color resolves to null
+        // in ParseOutline and degrades to solid #000000.
+        var outlineGradFill = outline?.GetFirstChild<Drawing.GradientFill>();
         var parsedOutline = outline != null ? ParseOutline(outline, themeColors) : null;
-        if (parsedOutline != null && parsedOutline.Value.dashType == "solid")
+        // R23-B: a gradient outline used to always emit `border:Npt solid transparent`
+        // + `border-image:<gradient> 1`. But CSS `border-image` is IGNORED whenever
+        // `border-radius` is also set (spec) — so a roundRect (or any preset whose
+        // PresetGeometryToCss yields border-radius / a clip-path) rendered the
+        // gradient outline as a SQUARE solid-ish border. Defer rounded / non-rect
+        // gradient outlines to the SVG stroke overlay below (stroke=url(#grad)),
+        // mirroring the connector gradient-stroke path; plain rects keep border-image
+        // (which works there).
+        double gradOutlineW = 0;
+        if (outlineGradFill != null)
         {
-            styles.Add($"border:{parsedOutline.Value.widthPt:0.##}pt solid {parsedOutline.Value.color}");
+            gradOutlineW = outline!.Width?.HasValue == true
+                ? outline.Width.Value / EmuConverter.EmuPerPointF : 1.0;
+            if (gradOutlineW < 0.5) gradOutlineW = 0.5;
+            // Suppress the solid-CSS and SVG-dashed outline paths below; the gradient
+            // is rendered either as border-image (plain rect) or SVG stroke (rounded).
+            parsedOutline = null;
+        }
+        else if (parsedOutline != null && parsedOutline.Value.dashType == "solid")
+        {
+            // Compound line (cmpd=dbl/thickThin/thinThick/tri) draws multiple parallel
+            // lines; CSS `double` renders two parallel lines when border-width >= ~3px.
+            var solidStyle = parsedOutline.Value.cmpd != "sng" ? "double" : "solid";
+            styles.Add($"border:{parsedOutline.Value.widthPt:0.##}pt {solidStyle} {parsedOutline.Value.color}");
         }
         // Non-solid outlines rendered as SVG after the shape div
+
+        // Style-matrix fallback (R11-2): when spPr carries no <a:ln>, resolve the
+        // shape's <p:style>/<a:lnRef> against the theme FormatScheme.LineStyleList.
+        // Explicit spPr outline always wins — only consult lnRef when outline == null.
+        if (outline == null)
+        {
+            var lnRefCss = GetStyleLineRefCss(shape.ShapeStyle, part, themeColors);
+            if (!string.IsNullOrEmpty(lnRefCss))
+                styles.Add(lnRefCss);
+        }
 
         // Build transform chain (must be combined into one transform property)
         var transforms = new List<string>();
@@ -177,8 +250,37 @@ public partial class PowerPointHandler
         // Geometry: preset or custom — track clip-path separately to avoid clipping text
         string clipPathCss = "";
         string borderRadiusCss = "";
+        // R48: multi-subpath / fill="none" custGeom rendered as an inline SVG <path>
+        // overlay instead of clip-path:polygon (which can hold only one polygon).
+        string custGeomSvgFillD = "";
+        string custGeomSvgStrokeD = "";
+        long custGeomSvgW = 100000L;
+        long custGeomSvgH = 100000L;
+        // R48: true once a custGeom routes its fill/stroke through the SVG overlay, so the
+        // shape <div> must NOT also paint the solidFill background (or for an all-fill="none"
+        // path, must paint nothing at all).
+        bool custGeomSvgRouted = false;
+        // Wedge callouts route through the same overlay; their tail sits outside
+        // the box, so the filled-shape overflow:hidden must not clip it.
+        bool calloutTailOutside = false;
         var presetGeom = shape.ShapeProperties?.GetFirstChild<Drawing.PresetGeometry>();
-        if (presetGeom?.Preset?.HasValue == true)
+        if (presetGeom?.Preset?.HasValue == true && IsWedgeCallout(presetGeom.Preset!.InnerText!) && cx > 0 && cy > 0)
+        {
+            // The callout tail usually lies OUTSIDE the shape box (PowerPoint's
+            // default tip is below the frame), which a clip-path can never paint.
+            // Route it through the SVG overlay (overflow:visible) instead.
+            var calloutD = WedgeCalloutSvgPath(presetGeom.Preset!.InnerText!, cx, cy, presetGeom);
+            if (calloutD != null)
+            {
+                custGeomSvgRouted = true;
+                calloutTailOutside = true;
+                custGeomSvgFillD = calloutD;
+                custGeomSvgStrokeD = calloutD;
+                custGeomSvgW = cx;
+                custGeomSvgH = cy;
+            }
+        }
+        else if (presetGeom?.Preset?.HasValue == true)
         {
             var geomCss = PresetGeometryToCss(presetGeom.Preset!.InnerText!, cx, cy, presetGeom);
             if (!string.IsNullOrEmpty(geomCss))
@@ -198,27 +300,106 @@ public partial class PowerPointHandler
             var custGeom = shape.ShapeProperties?.GetFirstChild<Drawing.CustomGeometry>();
             if (custGeom != null)
             {
-                var clipPath = CustomGeometryToClipPath(custGeom);
-                if (!string.IsNullOrEmpty(clipPath))
-                    clipPathCss = clipPath;
+                // R48: a single filled subpath keeps the clip-path:polygon path (broadest
+                // browser support, unchanged common case). Multiple subpaths OR any
+                // fill="none" subpath cannot be expressed by one clip-path polygon, so
+                // route those through an inline SVG <path> overlay (set below).
+                var pathLst = custGeom.GetFirstChild<Drawing.PathList>();
+                var subPaths = pathLst?.Elements<Drawing.Path>().ToList() ?? new List<Drawing.Path>();
+                // A single <a:path> can still hold several subpaths (a second moveTo —
+                // e.g. a glyph with a hole) or an open one (no <a:close/> — a polyline).
+                // One polygon would join the contours with a seam and close the open
+                // stroke, so those take the SVG route as well.
+                var needsSvg = subPaths.Count > 1
+                    || subPaths.Any(p => p.Fill?.Value == Drawing.PathFillModeValues.None)
+                    || subPaths.Any(HasOpenOrMultipleSubpaths);
+
+                if (needsSvg)
+                {
+                    // Multi-subpath or fill="none": never use clip-path (it can hold only
+                    // one polygon and cannot express a fill-less stroke-only path). The SVG
+                    // overlay carries fill+stroke; if every subpath is both fill="none" and
+                    // stroke=off the shape is correctly invisible (no fill, no clip-path).
+                    custGeomSvgRouted = true;
+                    CustomGeometryToSvgPaths(custGeom, out var fd, out var sd, out var pw, out var ph);
+                    custGeomSvgFillD = fd;
+                    custGeomSvgStrokeD = sd;
+                    custGeomSvgW = pw;
+                    custGeomSvgH = ph;
+                }
+                else
+                {
+                    var clipPath = CustomGeometryToClipPath(custGeom);
+                    if (!string.IsNullOrEmpty(clipPath))
+                        clipPathCss = clipPath;
+                }
+            }
+        }
+
+        // R23-B: gradient outline — pick the render strategy now that geometry is
+        // known. Plain rect (no border-radius, no clip-path) keeps border-image
+        // (it renders correctly). Rounded / clipped geometry uses the SVG stroke
+        // overlay emitted in the post-div block (border-image is silently ignored
+        // when border-radius is present, which produced a square solid border).
+        string? gradOutlineSvg = null;
+        bool gradOutlineRounded = false;
+        if (outlineGradFill != null)
+        {
+            gradOutlineRounded = !string.IsNullOrEmpty(borderRadiusCss)
+                || !string.IsNullOrEmpty(clipPathCss);
+            if (!gradOutlineRounded)
+            {
+                var gradCss = GradientToCss(outlineGradFill, themeColors);
+                styles.Add($"border:{gradOutlineW:0.##}pt solid transparent");
+                styles.Add($"border-image:{gradCss} 1");
+            }
+            else
+            {
+                var gradId = $"shg{_markerCounter++}";
+                gradOutlineSvg = BuildSvgLinearGradient(outlineGradFill, gradId, themeColors, out _);
+                if (string.IsNullOrEmpty(gradOutlineSvg))
+                    gradOutlineSvg = null;
+                else
+                    gradOutlineSvg = "url(#" + gradId + ")|" + gradOutlineSvg;
             }
         }
 
         // Shadow + Glow → combine into single filter property
         var effectList = shape.ShapeProperties?.GetFirstChild<Drawing.EffectList>();
-        var shadowCss = EffectListToShadowCss(effectList, themeColors);
-        var glowCss = EffectListToGlowCss(effectList, themeColors);
-        // Merge multiple filter:drop-shadow into one filter property
+        // Style-matrix fallback (R11-4 / R14-1): when spPr carries no <a:effectLst>,
+        // resolve the shape's <p:style>/<a:effectRef> against the theme
+        // FormatScheme.EffectStyleList and emit shadow + glow + reflection from it.
+        // Explicit spPr effects always win — only consult effectRef when none present.
+        var effectFor = effectList;
+        if (effectList == null)
+            effectFor = ResolveStyleEffectRefList(shape.ShapeStyle, part);
+        var shadowCss = EffectListToShadowCss(effectFor, themeColors);
+        var glowCss = EffectListToGlowCss(effectFor, themeColors);
+        // Merge multiple filter:drop-shadow into one filter property.
+        // EffectListToShadowCss returns either a "filter:..." value (outer/preset
+        // shadow) or a "box-shadow:inset ..." declaration (innerShdw, which has no
+        // CSS filter equivalent). Route each to the right place: filter values into
+        // filterParts, box-shadow segments into boxShadowParts so a single combined
+        // box-shadow declaration is emitted (CSS only honors the last box-shadow).
         var filterParts = new List<string>();
+        var boxShadowParts = new List<string>();
         if (!string.IsNullOrEmpty(shadowCss))
-            filterParts.Add(shadowCss.Replace("filter:", ""));
+        {
+            if (shadowCss.StartsWith("box-shadow:"))
+                boxShadowParts.Add(shadowCss["box-shadow:".Length..]);
+            else
+                filterParts.Add(shadowCss.Replace("filter:", ""));
+        }
         if (!string.IsNullOrEmpty(glowCss))
             filterParts.Add(glowCss.Replace("filter:", ""));
+        var blurCss = EffectListToBlurCss(effectFor);
+        if (!string.IsNullOrEmpty(blurCss))
+            filterParts.Add(blurCss);
         if (filterParts.Count > 0)
             styles.Add($"filter:{string.Join(" ", filterParts)}");
 
         // Reflection → CSS -webkit-box-reflect
-        var reflectionCss = EffectListToReflectionCss(effectList);
+        var reflectionCss = EffectListToReflectionCss(effectFor);
         if (!string.IsNullOrEmpty(reflectionCss))
             styles.Add(reflectionCss);
 
@@ -248,14 +429,28 @@ public partial class PowerPointHandler
         {
             var bevelW = sp3d.BevelTop.Width?.HasValue == true ? sp3d.BevelTop.Width.Value / EmuConverter.EmuPerPointF : 6; // OOXML default 76200 EMU = 6pt
             var bW = Math.Max(1, bevelW * 0.5);
-            styles.Add($"box-shadow:inset {bW:0.#}px {bW:0.#}px {bW * 1.5:0.#}px rgba(255,255,255,0.25),inset -{bW:0.#}px -{bW:0.#}px {bW * 1.5:0.#}px rgba(0,0,0,0.15)");
+            boxShadowParts.Add($"inset {bW:0.#}px {bW:0.#}px {bW * 1.5:0.#}px rgba(255,255,255,0.25),inset -{bW:0.#}px -{bW:0.#}px {bW * 1.5:0.#}px rgba(0,0,0,0.15)");
         }
+
+        // Emit one combined box-shadow (inner shadow + bevel). CSS only honors the
+        // last box-shadow in an inline style, so they must share a single declaration.
+        if (boxShadowParts.Count > 0)
+            styles.Add($"box-shadow:{string.Join(",", boxShadowParts)}");
 
         // Note: fill opacity (alpha) is already baked into rgba() by ResolveFillColor.
         // Do NOT add a separate CSS opacity here — it would double-apply.
 
         // Text margins
         var bodyPr = shape.TextBody?.Elements<Drawing.BodyProperties>().FirstOrDefault();
+        // R4-2: surface <a:prstTxWarp prst="…"/> (WordArt text warp) as a
+        // data-textwarp attribute + a "text-warp" marker class on the shape div.
+        // CSS cannot faithfully reproduce per-glyph warp paths, but emitting the
+        // preset name makes a warped shape visibly distinct from an unwarped one
+        // in the HTML (and lets downstream tooling/JS apply an SVG textPath).
+        var prstTxWarp = bodyPr?.GetFirstChild<Drawing.PresetTextWarp>();
+        var textWarpAttr = prstTxWarp?.Preset?.HasValue == true
+            ? $" data-textwarp=\"{HtmlEncode(prstTxWarp.Preset.InnerText!)}\""
+            : "";
         long lIns = bodyPr?.LeftInset?.Value ?? 91440;
         long tIns = bodyPr?.TopInset?.Value ?? 45720;
         long rIns = bodyPr?.RightInset?.Value ?? 91440;
@@ -263,7 +458,18 @@ public partial class PowerPointHandler
 
         // For non-rectangular shapes (clip-path or border-radius), add extra inner padding
         // so text doesn't appear outside the visible shape area.
-        if ((!string.IsNullOrEmpty(clipPathCss) || !string.IsNullOrEmpty(borderRadiusCss)) && presetGeom?.Preset?.HasValue == true)
+        // Presets whose text rectangle the spec defines exactly: the bodyPr insets
+        // apply inside it, so the two add up (PowerPoint places a chevron's text
+        // between the notch and the point, not at the box edge).
+        var presetTextRect = PresetTextRectInsets(presetGeom, cx, cy);
+        if (presetTextRect is { } tr)
+        {
+            lIns += (long)tr.L;
+            tIns += (long)tr.T;
+            rIns += (long)tr.R;
+            bIns += (long)tr.B;
+        }
+        else if ((!string.IsNullOrEmpty(clipPathCss) || !string.IsNullOrEmpty(borderRadiusCss)) && presetGeom?.Preset?.HasValue == true)
         {
             var (pctL, pctT, pctR, pctB) = GetShapeTextInsetPercent(presetGeom.Preset!.InnerText!);
             if (pctL > 0 || pctT > 0 || pctR > 0 || pctB > 0)
@@ -287,7 +493,19 @@ public partial class PowerPointHandler
         if (!string.IsNullOrWhiteSpace(GetShapeText(shape)))
             styles.Add($"padding:{Units.EmuToPt(tIns)}pt {Units.EmuToPt(rIns)}pt {Units.EmuToPt(bIns)}pt {Units.EmuToPt(lIns)}pt");
 
-        // Vertical alignment class
+        // Vertical alignment class.
+        //
+        // Default (no explicit anchor, nothing inherited) is top — the schema
+        // default of <a:bodyPr anchor>, and what PowerPoint renders for an
+        // autoshape written with a bare <a:bodyPr/>. Shapes drawn in the
+        // PowerPoint UI look centred only because the UI writes anchor="ctr"
+        // on them explicitly; assuming centre for every autoshape moved the
+        // text of shapes that carry no anchor.
+        //   - placeholder (<p:ph>) → inherits from layout/master (resolved
+        //     below via ResolveInheritedAnchor)
+        // An explicit <a:bodyPr anchor="t|ctr|b"> always wins.
+        var isPlaceholder = shape.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties
+            ?.GetFirstChild<PlaceholderShape>() != null;
         var valign = "top";
         if (bodyPr?.Anchor?.HasValue == true)
         {
@@ -297,6 +515,23 @@ public partial class PowerPointHandler
                 "b" => "bottom",
                 _ => "top"
             };
+        }
+        else if (isPlaceholder)
+        {
+            // Slide bodyPr has no explicit anchor: resolve via the standard
+            // slide→layout→master placeholder inheritance (same ph type/idx
+            // matching used for position/font/color). The first ancestor
+            // bodyPr that declares an anchor wins. Absent everywhere → "top".
+            var inheritedAnchor = ResolveInheritedAnchor(shape, part);
+            if (inheritedAnchor != null)
+            {
+                valign = inheritedAnchor switch
+                {
+                    "ctr" => "center",
+                    "b" => "bottom",
+                    _ => "top"
+                };
+            }
         }
 
         // bodyPr/@wrap="none": text does not wrap inside the shape. Combined
@@ -325,10 +560,12 @@ public partial class PowerPointHandler
         // bleed across decorative buttons.
         var hasFillBg = shape.ShapeProperties?.GetFirstChild<Drawing.SolidFill>() != null
             || shape.ShapeProperties?.GetFirstChild<Drawing.GradientFill>() != null
-            || shape.ShapeProperties?.GetFirstChild<Drawing.BlipFill>() != null;
+            || shape.ShapeProperties?.GetFirstChild<Drawing.BlipFill>() != null
+            || shape.ShapeProperties?.GetFirstChild<Drawing.PatternFill>() != null;
         var explicitNoAutofit = bodyPr?.GetFirstChild<Drawing.NoAutoFit>() != null;
         var allowOverflow = wrapNone || explicitNoAutofit;
         var shapeClass = hasFillBg && !allowOverflow ? "shape has-fill" : "shape";
+        if (!string.IsNullOrEmpty(textWarpAttr)) shapeClass += " text-warp";
         if (allowOverflow) styles.Add("overflow:visible");
 
         // Open <a> wrapper for shape-level hyperlink (before the shape <div>)
@@ -339,7 +576,58 @@ public partial class PowerPointHandler
             sb.Append($"    <a class=\"shape-link\" href=\"{HtmlEncode(shapeHrefUrl!)}\" rel=\"noopener\" target=\"_blank\"{tooltipAttr} style=\"display:contents;cursor:pointer\">");
         }
 
-        if (!string.IsNullOrEmpty(clipPathCss))
+        if (custGeomSvgRouted)
+        {
+            // R48: multi-subpath / fill="none" custGeom. The shape fill is drawn by the
+            // SVG <path> (so background:/border: must NOT also be applied to the div).
+            // Pull the fill color out of the CSS background declaration; gradients
+            // degrade gracefully to the first parsed color (or no fill).
+            var outerStyles = new List<string>();
+            string svgFill = "none";
+            foreach (var s in styles)
+            {
+                if (s.StartsWith("background:"))
+                    svgFill = s["background:".Length..].Trim();
+                else if (s.StartsWith("background-image:") || s.StartsWith("border"))
+                    continue; // gradient/image fill or border handled by SVG paths
+                else
+                    outerStyles.Add(s);
+            }
+            if (!string.IsNullOrEmpty(shapeHrefUrl)) outerStyles.Add("cursor:pointer");
+            if (calloutTailOutside) outerStyles.Add("overflow:visible");
+            sb.Append($"    <div class=\"{shapeClass}\"{dataPathAttr}{textWarpAttr} style=\"{string.Join(";", outerStyles)}\">");
+
+            // A gradient fill can't be expressed as a single SVG `fill` color
+            // (CssSanitizeColor would reject "linear-gradient(...)" → transparent →
+            // invisible shape). Build a real SVG <linearGradient> def and reference it
+            // via url(#id); degrade to the first stop color if the gradient has <2 stops.
+            var fillGrad = shape.ShapeProperties?.GetFirstChild<Drawing.GradientFill>();
+            string gradFillDef = "";
+            string fillAttr = CssSanitizeColor(svgFill);
+            if (fillGrad != null)
+            {
+                var gid = $"cgg{_markerCounter++}";
+                gradFillDef = BuildSvgLinearGradient(fillGrad, gid, themeColors, out var fs);
+                if (!string.IsNullOrEmpty(gradFillDef)) fillAttr = $"url(#{gid})";
+                else if (!string.IsNullOrEmpty(fs)) fillAttr = CssSanitizeColor(fs);
+            }
+            var drawFill = !string.IsNullOrEmpty(custGeomSvgFillD) && (svgFill != "none" || fillGrad != null);
+            sb.Append($"<svg style=\"position:absolute;inset:0;width:100%;height:100%;overflow:visible\" viewBox=\"0 0 {custGeomSvgW} {custGeomSvgH}\" preserveAspectRatio=\"none\">");
+            if (!string.IsNullOrEmpty(gradFillDef))
+                sb.Append($"<defs>{gradFillDef}</defs>");
+            if (drawFill)
+                sb.Append($"<path d=\"{custGeomSvgFillD}\" fill=\"{fillAttr}\" fill-rule=\"evenodd\"/>");
+            if (!string.IsNullOrEmpty(custGeomSvgStrokeD) && parsedOutline != null)
+            {
+                var (bw, dt, bc, cap, _, join) = parsedOutline.Value;
+                var dashArr = DashTypeToSvgDasharray(dt, bw);
+                var dashAttr = !string.IsNullOrEmpty(dashArr) ? $" stroke-dasharray=\"{dashArr}\"" : "";
+                var linecap = CapToSvgLinecap(cap);
+                sb.Append($"<path d=\"{custGeomSvgStrokeD}\" fill=\"none\" stroke=\"{CssSanitizeColor(bc)}\" stroke-width=\"{bw:0.##}pt\" vector-effect=\"non-scaling-stroke\" stroke-linecap=\"{linecap}\" stroke-linejoin=\"{join}\"{dashAttr}/>");
+            }
+            sb.Append("</svg>");
+        }
+        else if (!string.IsNullOrEmpty(clipPathCss))
         {
             // For clip-path shapes: move fill to a clipped background layer, keep text unclipped
             // Extract fill-related styles for the clipped background layer
@@ -357,28 +645,34 @@ public partial class PowerPointHandler
             }
             // When wrapped in a link, add cursor:pointer to the shape <div> itself
             if (!string.IsNullOrEmpty(shapeHrefUrl)) outerStyles.Add("cursor:pointer");
-            sb.Append($"    <div class=\"{shapeClass}\"{dataPathAttr} style=\"{string.Join(";", outerStyles)}\">");
-            // Fill layer (clipped)
+            sb.Append($"    <div class=\"{shapeClass}\"{dataPathAttr}{textWarpAttr} style=\"{string.Join(";", outerStyles)}\">");
+            // Fill layer (clipped). Emit even when the shape has no explicit fill
+            // background so the clip-path silhouette is still present in the HTML
+            // (a snip/clip shape with no fill must still show its clipped outline;
+            // previously the clip-path was dropped entirely when fillStyles was empty).
             if (fillStyles.Count > 0)
                 sb.Append($"<div style=\"position:absolute;inset:0;{clipPathCss};{string.Join(";", fillStyles)}\"></div>");
+            else
+                sb.Append($"<div style=\"position:absolute;inset:0;{clipPathCss}\"></div>");
             // Border layer for clip-path shapes: always use SVG polygon stroke
             if (parsedOutline != null && clipPathCss.StartsWith("clip-path:polygon("))
             {
-                var (bw, dt, bc) = parsedOutline.Value;
+                var (bw, dt, bc, cap, _, join) = parsedOutline.Value;
                 var polyStr = clipPathCss["clip-path:polygon(".Length..^1];
                 var svgPoints = polyStr.Replace("%", "");
                 var dashArr = DashTypeToSvgDasharray(dt, bw);
                 var dashAttr = !string.IsNullOrEmpty(dashArr) ? $" stroke-dasharray=\"{dashArr}\"" : "";
+                var linecap = CapToSvgLinecap(cap);
                 var safeColor = CssSanitizeColor(bc);
                 sb.Append($"<svg style=\"position:absolute;inset:0;width:100%;height:100%;overflow:visible\" viewBox=\"0 0 100 100\" preserveAspectRatio=\"none\">");
-                sb.Append($"<polygon points=\"{svgPoints}\" fill=\"none\" stroke=\"{safeColor}\" stroke-width=\"{bw:0.##}pt\" vector-effect=\"non-scaling-stroke\" stroke-linecap=\"butt\"{dashAttr}/>");
+                sb.Append($"<polygon points=\"{svgPoints}\" fill=\"none\" stroke=\"{safeColor}\" stroke-width=\"{bw:0.##}pt\" vector-effect=\"non-scaling-stroke\" stroke-linecap=\"{linecap}\" stroke-linejoin=\"{join}\"{dashAttr}/>");
                 sb.Append("</svg>");
             }
         }
         else
         {
             if (!string.IsNullOrEmpty(shapeHrefUrl)) styles.Add("cursor:pointer");
-            sb.Append($"    <div class=\"{shapeClass}\"{dataPathAttr} style=\"{string.Join(";", styles)}\">");
+            sb.Append($"    <div class=\"{shapeClass}\"{dataPathAttr}{textWarpAttr} style=\"{string.Join(";", styles)}\">");
         }
 
         // Text content. `suppressText` is set by RenderInheritedShapes for layout/master
@@ -411,25 +705,167 @@ public partial class PowerPointHandler
                 }
             }
 
+            // Vertical text: <a:bodyPr vert="vert|vert270|eaVert|wordArtVert|mongolianVert"/>
+            // rotates the text flow into a column. Map to CSS writing-mode so HTML
+            // preview lays text out vertically like PowerPoint instead of as a
+            // normal horizontal line.
+            //   vert       — top-to-bottom, glyphs rotated 90° CW   → vertical-rl
+            //   eaVert     — East-Asian top-to-bottom (upright)     → vertical-rl + text-orientation:upright
+            //   vert270    — bottom-to-top, glyphs rotated 90° CCW  → vertical-rl + rotate(180deg)
+            //   mongolianVert — left-to-right columns               → vertical-lr (best-effort)
+            //   wordArtVert   — stacked upright                     → vertical-rl + upright (best-effort)
+            string vertStyle = "";
+            var vertVal = bodyPr?.Vertical?.HasValue == true ? bodyPr.Vertical.InnerText : null;
+            switch (vertVal)
+            {
+                case "vert":
+                    vertStyle = "writing-mode:vertical-rl;";
+                    break;
+                case "eaVert":
+                    vertStyle = "writing-mode:vertical-rl;text-orientation:upright;";
+                    break;
+                case "vert270":
+                    vertStyle = "writing-mode:vertical-rl;transform:rotate(180deg);";
+                    break;
+                case "mongolianVert":
+                    vertStyle = "writing-mode:vertical-lr;text-orientation:upright;";
+                    break;
+                case "wordArtVert":
+                case "wordArtVertRtl":
+                    vertStyle = "writing-mode:vertical-rl;text-orientation:upright;";
+                    break;
+            }
+
+            // Text-body rotation: <a:bodyPr rot="..."/> rotates the whole text body
+            // about the text-box center (units = 60000ths of a degree). This is an
+            // ADDITIONAL rotation on top of any shape-container rotation (xfrm rot),
+            // and does NOT change the shape box rectangle — only the text rotates,
+            // overflowing the box like PowerPoint. `vert` (writing-mode) and `rot`
+            // are normally mutually exclusive; if `vert270` already set a transform
+            // we append the bodyPr rotation rather than overwrite it.
+            string rotStyle = "";
+            if (bodyPr?.Rotation?.HasValue == true && bodyPr.Rotation.Value != 0)
+            {
+                var rotDeg = bodyPr.Rotation.Value / 60000.0;
+                if (vertStyle.Contains("transform:rotate("))
+                {
+                    // vert270 path: compose with its existing rotate(180deg)
+                    vertStyle = vertStyle.Replace("transform:rotate(180deg);",
+                        $"transform:rotate({(180 + rotDeg):0.##}deg);transform-origin:center center;");
+                }
+                else
+                {
+                    rotStyle = $"transform:rotate({rotDeg:0.##}deg);transform-origin:center center;";
+                }
+            }
+
+            // Horizontal block centering: <a:bodyPr anchorCtr="1"/> centers the
+            // text BLOCK horizontally within the text frame, independent of each
+            // paragraph's algn. PowerPoint centers short left-aligned text in a wide
+            // shape. The `.shape-text` flex column stretches children full-width by
+            // default; add `align-items:center` AND the `anchor-ctr` class (whose CSS
+            // rule shrink-wraps the otherwise width:100% .para divs) so the block
+            // visibly centers like PowerPoint instead of staying left-flush.
+            bool anchorCtr = bodyPr?.AnchorCenter?.Value == true;
+            string anchorCtrStyle = anchorCtr ? "align-items:center;" : "";
+
             // wrap=none: suppress the .shape inherited `white-space:pre-wrap`
             // on the inner text container so the line extends horizontally
             // rather than wrapping inside the shape's width box.
             var wrapNoneStyle = wrapNone ? "white-space:nowrap;overflow:visible;" : "";
-            var textStyle = !string.IsNullOrEmpty(flipStyle) || !string.IsNullOrEmpty(clipPathCss) || !string.IsNullOrEmpty(rtlColStyle) || !string.IsNullOrEmpty(wrapNoneStyle)
-                ? $" style=\"{flipStyle}{rtlColStyle}{wrapNoneStyle}{(string.IsNullOrEmpty(clipPathCss) ? "" : "position:relative;")}\""
-                : "";
-            sb.Append($"<div class=\"shape-text valign-{valign}\"{textStyle}>");
 
-            RenderTextBody(sb, shape.TextBody, themeColors, shape, part);
+            // Multi-column text: <a:bodyPr numCol="N" spcCol="EMU"/> lays the
+            // text body out in N columns. CSS column-count is INERT on a flex
+            // container, and `.shape-text` is display:flex (for valign). So the
+            // columns CSS must live on a BLOCK-level wrapper INSIDE the flex div
+            // — the flex parent still handles vertical anchoring while the inner
+            // block establishes the multi-column formatting context.
+            // column-fill:auto + a BOUNDED height make PowerPoint's newspaper-style
+            // sequential fill (column 1 filled top-to-bottom before column 2) instead
+            // of the CSS default `balance` (even split). The wrapper is a block child
+            // of the display:flex .shape-text; a flex child's height:100% does not
+            // reliably resolve into a definite height for column-fill, so we set an
+            // explicit height equal to the shape's text content box (shape ext height
+            // minus the top+bottom body insets), in pt — the same insets used above
+            // for the text-frame padding.
+            string columnStyle = "";
+            if (bodyPr?.ColumnCount?.HasValue == true && bodyPr.ColumnCount.Value > 1)
+            {
+                columnStyle = $"column-count:{bodyPr.ColumnCount.Value};column-fill:auto;";
+                if (bodyPr.ColumnSpacing?.HasValue == true)
+                    columnStyle += $"column-gap:{Units.EmuToPt(bodyPr.ColumnSpacing.Value):0.##}pt;";
+                var contentHeightEmu = cy - tIns - bIns;
+                if (contentHeightEmu > 0)
+                    columnStyle += $"height:{Units.EmuToPt(contentHeightEmu):0.##}pt;";
+            }
+
+            var textStyle = !string.IsNullOrEmpty(flipStyle) || !string.IsNullOrEmpty(clipPathCss) || !string.IsNullOrEmpty(rtlColStyle) || !string.IsNullOrEmpty(wrapNoneStyle) || !string.IsNullOrEmpty(vertStyle) || !string.IsNullOrEmpty(rotStyle) || !string.IsNullOrEmpty(anchorCtrStyle)
+                ? $" style=\"{flipStyle}{rtlColStyle}{vertStyle}{rotStyle}{wrapNoneStyle}{anchorCtrStyle}{(string.IsNullOrEmpty(clipPathCss) ? "" : "position:relative;")}\""
+                : "";
+            var anchorCtrClass = anchorCtr ? " anchor-ctr" : "";
+            // Vertical text (writing-mode) rotates the flex main axis to horizontal,
+            // so valign-* (justify-content) now anchors the text column HORIZONTALLY
+            // — which matches PowerPoint (anchor="ctr" centers a vert column across
+            // the frame width). But a width:100% .para fills that axis and blocks the
+            // centering, so flag the shape to shrink-wrap its paragraphs (same trick
+            // the anchor-ctr CSS uses).
+            var vertTextClass = !string.IsNullOrEmpty(vertStyle) ? " has-vert-text" : "";
+            sb.Append($"<div class=\"shape-text valign-{valign}{anchorCtrClass}{vertTextClass}\"{textStyle}>");
+
+            // Block-level column wrapper: column-count works here (normal block
+            // formatting context), unlike on the flex .shape-text parent.
+            if (!string.IsNullOrEmpty(columnStyle))
+                sb.Append($"<div class=\"text-columns\" style=\"display:block;width:100%;{columnStyle}\">");
+
+            // R11-3: pass the shape's <p:style>/<a:fontRef> schemeClr down as the
+            // final fallback run color (used only when no explicit/inherited color).
+            var fontRefDefaultColor = ResolveStyleRefSchemeColor(shape.ShapeStyle?.FontReference, themeColors);
+            RenderTextBody(sb, shape.TextBody, themeColors, shape, part, fontRefDefaultColor, slideNumber);
+
+            if (!string.IsNullOrEmpty(columnStyle))
+                sb.Append("</div>");
             sb.Append("</div>");
+        }
+
+        // R23-B: SVG gradient-stroke overlay for rounded / clipped gradient outlines.
+        // border-image can't follow border-radius (CSS ignores it), so stroke a
+        // geometry-matching shape with stroke=url(#grad) — same approach the
+        // connector gradient stroke uses.
+        if (gradOutlineSvg != null)
+        {
+            var sep = gradOutlineSvg.IndexOf('|');
+            var strokeRef = gradOutlineSvg[..sep];
+            var gradDef = gradOutlineSvg[(sep + 1)..];
+            var bw = gradOutlineW;
+            sb.Append("<svg style=\"position:absolute;inset:0;width:100%;height:100%;overflow:visible\"><defs>");
+            sb.Append(gradDef);
+            sb.Append("</defs>");
+            if (!string.IsNullOrEmpty(clipPathCss) && clipPathCss.StartsWith("clip-path:polygon("))
+            {
+                var polyStr = clipPathCss["clip-path:polygon(".Length..^1];
+                var svgPoints = polyStr.Replace("%", "");
+                // viewBox 0..100 + non-scaling-stroke keeps the polygon in % space.
+                sb.Append("</svg>");
+                sb.Append($"<svg style=\"position:absolute;inset:0;width:100%;height:100%;overflow:visible\" viewBox=\"0 0 100 100\" preserveAspectRatio=\"none\"><defs>{gradDef}</defs>");
+                sb.Append($"<polygon points=\"{svgPoints}\" fill=\"none\" stroke=\"{strokeRef}\" stroke-width=\"{bw:0.##}pt\" vector-effect=\"non-scaling-stroke\"/>");
+            }
+            else
+            {
+                var rxMatch = System.Text.RegularExpressions.Regex.Match(borderRadiusCss, @"border-radius:([\d.]+)");
+                var rx = rxMatch.Success ? rxMatch.Groups[1].Value : "0";
+                sb.Append($"<rect x=\"{bw / 2:0.##}pt\" y=\"{bw / 2:0.##}pt\" width=\"calc(100% - {bw:0.##}pt)\" height=\"calc(100% - {bw:0.##}pt)\" rx=\"{rx}pt\" ry=\"{rx}pt\" fill=\"none\" stroke=\"{strokeRef}\" stroke-width=\"{bw:0.##}pt\"/>");
+            }
+            sb.Append("</svg>");
         }
 
         // SVG border overlay for non-solid outlines (dashed, dotted, dashDot etc.)
         if (parsedOutline != null && parsedOutline.Value.dashType != "solid")
         {
-            var (bw, dt, bc) = parsedOutline.Value;
+            var (bw, dt, bc, cap, _, join) = parsedOutline.Value;
             var dashArr = DashTypeToSvgDasharray(dt, bw);
             var dashAttr = !string.IsNullOrEmpty(dashArr) ? $" stroke-dasharray=\"{dashArr}\"" : "";
+            var linecap = CapToSvgLinecap(cap);
+            var linejoinAttr = $" stroke-linejoin=\"{join}\"";
             var safeColor = CssSanitizeColor(bc);
 
             if (!string.IsNullOrEmpty(clipPathCss) && clipPathCss.StartsWith("clip-path:polygon("))
@@ -438,7 +874,7 @@ public partial class PowerPointHandler
                 var polyStr = clipPathCss["clip-path:polygon(".Length..^1];
                 var svgPoints = polyStr.Replace("%", "");
                 sb.Append($"<svg style=\"position:absolute;inset:0;width:100%;height:100%;overflow:visible\" viewBox=\"0 0 100 100\" preserveAspectRatio=\"none\">");
-                sb.Append($"<polygon points=\"{svgPoints}\" fill=\"none\" stroke=\"{safeColor}\" stroke-width=\"{bw:0.##}pt\" vector-effect=\"non-scaling-stroke\" stroke-linecap=\"butt\"{dashAttr}/>");
+                sb.Append($"<polygon points=\"{svgPoints}\" fill=\"none\" stroke=\"{safeColor}\" stroke-width=\"{bw:0.##}pt\" vector-effect=\"non-scaling-stroke\" stroke-linecap=\"{linecap}\"{linejoinAttr}{dashAttr}/>");
                 sb.Append("</svg>");
             }
             else if (!string.IsNullOrEmpty(borderRadiusCss))
@@ -447,7 +883,7 @@ public partial class PowerPointHandler
                 var rxMatch = System.Text.RegularExpressions.Regex.Match(borderRadiusCss, @"border-radius:([\d.]+)");
                 var rx = rxMatch.Success ? rxMatch.Groups[1].Value : "0";
                 sb.Append($"<svg style=\"position:absolute;inset:0;width:100%;height:100%;overflow:visible\">");
-                sb.Append($"<rect x=\"{bw / 2:0.##}pt\" y=\"{bw / 2:0.##}pt\" width=\"calc(100% - {bw:0.##}pt)\" height=\"calc(100% - {bw:0.##}pt)\" rx=\"{rx}\" ry=\"{rx}\" fill=\"none\" stroke=\"{safeColor}\" stroke-width=\"{bw:0.##}pt\" stroke-linecap=\"butt\"{dashAttr}/>");
+                sb.Append($"<rect x=\"{bw / 2:0.##}pt\" y=\"{bw / 2:0.##}pt\" width=\"calc(100% - {bw:0.##}pt)\" height=\"calc(100% - {bw:0.##}pt)\" rx=\"{rx}pt\" ry=\"{rx}pt\" fill=\"none\" stroke=\"{safeColor}\" stroke-width=\"{bw:0.##}pt\" stroke-linecap=\"{linecap}\"{linejoinAttr}{dashAttr}/>");
                 sb.Append("</svg>");
             }
             else if (presetGeom?.Preset?.InnerText == "ellipse")
@@ -455,7 +891,7 @@ public partial class PowerPointHandler
                 // Ellipse — size in pt so stroke-width matches CSS border path.
                 // CONSISTENCY(shape-stroke-unit): keep stroke-width in pt across solid/non-solid paths.
                 sb.Append($"<svg style=\"position:absolute;inset:0;width:100%;height:100%;overflow:visible\">");
-                sb.Append($"<ellipse cx=\"50%\" cy=\"50%\" rx=\"calc(50% - {bw / 2:0.##}pt)\" ry=\"calc(50% - {bw / 2:0.##}pt)\" fill=\"none\" stroke=\"{safeColor}\" stroke-width=\"{bw:0.##}pt\" stroke-linecap=\"butt\"{dashAttr}/>");
+                sb.Append($"<ellipse cx=\"50%\" cy=\"50%\" rx=\"calc(50% - {bw / 2:0.##}pt)\" ry=\"calc(50% - {bw / 2:0.##}pt)\" fill=\"none\" stroke=\"{safeColor}\" stroke-width=\"{bw:0.##}pt\" stroke-linecap=\"{linecap}\"{dashAttr}/>");
                 sb.Append("</svg>");
             }
             else
@@ -465,7 +901,7 @@ public partial class PowerPointHandler
                 // sits entirely inside the content box (box-sizing:border-box equivalent).
                 // CONSISTENCY(shape-stroke-unit): keep stroke-width in pt across solid/non-solid paths.
                 sb.Append($"<svg style=\"position:absolute;inset:0;width:100%;height:100%;overflow:visible\">");
-                sb.Append($"<rect x=\"{bw / 2:0.##}pt\" y=\"{bw / 2:0.##}pt\" width=\"calc(100% - {bw:0.##}pt)\" height=\"calc(100% - {bw:0.##}pt)\" fill=\"none\" stroke=\"{safeColor}\" stroke-width=\"{bw:0.##}pt\" stroke-linecap=\"butt\"{dashAttr}/>");
+                sb.Append($"<rect x=\"{bw / 2:0.##}pt\" y=\"{bw / 2:0.##}pt\" width=\"calc(100% - {bw:0.##}pt)\" height=\"calc(100% - {bw:0.##}pt)\" fill=\"none\" stroke=\"{safeColor}\" stroke-width=\"{bw:0.##}pt\" stroke-linecap=\"{linecap}\"{linejoinAttr}{dashAttr}/>");
                 sb.Append("</svg>");
             }
         }
@@ -477,23 +913,27 @@ public partial class PowerPointHandler
     }
 
     // ==================== Placeholder Position Inheritance ====================
+    // (Slot matching + frame/placeholder resolution moved to SlideComposition —
+    // the shared interpreter of the master/layout/slide model, issue #466.
+    // What stays below are renderer-only helpers: inherited text anchor and
+    // the default-position fallback for unmatched placeholders.)
 
     /// <summary>
-    /// When a shape has no Transform2D, try to find position from matching placeholder
-    /// on the slide layout or slide master (OOXML placeholder inheritance chain).
+    /// Resolve the text vertical anchor (<a:bodyPr anchor="…">) for a placeholder
+    /// shape whose own bodyPr declares no anchor, walking the layout then master
+    /// matching placeholder (same ph type/idx matching as ResolveInheritedPosition).
+    /// Returns the first ancestor bodyPr that carries an anchor attribute
+    /// ("t" | "ctr" | "b"), or null if none specify one.
     /// </summary>
-    private static (long x, long y, long cx, long cy)? ResolveInheritedPosition(Shape shape, OpenXmlPart part)
+    private static string? ResolveInheritedAnchor(Shape shape, OpenXmlPart part)
     {
         var ph = shape.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties
             ?.GetFirstChild<PlaceholderShape>();
-
-        // Only placeholder shapes can inherit position from layout/master
         if (ph == null) return null;
 
         var slidePart = part as SlidePart;
         if (slidePart == null) return null;
 
-        // Search layout then master for a matching placeholder
         var layoutShapeTree = slidePart.SlideLayoutPart?.SlideLayout?.CommonSlideData?.ShapeTree;
         var masterShapeTree = slidePart.SlideLayoutPart?.SlideMasterPart?.SlideMaster?.CommonSlideData?.ShapeTree;
 
@@ -505,53 +945,17 @@ public partial class PowerPointHandler
                 var candidatePh = candidate.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties
                     ?.GetFirstChild<PlaceholderShape>();
                 if (candidatePh == null) continue;
+                if (!SlideComposition.PlaceholderMatches(ph, candidatePh)) continue;
 
-                if (!PlaceholderMatches(ph, candidatePh)) continue;
-
-                var cxfrm = candidate.ShapeProperties?.Transform2D;
-                if (cxfrm?.Offset != null && cxfrm?.Extents != null)
-                {
-                    return (
-                        cxfrm.Offset.X?.Value ?? 0,
-                        cxfrm.Offset.Y?.Value ?? 0,
-                        cxfrm.Extents.Cx?.Value ?? 0,
-                        cxfrm.Extents.Cy?.Value ?? 0
-                    );
-                }
+                var candBodyPr = candidate.TextBody?.Elements<Drawing.BodyProperties>().FirstOrDefault();
+                if (candBodyPr?.Anchor?.HasValue == true)
+                    return candBodyPr.Anchor.InnerText;
+                // Matched this ancestor but it has no anchor → fall through to
+                // the next ancestor (layout matched but silent → consult master).
             }
         }
 
         return null;
-    }
-
-    /// <summary>
-    /// Check if two placeholder shapes match by type and/or index.
-    /// </summary>
-    private static bool PlaceholderMatches(PlaceholderShape slidePh, PlaceholderShape layoutPh)
-    {
-        // Match by index first (most specific)
-        if (slidePh.Index?.HasValue == true && layoutPh.Index?.HasValue == true)
-            return slidePh.Index.Value == layoutPh.Index.Value;
-
-        // Match by type
-        if (slidePh.Type?.HasValue == true && layoutPh.Type?.HasValue == true)
-            return slidePh.Type.Value == layoutPh.Type.Value;
-
-        // If slide ph has no type/idx, match by name or consider it a body placeholder
-        // Default placeholder type (when type is omitted) is "body" per OOXML spec
-        if (slidePh.Type?.HasValue != true && slidePh.Index?.HasValue != true)
-        {
-            // A typeless/indexless placeholder matches title if the layout has title,
-            // or body/subtitle by convention
-            if (layoutPh.Type?.HasValue == true)
-            {
-                var lt = layoutPh.Type.Value;
-                return lt == PlaceholderValues.Title || lt == PlaceholderValues.CenteredTitle
-                    || lt == PlaceholderValues.SubTitle || lt == PlaceholderValues.Body;
-            }
-        }
-
-        return false;
     }
 
     /// <summary>
@@ -627,22 +1031,19 @@ public partial class PowerPointHandler
         "star5" => (0.28, 0.28, 0.28, 0.28),
         "star6" => (0.25, 0.25, 0.25, 0.25),
         "star8" or "star10" or "star12" => (0.20, 0.20, 0.20, 0.20),
-        "hexagon" => (0.25, 0.10, 0.25, 0.10),
         "pentagon" => (0.12, 0.12, 0.12, 0),
         "heptagon" or "octagon" or "decagon" or "dodecagon" => (0.08, 0.08, 0.08, 0.08),
-        "parallelogram" => (0.15, 0, 0.15, 0),
-        "trapezoid" => (0.12, 0, 0.12, 0),
         "rightArrow" or "notchedRightArrow" => (0, 0.20, 0.25, 0.20),
         "leftArrow" => (0.25, 0.20, 0, 0.20),
         "upArrow" => (0.20, 0.25, 0.20, 0),
         "downArrow" => (0.20, 0, 0.20, 0.25),
-        "chevron" or "homePlate" => (0, 0, 0.15, 0),
         "heart" => (0.15, 0.15, 0.15, 0.15),
         "plus" or "cross" => (0.10, 0.10, 0.10, 0.10),
         "cloud" or "cloudCallout" => (0.12, 0.12, 0.12, 0.12),
         "sun" => (0.20, 0.20, 0.20, 0.20),
         "moon" => (0.15, 0, 0, 0),
         "cube" => (0, 0.08, 0.08, 0),
+        "ellipse" => (0.15, 0.15, 0.15, 0.15),
         "donut" => (0.25, 0.25, 0.25, 0.25),
         "roundRect" => (0.07, 0.07, 0.07, 0.07),
         "wedgeRectCallout" or "wedgeRoundRectCallout" or "wedgeEllipseCallout" => (0.08, 0.08, 0.08, 0.08),
@@ -688,7 +1089,7 @@ public partial class PowerPointHandler
                     var cPh = candidate.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties
                         ?.GetFirstChild<PlaceholderShape>();
                     if (cPh == null) continue;
-                    if (!PlaceholderMatches(ph, cPh)) continue;
+                    if (!SlideComposition.PlaceholderMatches(ph, cPh)) continue;
 
                     // Check candidate's list style at the correct level
                     var cLstStyle = candidate.TextBody?.GetFirstChild<Drawing.ListStyle>();
@@ -727,6 +1128,129 @@ public partial class PowerPointHandler
     }
 
     /// <summary>
+    /// R7-2: Resolve the inherited default run COLOR for a placeholder shape, walking the
+    /// same inheritance chain as ResolvePlaceholderFontSize (shape lstStyle → layout/master
+    /// placeholder → master text styles). Returns the defRPr solidFill resolved to a hex/theme
+    /// CSS color, or null if no layer carries a color. Mirrors the size resolver so a master
+    /// bodyStyle defRPr solidFill propagates to body placeholders in HTML preview.
+    /// </summary>
+    private static string? ResolvePlaceholderDefaultColor(Shape shape, OpenXmlPart part,
+        Dictionary<string, string> themeColors, int level = 0)
+    {
+        var defRp = ResolvePlaceholderDefRp(shape, part, level,
+            dr => dr.GetFirstChild<Drawing.SolidFill>() != null);
+        var fill = defRp?.GetFirstChild<Drawing.SolidFill>();
+        return ResolveFillColor(fill, themeColors);
+    }
+
+    /// <summary>
+    /// R7-3: Resolve the inherited default line-spacing for a placeholder shape from the same
+    /// inheritance chain. Returns the master/layout defRPr-level lnSpc as a CSS line-height
+    /// fragment (e.g. "line-height:2") or null when no layer specifies lnSpc.
+    /// </summary>
+    private static string? ResolvePlaceholderLineSpacing(Shape shape, OpenXmlPart part, int level = 0)
+    {
+        var lvlPpr = ResolvePlaceholderLevelPpr(shape, part, level,
+            p => p.GetFirstChild<Drawing.LineSpacing>() != null);
+        var lnSpc = lvlPpr?.GetFirstChild<Drawing.LineSpacing>();
+        if (lnSpc == null) return null;
+        var pct = lnSpc.GetFirstChild<Drawing.SpacingPercent>().PercentVal();
+        if (pct.HasValue) return $"line-height:{pct.Value / 100000.0:0.##}";
+        var pts = lnSpc.GetFirstChild<Drawing.SpacingPoints>()?.Val?.Value;
+        if (pts.HasValue) return $"line-height:{pts.Value / 100.0:0.##}pt";
+        return null;
+    }
+
+    /// <summary>
+    /// Shared inheritance walk for placeholder default-run-property resolution. Walks
+    /// shape lstStyle → layout/master matching placeholder lstStyle → master text styles
+    /// and returns the first level paragraph-properties element matching <paramref name="match"/>.
+    /// </summary>
+    private static Drawing.DefaultRunProperties? ResolvePlaceholderDefRp(Shape shape, OpenXmlPart part,
+        int level, Func<Drawing.DefaultRunProperties, bool> match)
+    {
+        var lvlPpr = ResolvePlaceholderLevelPpr(shape, part, level,
+            p => p.GetFirstChild<Drawing.DefaultRunProperties>() is { } dr && match(dr));
+        return lvlPpr?.GetFirstChild<Drawing.DefaultRunProperties>();
+    }
+
+    /// <summary>
+    /// Shared inheritance walk that returns the first level-paragraph-properties element
+    /// (Level1ParagraphProperties etc.) in the placeholder chain matching <paramref name="match"/>.
+    /// </summary>
+    private static OpenXmlElement? ResolvePlaceholderLevelPpr(Shape shape, OpenXmlPart part,
+        int level, Func<OpenXmlElement, bool> match)
+    {
+        // 1. Shape's own list style. This applies to EVERY shape, placeholder or
+        // not — a plain text box carries its alignment/defRPr in its own
+        // <a:lstStyle>/<a:lvlNpPr> just as often (a layout's slide-number box
+        // with lvl1pPr algn="r" and no paragraph pPr rendered left-aligned
+        // because the placeholder gate below short-circuited this step).
+        var lstStyle = shape.TextBody?.GetFirstChild<Drawing.ListStyle>();
+        if (GetLevelPpr(lstStyle, level) is { } own && match(own)) return own;
+
+        var ph = shape.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties
+            ?.GetFirstChild<PlaceholderShape>();
+        if (ph == null) return null;
+
+        var phType = ph.Type?.HasValue == true ? ph.Type.Value : PlaceholderValues.Body;
+        bool isTitle = phType == PlaceholderValues.Title || phType == PlaceholderValues.CenteredTitle;
+        bool isSubTitle = phType == PlaceholderValues.SubTitle;
+
+        if (part is SlidePart slidePart)
+        {
+            var layoutTree = slidePart.SlideLayoutPart?.SlideLayout?.CommonSlideData?.ShapeTree;
+            var masterTree = slidePart.SlideLayoutPart?.SlideMasterPart?.SlideMaster?.CommonSlideData?.ShapeTree;
+            foreach (var tree in new[] { layoutTree, masterTree })
+            {
+                if (tree == null) continue;
+                foreach (var candidate in tree.Elements<Shape>())
+                {
+                    var cPh = candidate.NonVisualShapeProperties?.ApplicationNonVisualDrawingProperties
+                        ?.GetFirstChild<PlaceholderShape>();
+                    if (cPh == null) continue;
+                    if (!SlideComposition.PlaceholderMatches(ph, cPh)) continue;
+                    var cLstStyle = candidate.TextBody?.GetFirstChild<Drawing.ListStyle>();
+                    if (GetLevelPpr(cLstStyle, level) is { } cppr && match(cppr)) return cppr;
+                }
+            }
+
+            var masterTxStyles = slidePart.SlideLayoutPart?.SlideMasterPart?.SlideMaster?.TextStyles;
+            if (masterTxStyles != null)
+            {
+                OpenXmlCompositeElement? styleList = isTitle ? masterTxStyles.TitleStyle
+                    : (isSubTitle || phType == PlaceholderValues.Body || phType == PlaceholderValues.Object)
+                        ? masterTxStyles.BodyStyle
+                        : masterTxStyles.OtherStyle;
+                if (GetLevelPpr(styleList, level) is { } sppr && match(sppr)) return sppr;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Get the level paragraph-properties element (Level1ParagraphProperties etc.) for a
+    /// given level from a list style or text style element.
+    /// </summary>
+    private static OpenXmlElement? GetLevelPpr(OpenXmlCompositeElement? styleList, int level)
+    {
+        if (styleList == null) return null;
+        return level switch
+        {
+            0 => styleList.GetFirstChild<Drawing.Level1ParagraphProperties>(),
+            1 => styleList.GetFirstChild<Drawing.Level2ParagraphProperties>(),
+            2 => styleList.GetFirstChild<Drawing.Level3ParagraphProperties>(),
+            3 => styleList.GetFirstChild<Drawing.Level4ParagraphProperties>(),
+            4 => styleList.GetFirstChild<Drawing.Level5ParagraphProperties>(),
+            5 => styleList.GetFirstChild<Drawing.Level6ParagraphProperties>(),
+            6 => styleList.GetFirstChild<Drawing.Level7ParagraphProperties>(),
+            7 => styleList.GetFirstChild<Drawing.Level8ParagraphProperties>(),
+            8 => styleList.GetFirstChild<Drawing.Level9ParagraphProperties>(),
+            _ => styleList.GetFirstChild<Drawing.Level1ParagraphProperties>(),
+        };
+    }
+
+    /// <summary>
     /// Get the DefaultRunProperties for a given paragraph level (0-8) from a list style or text style element.
     /// Maps level 0 → Level1ParagraphProperties, level 1 → Level2ParagraphProperties, etc.
     /// </summary>
@@ -752,6 +1276,33 @@ public partial class PowerPointHandler
     // ==================== Picture Rendering ====================
 
     /// <summary>
+    /// Compute the hue angle (degrees, 0-360) of an RRGGBB hex color. Used to
+    /// approximate a duotone recolor in CSS via sepia + hue-rotate toward the
+    /// target color's hue. sepia produces a brownish base (~hue 35°), so the
+    /// emitted rotation is relative to that.
+    /// </summary>
+    private static double RgbHexToHueDeg(string hex)
+    {
+        var clean = hex.TrimStart('#');
+        if (clean.Length < 6) return 0.0;
+        var (r, g, b) = ColorMath.HexToRgb(clean[..6]);
+        double rf = r / 255.0, gf = g / 255.0, bf = b / 255.0;
+        double max = Math.Max(rf, Math.Max(gf, bf)), min = Math.Min(rf, Math.Min(gf, bf));
+        double delta = max - min;
+        if (delta < 1e-6) return 0.0;
+        double hue;
+        if (max == rf) hue = ((gf - bf) / delta) % 6;
+        else if (max == gf) hue = (bf - rf) / delta + 2;
+        else hue = (rf - gf) / delta + 4;
+        hue *= 60;
+        if (hue < 0) hue += 360;
+        // sepia base hue is ~35°; rotate from there toward the target hue.
+        var rotate = hue - 35;
+        if (rotate < 0) rotate += 360;
+        return rotate;
+    }
+
+    /// <summary>
     /// Render a picture element to HTML. When called from a group, pass overridePos
     /// with the adjusted coordinates — the original element is NEVER modified.
     /// </summary>
@@ -761,12 +1312,62 @@ public partial class PowerPointHandler
     {
         var dataPathAttr = string.IsNullOrEmpty(dataPath) ? "" : $" data-path=\"{HtmlEncode(dataPath)}\"";
         var xfrm = pic.ShapeProperties?.Transform2D;
-        if (xfrm?.Offset == null || xfrm?.Extents == null) return;
+        var hasOwnXfrm = xfrm?.Offset != null && xfrm?.Extents != null;
+        // A picture filled into a picture placeholder (PowerPoint "click icon to
+        // add picture") carries <p:ph> and an empty spPr: its frame is inherited
+        // from the layout/master slot, exactly like a placeholder <p:sp> —
+        // resolved through the shared SlideComposition interpreter (issue #466).
+        var pos = overridePos;
+        if (pos == null)
+        {
+            if (hasOwnXfrm)
+            {
+                pos = (xfrm!.Offset!.X?.Value ?? 0, xfrm.Offset.Y?.Value ?? 0,
+                    xfrm.Extents!.Cx?.Value ?? 0, xfrm.Extents.Cy?.Value ?? 0);
+            }
+            else if (slidePart is SlidePart picSlidePart)
+            {
+                var picPh = pic.NonVisualPictureProperties?.ApplicationNonVisualDrawingProperties
+                    ?.GetFirstChild<PlaceholderShape>();
+                var inheritedFrame = SlideComposition.ResolveInheritedFrame(picPh, picSlidePart);
+                if (inheritedFrame != null)
+                    pos = (inheritedFrame.X, inheritedFrame.Y, inheritedFrame.Cx, inheritedFrame.Cy);
+            }
+        }
+        if (pos == null) return;
+        var (x, y, cx, cy) = pos.Value;
 
-        var x = overridePos?.x ?? xfrm.Offset.X?.Value ?? 0;
-        var y = overridePos?.y ?? xfrm.Offset.Y?.Value ?? 0;
-        var cx = overridePos?.cx ?? xfrm.Extents.Cx?.Value ?? 0;
-        var cy = overridePos?.cy ?? xfrm.Extents.Cy?.Value ?? 0;
+        // Picture-level hyperlink → wrap the picture <div> in <a> for clickability in
+        // HTML preview. CONSISTENCY(shape-picture-parity): RenderShape already does
+        // this for shapes (and NodeBuilder surfaces Format["link"] for pictures), but
+        // RenderPicture dropped it — a hyperlinked image rendered un-clickable. Same
+        // rules: external URLs only; internal slide-jump (ppaction://hlinksldjump) and
+        // unsafe schemes (javascript:/data: …) are skipped.
+        string? picHrefUrl = null;
+        string? picHrefTooltip = null;
+        {
+            var nvHlink = pic.NonVisualPictureProperties?.NonVisualDrawingProperties
+                ?.GetFirstChild<Drawing.HyperlinkOnClick>();
+            if (nvHlink != null)
+            {
+                picHrefTooltip = nvHlink.Tooltip?.Value;
+                var action = nvHlink.Action?.Value;
+                var hlId = nvHlink.Id?.Value;
+                if (string.IsNullOrEmpty(action) || !action.Contains("hlink"))
+                {
+                    if (!string.IsNullOrEmpty(hlId))
+                    {
+                        try
+                        {
+                            var rel = slidePart.HyperlinkRelationships.FirstOrDefault(r => r.Id == hlId);
+                            if (rel?.Uri != null && Core.HyperlinkUriValidator.IsSafeScheme(rel.Uri.ToString()))
+                                picHrefUrl = rel.Uri.ToString();
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
 
         var styles = new List<string>
         {
@@ -776,24 +1377,85 @@ public partial class PowerPointHandler
             $"height:{Units.EmuToPt(cy)}pt"
         };
 
+        // Transform chain (rotation + 3D) — combined into one transform property.
+        var picTransforms = new List<string>();
+
         // Rotation
-        if (xfrm.Rotation != null && xfrm.Rotation.Value != 0)
-            styles.Add($"transform:rotate({xfrm.Rotation.Value / 60000.0:0.##}deg)");
+        if (xfrm?.Rotation != null && xfrm.Rotation.Value != 0)
+            picTransforms.Add($"rotate({xfrm.Rotation.Value / 60000.0:0.##}deg)");
+
+        // Flip — CONSISTENCY(shape-picture-parity): mirror RenderShape's flip
+        // block (rotate before scale). A flipH/flipV picture mirrors in real
+        // PowerPoint, so view html must do the same.
+        if (xfrm?.HorizontalFlip?.Value == true && xfrm.VerticalFlip?.Value == true)
+            picTransforms.Add("scale(-1,-1)");
+        else if (xfrm?.HorizontalFlip?.Value == true)
+            picTransforms.Add("scaleX(-1)");
+        else if (xfrm?.VerticalFlip?.Value == true)
+            picTransforms.Add("scaleY(-1)");
+
+        // 3D rotation (scene3d camera rotation) → CSS perspective transform.
+        // CONSISTENCY(shape-picture-parity): mirror RenderShape's scene3d block.
+        var picScene3d = pic.ShapeProperties?.GetFirstChild<Drawing.Scene3DType>();
+        var picCam = picScene3d?.Camera;
+        var picRot3d = picCam?.Rotation;
+        if (picRot3d != null)
+        {
+            var rx = (picRot3d.Latitude?.Value ?? 0) / 60000.0;
+            var ry = (picRot3d.Longitude?.Value ?? 0) / 60000.0;
+            var rz = (picRot3d.Revolution?.Value ?? 0) / 60000.0;
+            if (rx != 0 || ry != 0 || rz != 0)
+            {
+                styles.Add("perspective:800px");
+                if (rx != 0) picTransforms.Add($"rotateX({rx:0.##}deg)");
+                if (ry != 0) picTransforms.Add($"rotateY({ry:0.##}deg)");
+                if (rz != 0) picTransforms.Add($"rotateZ({rz:0.##}deg)");
+            }
+        }
+
+        if (picTransforms.Count > 0)
+            styles.Add($"transform:{string.Join(" ", picTransforms)}");
 
         // Border
         var outline = pic.ShapeProperties?.GetFirstChild<Drawing.Outline>();
+        // Parse once so a non-solid dash (dot/dashDot/lgDash...) can be rendered as an
+        // accurate SVG stroke-dasharray overlay below — exactly as RenderShape does.
+        // OutlineToCss collapses every non-solid dash to a generic CSS border-style
+        // (dashed/dotted) that cannot express e.g. dashDot, so a picture border looked
+        // wrong vs PowerPoint (and vs a sibling shape with the same a:ln).
+        var parsedPicOutline = outline != null ? ParseOutline(outline, themeColors) : null;
         if (outline != null)
         {
-            var borderCss = OutlineToCss(outline, themeColors);
-            if (!string.IsNullOrEmpty(borderCss))
-                styles.Add(borderCss);
+            // Solid (or unparseable) → CSS border as before. Non-solid is deferred to
+            // the SVG overlay appended just before the picture's closing </div>.
+            if (parsedPicOutline == null || parsedPicOutline.Value.dashType == "solid")
+            {
+                var borderCss = OutlineToCss(outline, themeColors);
+                if (!string.IsNullOrEmpty(borderCss))
+                    styles.Add(borderCss);
+            }
+        }
+        else
+        {
+            // Style-matrix lnRef fallback (parity with RenderShape): a "Picture Style"
+            // preset (Picture Format → Picture Styles) encodes its border as
+            // p:style/a:lnRef into the theme line-style matrix with no explicit a:ln.
+            // RenderPicture previously ignored pic.ShapeStyle entirely, so a styled
+            // picture rendered with no border.
+            var lnRefCss = GetStyleLineRefCss(pic.ShapeStyle, slidePart, themeColors);
+            if (!string.IsNullOrEmpty(lnRefCss))
+                styles.Add(lnRefCss);
         }
 
         // Effects: brightness, contrast, glow, shadow, opacity all roll
         // into one CSS `filter` property (drop-shadow / brightness /
         // contrast) so they compose. Mirror the shape renderer above:
         // shadowCss + glowCss merged into filter:..., reflection separate.
-        var effectList = pic.ShapeProperties?.GetFirstChild<Drawing.EffectList>();
+        // Style-matrix effectRef fallback (parity with RenderShape): a Picture Style
+        // preset encodes its shadow/glow as p:style/a:effectRef with no explicit
+        // effectLst — resolve it the same way shapes do.
+        var effectList = pic.ShapeProperties?.GetFirstChild<Drawing.EffectList>()
+            ?? ResolveStyleEffectRefList(pic.ShapeStyle, slidePart);
         var shadowCss = EffectListToShadowCss(effectList, themeColors);
         var glowCss = EffectListToGlowCss(effectList, themeColors);
 
@@ -823,17 +1485,76 @@ public partial class PowerPointHandler
             }
         }
 
+        // biLevel — Set.Media writes <a:biLevel thresh="N"/> under a:blip,
+        // converting the picture to 1-bit black/white at threshold N. CSS has
+        // no true threshold, so approximate with grayscale(1) plus a heavy
+        // contrast boost to push midtones toward pure black/white.
+        var picBiLevel = picBlipForFx?.GetFirstChild<Drawing.BiLevel>();
+
+        // Duotone — Set.Media writes <a:duotone> with two color children under
+        // a:blip, remapping the image's luminance gradient between the two
+        // stops. CSS has no true duotone, so approximate (same philosophy as
+        // the biLevel approximation): grayscale + sepia + hue-rotate toward the
+        // highlight color's hue so a duotone picture is visibly tinted and
+        // distinct from the untinted original.
+        var picDuotone = picBlipForFx?.GetFirstChild<Drawing.Duotone>();
+        string? duotoneFilter = null;
+        if (picDuotone != null)
+        {
+            // The highlight (lighter) color is the LAST color child. It may be a
+            // <a:srgbClr> OR a <a:schemeClr> (PowerPoint's built-in duotone presets and
+            // the CLI both write schemeClr). Resolving only srgbClr left schemeClr
+            // duotones at hue 0 (sepia-orange) regardless of the actual accent — a blue
+            // accent duotone previewed orange. Resolve the scheme color via themeColors.
+            var lastColorEl = picDuotone.ChildElements
+                .LastOrDefault(e => e is Drawing.RgbColorModelHex or Drawing.SchemeColor);
+            string? highlight = lastColorEl switch
+            {
+                Drawing.RgbColorModelHex rgbH => rgbH.Val?.Value,
+                Drawing.SchemeColor schH when schH.Val?.InnerText is string sn
+                    && themeColors.TryGetValue(sn, out var shx) => shx,
+                _ => null,
+            };
+            var hue = !string.IsNullOrEmpty(highlight) ? RgbHexToHueDeg(highlight!) : 0.0;
+            duotoneFilter = $"grayscale(1) sepia(1) saturate(3) hue-rotate({hue:0.#}deg)";
+        }
+
+        // Grayscale — Set.Media writes a bare <a:grayscl/> under a:blip,
+        // converting the picture to luminance grayscale (Picture Format →
+        // Color → Recolor → Grayscale). Maps directly to CSS grayscale(1).
+        // grayscl is mutually exclusive with duotone/biLevel in practice;
+        // skip if duotone already supplies a richer (grayscale-inclusive)
+        // filter so we don't emit two conflicting filters.
+        var picGrayscl = picBlipForFx?.GetFirstChild<Drawing.Grayscale>();
+
         var filterParts = new List<string>();
+        var boxShadowParts = new List<string>();
+        if (picBiLevel != null)
+            filterParts.Add("grayscale(1) contrast(1000%)");
+        if (duotoneFilter != null)
+            filterParts.Add(duotoneFilter);
+        if (picGrayscl != null && duotoneFilter == null && picBiLevel == null)
+            filterParts.Add("grayscale(1)");
         // CSS brightness(1) = no change; +N% brightness → brightness(1 + N/100).
         if (brightnessPct.HasValue && Math.Abs(brightnessPct.Value) > 0.01)
             filterParts.Add($"brightness({1 + brightnessPct.Value / 100.0:0.###})");
         // CSS contrast(1) = no change; +N% contrast → contrast(1 + N/100).
         if (contrastPct.HasValue && Math.Abs(contrastPct.Value) > 0.01)
             filterParts.Add($"contrast({1 + contrastPct.Value / 100.0:0.###})");
+        // innerShdw returns "box-shadow:inset ..." (no CSS filter equivalent); route
+        // it to boxShadowParts. Outer/preset shadow returns a "filter:..." value.
         if (!string.IsNullOrEmpty(shadowCss))
-            filterParts.Add(shadowCss.Replace("filter:", ""));
+        {
+            if (shadowCss.StartsWith("box-shadow:"))
+                boxShadowParts.Add(shadowCss["box-shadow:".Length..]);
+            else
+                filterParts.Add(shadowCss.Replace("filter:", ""));
+        }
         if (!string.IsNullOrEmpty(glowCss))
             filterParts.Add(glowCss.Replace("filter:", ""));
+        var picBlurCss = EffectListToBlurCss(effectList);
+        if (!string.IsNullOrEmpty(picBlurCss))
+            filterParts.Add(picBlurCss);
         if (filterParts.Count > 0)
             styles.Add($"filter:{string.Join(" ", filterParts)}");
 
@@ -847,6 +1568,32 @@ public partial class PowerPointHandler
         if (!string.IsNullOrEmpty(reflectionCss))
             styles.Add(reflectionCss);
 
+        // Soft edge → fade out at edges using CSS mask-image.
+        // CONSISTENCY(shape-picture-parity): mirror RenderShape's softEdge block.
+        var picSoftEdge = effectList?.GetFirstChild<Drawing.SoftEdge>();
+        if (picSoftEdge?.Radius?.HasValue == true)
+        {
+            var edgePx = Math.Max(2, picSoftEdge.Radius.Value / EmuConverter.EmuPerPointF * 0.8);
+            styles.Add($"-webkit-mask-image:linear-gradient(to right,transparent 0,black {edgePx:0.#}px,black calc(100% - {edgePx:0.#}px),transparent 100%)," +
+                       $"linear-gradient(to bottom,transparent 0,black {edgePx:0.#}px,black calc(100% - {edgePx:0.#}px),transparent 100%)");
+            styles.Add("-webkit-mask-composite:source-in;mask-composite:intersect");
+        }
+
+        // Bevel → approximate with inset box-shadow for a subtle 3D appearance.
+        // CONSISTENCY(shape-picture-parity): mirror RenderShape's sp3d block.
+        var picSp3d = pic.ShapeProperties?.GetFirstChild<Drawing.Shape3DType>();
+        if (picSp3d?.BevelTop != null)
+        {
+            var bevelW = picSp3d.BevelTop.Width?.HasValue == true ? picSp3d.BevelTop.Width.Value / EmuConverter.EmuPerPointF : 6;
+            var bW = Math.Max(1, bevelW * 0.5);
+            boxShadowParts.Add($"inset {bW:0.#}px {bW:0.#}px {bW * 1.5:0.#}px rgba(255,255,255,0.25),inset -{bW:0.#}px -{bW:0.#}px {bW * 1.5:0.#}px rgba(0,0,0,0.15)");
+        }
+
+        // Emit one combined box-shadow (inner shadow + bevel). CSS only honors the
+        // last box-shadow in an inline style, so they must share a single declaration.
+        if (boxShadowParts.Count > 0)
+            styles.Add($"box-shadow:{string.Join(",", boxShadowParts)}");
+
         // Geometry (rounded corners)
         var presetGeom = pic.ShapeProperties?.GetFirstChild<Drawing.PresetGeometry>();
         if (presetGeom?.Preset?.HasValue == true)
@@ -856,21 +1603,46 @@ public partial class PowerPointHandler
                 styles.Add(geomCss);
         }
 
+        // Open <a> wrapper for picture-level hyperlink (before the picture <div>).
+        if (!string.IsNullOrEmpty(picHrefUrl))
+        {
+            var tooltipAttr = !string.IsNullOrEmpty(picHrefTooltip)
+                ? $" title=\"{HtmlEncode(picHrefTooltip!)}\"" : "";
+            sb.Append($"    <a class=\"shape-link\" href=\"{HtmlEncode(picHrefUrl!)}\" rel=\"noopener\" target=\"_blank\"{tooltipAttr} style=\"display:contents;cursor:pointer\">");
+        }
+
         sb.Append($"    <div class=\"picture\"{dataPathAttr} style=\"{string.Join(";", styles)}\">");
 
         // Extract image data
         var blipFill = pic.BlipFill;
         var blip = blipFill?.GetFirstChild<Drawing.Blip>();
-        if (blip?.Embed?.HasValue == true)
+        // R4-1: prefer the asvg:svgBlip extension's rel-id over the raster
+        // fallback (blip.Embed → 1x1 PNG) so an SVG picture renders its real
+        // vector artwork instead of a blank 1x1 placeholder.
+        var picSvgRelId = blip != null ? OfficeCli.Core.SvgImageHelper.GetSvgRelId(blip) : null;
+        var picEmbedId = !string.IsNullOrEmpty(picSvgRelId) ? picSvgRelId : blip?.Embed?.Value;
+        if (!string.IsNullOrEmpty(picEmbedId))
         {
             try
             {
-                var imgPart = slidePart.GetPartById(blip.Embed.Value!);
+                var imgPart = slidePart.GetPartById(picEmbedId!);
                 using var stream = imgPart.GetStream();
                 using var ms = new MemoryStream();
                 stream.CopyTo(ms);
                 var base64 = Convert.ToBase64String(ms.ToArray());
-                var contentType = SanitizeContentType(imgPart.ContentType ?? "image/png");
+                var contentType = !string.IsNullOrEmpty(picSvgRelId)
+                    ? "image/svg+xml"
+                    : SanitizeContentType(imgPart.ContentType ?? "image/png");
+
+                // EMF/WMF are vector metafiles browsers cannot display via <img> or
+                // background-image — emitting a data:image/x-emf URI shows a broken-image
+                // icon. Emit the graceful placeholder used for other unrenderable images.
+                if (contentType is "image/x-emf" or "image/x-wmf" or "image/emf" or "image/wmf")
+                {
+                    sb.Append("<div style=\"width:100%;height:100%;background:rgba(128,128,128,0.15);display:flex;align-items:center;justify-content:center;color:rgba(128,128,128,0.5);font-size:12px\">Image</div>");
+                }
+                else
+                {
 
                 // Crop — PowerPoint srcRect semantics: select a rectangular region of the
                 // source image, then scale that region to fill the container.
@@ -887,6 +1659,24 @@ public partial class PowerPointHandler
                     srcB = (srcRect.Bottom?.Value ?? 0) / 100000.0;
                 }
                 var hasCrop = srcL != 0 || srcT != 0 || srcR != 0 || srcB != 0;
+                // R4-4: a <a:tile> blip fill repeats the image at its native size
+                // rather than stretching it to cover. Emit a repeating background
+                // (background-repeat:repeat; background-size:auto) instead of the
+                // default stretched <img>; previously tile was ignored and the
+                // image rendered stretched-to-fit.
+                var tile = blipFill?.GetFirstChild<Drawing.Tile>();
+                // R49-02: <a:stretch><a:fillRect l/t/r/b> insets the stretched
+                // image from each edge (1/1000 percent; can be negative=outset).
+                // PowerPoint scales the image into the inner rect, leaving the
+                // border transparent. CSS: background-size = remaining %, and
+                // background-position derived from the l/t vs r/b split.
+                var stretch = blipFill?.GetFirstChild<Drawing.Stretch>();
+                var fillRect = stretch?.FillRectangle;
+                double frL = (fillRect?.Left?.Value ?? 0) / 1000.0;
+                double frT = (fillRect?.Top?.Value ?? 0) / 1000.0;
+                double frR = (fillRect?.Right?.Value ?? 0) / 1000.0;
+                double frB = (fillRect?.Bottom?.Value ?? 0) / 1000.0;
+                var hasFillRectInset = fillRect != null && (frL != 0 || frT != 0 || frR != 0 || frB != 0);
                 // Degenerate crop: L+R >= 100% or T+B >= 100% means zero/negative
                 // visible area. PowerPoint renders nothing in this case; HTML
                 // preview previously averaged the background-image into a muddy
@@ -895,6 +1685,51 @@ public partial class PowerPointHandler
                 if (degenerateCrop)
                 {
                     // Render nothing — matches PowerPoint's zero-area behavior.
+                }
+                else if (tile != null)
+                {
+                    // R49-01: honor <a:tile sx/sy> scale + algn. sx/sy are
+                    // ×1000 percent (30000 → 30%) of the image's NATIVE pixel
+                    // size. CSS background-size:30% is 30% of the container, not
+                    // the image, so a percentage cannot reproduce PowerPoint's
+                    // semantics — instead compute pixel dimensions from the
+                    // decoded image's natural size × ratio. When sx/sy are absent
+                    // keep background-size:auto (native size = the 100% default).
+                    var sx = tile.HorizontalRatio?.Value;
+                    var sy = tile.VerticalRatio?.Value;
+                    string bgSize = "auto";
+                    // 100% (or absent) == native size == auto; only a non-100%
+                    // ratio needs an explicit scaled background-size.
+                    var nonDefaultScale = (sx.HasValue && sx.Value != 100000)
+                        || (sy.HasValue && sy.Value != 100000);
+                    if (nonDefaultScale)
+                    {
+                        var nat = OfficeCli.Core.ImageSource.TryGetDimensions(ms);
+                        var sxPct = (sx ?? 100000) / 100000.0;
+                        var syPct = (sy ?? 100000) / 100000.0;
+                        if (nat != null)
+                            bgSize = $"{nat.Value.Width * sxPct:0.##}px {nat.Value.Height * syPct:0.##}px";
+                        else
+                            // No natural size: fall back to percent-of-container
+                            // (approximate, but still distinct from native auto).
+                            bgSize = $"{sxPct * 100:0.##}% {syPct * 100:0.##}%";
+                    }
+                    var bgPos = TileAlignToBackgroundPosition(tile.Alignment);
+                    sb.Append($"<div style=\"width:100%;height:100%;background-image:url(data:{contentType};base64,{base64});background-repeat:repeat;background-position:{bgPos};background-size:{bgSize}\"></div>");
+                }
+                else if (hasFillRectInset)
+                {
+                    // Image occupies the inner rect (100-l-r) × (100-t-b);
+                    // negative insets bleed outside and are clipped by the
+                    // .picture div's overflow. Position by the l vs r ratio.
+                    var sizeW = Math.Max(100.0 - frL - frR, 0.01);
+                    var sizeH = Math.Max(100.0 - frT - frB, 0.01);
+                    var posDenomX = frL + frR;
+                    var posDenomY = frT + frB;
+                    var posX = posDenomX != 0 ? frL / posDenomX * 100.0 : 0.0;
+                    var posY = posDenomY != 0 ? frT / posDenomY * 100.0 : 0.0;
+                    var bgStyle = $"width:100%;height:100%;overflow:hidden;background-image:url(data:{contentType};base64,{base64});background-repeat:no-repeat;background-size:{sizeW:0.##}% {sizeH:0.##}%;background-position:{posX:0.##}% {posY:0.##}%";
+                    sb.Append($"<div style=\"{bgStyle}\"></div>");
                 }
                 else if (hasCrop)
                 {
@@ -917,6 +1752,7 @@ public partial class PowerPointHandler
                 {
                     sb.Append($"<img src=\"data:{contentType};base64,{base64}\" loading=\"lazy\">");
                 }
+                } // end else (renderable content type)
             }
             catch
             {
@@ -924,15 +1760,48 @@ public partial class PowerPointHandler
                 sb.Append("<div style=\"width:100%;height:100%;background:rgba(128,128,128,0.15);display:flex;align-items:center;justify-content:center;color:rgba(128,128,128,0.5);font-size:12px\">Image</div>");
             }
         }
+        else if (blip?.Link?.Value is { Length: > 0 })
+        {
+            // R15-3: a linked picture (<a:blip r:link="...">, no r:embed) references an
+            // external image we do not fetch. Mirror the OLE/3D placeholder pattern and
+            // emit a grey "Linked image" surface so the shape is visible rather than an
+            // empty div. We deliberately do NOT resolve/download the external target.
+            sb.Append("<div style=\"width:100%;height:100%;background:rgba(128,128,128,0.15);display:flex;align-items:center;justify-content:center;color:rgba(128,128,128,0.5);font-size:12px\">Linked image</div>");
+        }
+
+        // Non-solid outline (dash/dot/dashDot/lgDash...) → accurate SVG stroke-dasharray
+        // overlay, mirroring RenderShape's plain-rect branch. A picture is always a plain
+        // rectangle, so only that branch is needed. The stroke is inset by bw/2 so it sits
+        // inside the content box (matching the solid CSS-border path's visual weight).
+        if (parsedPicOutline != null && parsedPicOutline.Value.dashType != "solid")
+        {
+            var (bw, dt, bc, cap, _, join) = parsedPicOutline.Value;
+            var dashArr = DashTypeToSvgDasharray(dt, bw);
+            var dashAttr = !string.IsNullOrEmpty(dashArr) ? $" stroke-dasharray=\"{dashArr}\"" : "";
+            var linecap = CapToSvgLinecap(cap);
+            var safeColor = CssSanitizeColor(bc);
+            sb.Append("<svg style=\"position:absolute;inset:0;width:100%;height:100%;overflow:visible\">");
+            sb.Append($"<rect x=\"{bw / 2:0.##}pt\" y=\"{bw / 2:0.##}pt\" width=\"calc(100% - {bw:0.##}pt)\" height=\"calc(100% - {bw:0.##}pt)\" fill=\"none\" stroke=\"{safeColor}\" stroke-width=\"{bw:0.##}pt\" stroke-linecap=\"{linecap}\" stroke-linejoin=\"{join}\"{dashAttr}/>");
+            sb.Append("</svg>");
+        }
 
         sb.AppendLine("</div>");
+
+        // Close <a> wrapper for picture-level hyperlink.
+        if (!string.IsNullOrEmpty(picHrefUrl))
+            sb.Append("</a>");
     }
 
     // ==================== Connector Rendering ====================
 
     private static void RenderConnector(StringBuilder sb, ConnectionShape cxn, Dictionary<string, string> themeColors, string? dataPath = null,
-        (long x, long y, long cx, long cy)? overridePos = null)
-        => RenderConnector(sb, cxn.ShapeProperties, themeColors, dataPath, overridePos);
+        (long x, long y, long cx, long cy)? overridePos = null, OpenXmlPart? part = null)
+        // R15-1: resolve the connector's txBody (handles the SDK OpenXmlUnknownElement
+        // parse) and forward it so the label renders as a centered overlay on the line.
+        // R234: forward ShapeStyle + part so a style-only connector (no <a:ln>) resolves
+        // its lnRef stroke color/width from the theme line-style matrix.
+        => RenderConnector(sb, cxn.ShapeProperties, themeColors, dataPath, overridePos,
+            ResolveConnectorTextBody(cxn), cxn.ShapeStyle, part);
 
     // Shared SVG line/polyline/path renderer for both <p:cxnSp> connectors and
     // <p:sp> shapes with prst="line". Reads geometry + outline from a
@@ -943,7 +1812,9 @@ public partial class PowerPointHandler
     // EMU coords are emitted as offsets from the group container — placing the line
     // far outside the group div, where it disappears.
     private static void RenderConnector(StringBuilder sb, ShapeProperties? spPr, Dictionary<string, string> themeColors, string? dataPath = null,
-        (long x, long y, long cx, long cy)? overridePos = null)
+        (long x, long y, long cx, long cy)? overridePos = null,
+        DocumentFormat.OpenXml.Presentation.TextBody? cxnTextBody = null,
+        ShapeStyle? style = null, OpenXmlPart? part = null)
     {
         var xfrm = spPr?.Transform2D;
         if (overridePos == null && (xfrm?.Offset == null || xfrm?.Extents == null)) return;
@@ -970,11 +1841,47 @@ public partial class PowerPointHandler
             : themeColors.TryGetValue("dk1", out var dkc) ? $"#{dkc}" : "#000000";
         var lineColor = defaultLineColor;
         var lineWidth = 1.0;
+        var lineCap = "flat";
+        var lineCmpd = "sng";
+        // R15-2: a connector outline <a:ln>/<a:gradFill> can't be represented by a
+        // single solid stroke; mirror the shape outline path (line ~167) by building
+        // an SVG <linearGradient> def from the stops and stroking with url(#id). When
+        // the gradient is present, gradStrokeId/gradStrokeDef are populated and the
+        // solid stroke color is set to the first stop (fallback for renderers that
+        // can't resolve the def). Without this the stroke fell back to theme tx1/dk1.
+        string? gradStrokeId = null;
+        string? gradStrokeDef = null;
         if (outline != null)
         {
-            var c = ResolveFillColor(outline.GetFirstChild<Drawing.SolidFill>(), themeColors);
-            if (c != null) lineColor = c;
+            var outlineGradFill = outline.GetFirstChild<Drawing.GradientFill>();
+            if (outlineGradFill != null)
+            {
+                gradStrokeId = $"cxg{_markerCounter++}";
+                gradStrokeDef = BuildSvgLinearGradient(outlineGradFill, gradStrokeId, themeColors, out var firstStop);
+                if (firstStop != null) lineColor = firstStop;
+            }
+            else
+            {
+                var c = ResolveFillColor(outline.GetFirstChild<Drawing.SolidFill>(), themeColors);
+                if (c != null) lineColor = c;
+            }
             if (outline.Width?.HasValue == true) lineWidth = outline.Width.Value / EmuConverter.EmuPerPointF;
+            if (outline.CapType?.HasValue == true) lineCap = outline.CapType.InnerText ?? "flat";
+            if (outline.CompoundLineType?.HasValue == true) lineCmpd = outline.CompoundLineType.InnerText ?? "sng";
+        }
+        else
+        {
+            // Style-matrix lnRef fallback (parity with RenderShape / RenderPicture):
+            // a connector with NO explicit <a:ln> takes its color and weight from
+            // <p:style>/<a:lnRef idx=N> against the theme line-style matrix. Every
+            // default PowerPoint connector is styled this way (typically an accent
+            // color), so without this the line wrongly rendered theme-tx1 black.
+            var stroke = ResolveStyleLineRefStroke(style, part, themeColors);
+            if (stroke != null)
+            {
+                lineColor = stroke.Value.color;
+                lineWidth = stroke.Value.widthPt;
+            }
         }
 
         // Ensure minimum dimensions so the line is visible
@@ -1019,21 +1926,43 @@ public partial class PowerPointHandler
         // Dash pattern
         var dashAttr = "";
         var prstDash = outline?.GetFirstChild<Drawing.PresetDash>();
-        if (prstDash?.Val?.HasValue == true)
+        if (prstDash?.Val?.HasValue == true && prstDash.Val.InnerText is { } dashVal)
         {
-            var dashVal = prstDash.Val.InnerText;
-            var dashArray = dashVal switch
-            {
-                "dash" or "lgDash" => $"{lineWidth * 4:0.##},{lineWidth * 3:0.##}",
-                "sysDash" => $"{lineWidth * 3:0.##},{lineWidth * 1:0.##}",
-                "dot" or "sysDot" => $"{lineWidth * 1:0.##},{lineWidth * 2:0.##}",
-                "dashDot" => $"{lineWidth * 4:0.##},{lineWidth * 2:0.##},{lineWidth * 1:0.##},{lineWidth * 2:0.##}",
-                "lgDashDot" => $"{lineWidth * 6:0.##},{lineWidth * 2:0.##},{lineWidth * 1:0.##},{lineWidth * 2:0.##}",
-                "lgDashDotDot" => $"{lineWidth * 6:0.##},{lineWidth * 2:0.##},{lineWidth * 1:0.##},{lineWidth * 2:0.##},{lineWidth * 1:0.##},{lineWidth * 2:0.##}",
-                _ => ""
-            };
+            // CONSISTENCY(dash-presets): reuse the canonical CSS-tables dash converter
+            // so the shapes/connector path emits the SAME dasharray as table borders.
+            // Previously this path had its own divergent switch where lgDash == dash
+            // ({w*4},{w*3}); the canonical helper draws lgDash with the longer {w*8} on-length.
+            var dashArray = DashTypeToSvgDasharray(dashVal, lineWidth);
             if (!string.IsNullOrEmpty(dashArray))
                 dashAttr = $" stroke-dasharray=\"{dashArray}\"";
+        }
+        else
+        {
+            // CONSISTENCY(dash-presets): <a:custDash> (mutually exclusive with prstDash)
+            // is a list of <a:ds d sp/> stops (ST_PositivePercentage of line width).
+            // Mirror ParseOutline's encoding into "custom:<onMult>,<offMult>,..." and
+            // run it through the same DashTypeToSvgDasharray converter. Without this,
+            // a connector with a custom dash rendered SOLID.
+            var custDash = outline?.GetFirstChild<Drawing.CustomDash>();
+            if (custDash != null)
+            {
+                var ci = System.Globalization.CultureInfo.InvariantCulture;
+                var segs = new List<string>();
+                foreach (var ds in custDash.Elements<Drawing.DashStop>())
+                {
+                    double d = (ds.DashLength?.Value ?? 0) / 100000.0;
+                    double sp = (ds.SpaceLength?.Value ?? 0) / 100000.0;
+                    if (d <= 0 && sp <= 0) continue;
+                    segs.Add(d.ToString("0.##", ci));
+                    segs.Add(sp.ToString("0.##", ci));
+                }
+                if (segs.Count > 0)
+                {
+                    var dashArray = DashTypeToSvgDasharray("custom:" + string.Join(",", segs), lineWidth);
+                    if (!string.IsNullOrEmpty(dashArray))
+                        dashAttr = $" stroke-dasharray=\"{dashArray}\"";
+                }
+            }
         }
 
         // Arrow markers
@@ -1048,23 +1977,59 @@ public partial class PowerPointHandler
 
         if (hasHead || hasTail)
         {
-            var arrowSize = Math.Max(3, lineWidth * 3);
+            // R37-A: marker dimensions are in strokeWidth units (SVG default
+            // markerUnits="strokeWidth"), so the rendered arrowhead size is
+            // markerWidth × strokeWidth. The base must therefore be a SMALL CONSTANT
+            // (NOT multiplied by lineWidth) — otherwise the effective size grows as
+            // O(lineWidth²). A "med" triangle in PowerPoint is ~3-4.5× the stroke width,
+            // so base ≈ 4 gives the right proportion and scales LINEARLY with the line.
+            var baseArrowSize = 4.0;
+            // R4-5: scale the marker by the head/tail @w / @len size enum
+            // (sm/med/lg) so a large arrowhead renders visibly bigger than the
+            // default; previously arrowSize was uniform and ignored @w/@len.
+            // ST_LineEndWidth/Length default is "med" → ×1.0.
+            static double TokenScale(string? s) => s switch { "sm" => 0.6, "lg" => 1.6, _ => 1.0 };
+            // @w (ST_LineEndWidth) = arrowhead width PERPENDICULAR to the line;
+            // @len (ST_LineEndLength) = arrowhead length ALONG the line. They are
+            // independent — a "w=lg len=sm" head is wide but short. Return both
+            // scales so the marker can be a rectangle, not a Math.Max square.
+            static (double lenScale, double wScale) ArrowSizeScales(OpenXmlElement? end)
+            {
+                if (end == null) return (1.0, 1.0);
+                var attrs = end.GetAttributes();
+                var w = attrs.FirstOrDefault(a => a.LocalName == "w").Value;
+                var l = attrs.FirstOrDefault(a => a.LocalName == "len").Value;
+                return (TokenScale(l), TokenScale(w));
+            }
+            var (headLenScale, headWScale) = ArrowSizeScales(headEnd);
+            var (tailLenScale, tailWScale) = ArrowSizeScales(tailEnd);
+            var headLen = baseArrowSize * headLenScale;
+            var headW = baseArrowSize * headWScale;
+            var tailLen = baseArrowSize * tailLenScale;
+            var tailW = baseArrowSize * tailWScale;
             var defs = new StringBuilder();
             defs.Append("<defs>");
-            // Both markers use a right-pointing triangle with tip at (arrowSize, arrowSize/2).
+            // BUG1(marker-id-collision): marker ids are document-global in HTML even when each
+            // marker sits in its own <svg>. A fixed id ("ah"/"at") makes every line's
+            // marker-end="url(#at)" resolve to the FIRST line's marker, so all arrowheads
+            // inherit the first line's color. Use a per-render counter to make each marker id
+            // unique so each line references its own correctly-colored marker.
+            var markerSeq = _markerCounter++;
+            // BUG2(marker-shape): emit the correct geometry per head/tail type (triangle,
+            // diamond/rhombus, oval/circle, stealth/notched) instead of always a triangle.
             // For marker-start we use orient="auto-start-reverse" so SVG flips the right-pointing
-            // triangle to point outward (leftward) at the line's start. Authoring both markers
-            // with the same geometry avoids a past bug where the head marker was authored
-            // leftward-pointing and the reverse flipped it inward on straight connectors.
+            // geometry to point outward (leftward) at the line's start.
             if (hasHead)
             {
-                defs.Append($"<marker id=\"ah\" markerWidth=\"{arrowSize:0.#}\" markerHeight=\"{arrowSize:0.#}\" refX=\"{arrowSize:0.#}\" refY=\"{arrowSize / 2:0.#}\" orient=\"auto-start-reverse\"><polygon points=\"0 0,{arrowSize:0.#} {arrowSize / 2:0.#},0 {arrowSize:0.#}\" fill=\"{safeColor}\"/></marker>");
-                markerStartAttr = " marker-start=\"url(#ah)\"";
+                var hid = $"ah{markerSeq}";
+                defs.Append($"<marker id=\"{hid}\" markerWidth=\"{headLen:0.#}\" markerHeight=\"{headW:0.#}\" refX=\"{headLen:0.#}\" refY=\"{headW / 2:0.#}\" orient=\"auto-start-reverse\">{ArrowMarkerGeometry(headEnd!.Type!.InnerText ?? "triangle", headLen, headW, safeColor)}</marker>");
+                markerStartAttr = $" marker-start=\"url(#{hid})\"";
             }
             if (hasTail)
             {
-                defs.Append($"<marker id=\"at\" markerWidth=\"{arrowSize:0.#}\" markerHeight=\"{arrowSize:0.#}\" refX=\"{arrowSize:0.#}\" refY=\"{arrowSize / 2:0.#}\" orient=\"auto\"><polygon points=\"0 0,{arrowSize:0.#} {arrowSize / 2:0.#},0 {arrowSize:0.#}\" fill=\"{safeColor}\"/></marker>");
-                markerEndAttr = " marker-end=\"url(#at)\"";
+                var tid = $"at{markerSeq}";
+                defs.Append($"<marker id=\"{tid}\" markerWidth=\"{tailLen:0.#}\" markerHeight=\"{tailW:0.#}\" refX=\"{tailLen:0.#}\" refY=\"{tailW / 2:0.#}\" orient=\"auto\">{ArrowMarkerGeometry(tailEnd!.Type!.InnerText ?? "triangle", tailLen, tailW, safeColor)}</marker>");
+                markerEndAttr = $" marker-end=\"url(#{tid})\"";
             }
             defs.Append("</defs>");
             markerDefs = defs.ToString();
@@ -1089,8 +2054,27 @@ public partial class PowerPointHandler
             preset = "straightConnector1";
         }
 
+        // Line cap (rnd→round pill dash ends, sq→square, flat→butt) applies to the stroke.
+        var linecapAttr = $" stroke-linecap=\"{CapToSvgLinecap(lineCap)}\"";
         // CONSISTENCY(shape-stroke-unit): stroke-width in pt matches CSS border path (see R3 fix).
-        var strokeAttrs = $"stroke=\"{safeColor}\" stroke-width=\"{lineWidth:0.##}pt\" fill=\"none\"{dashAttr}{markerStartAttr}{markerEndAttr}";
+        // R15-2: stroke with the gradient def when present, else the (first-stop/solid) color.
+        var strokePaint = gradStrokeId != null ? $"url(#{gradStrokeId})" : safeColor;
+        var strokeAttrs = $"stroke=\"{strokePaint}\" stroke-width=\"{lineWidth:0.##}pt\" fill=\"none\"{linecapAttr}{dashAttr}{markerStartAttr}{markerEndAttr}";
+        // Merge the gradient def into the SVG <defs> alongside any marker defs.
+        if (gradStrokeDef != null)
+        {
+            markerDefs = string.IsNullOrEmpty(markerDefs)
+                ? $"<defs>{gradStrokeDef}</defs>"
+                : markerDefs.Replace("</defs>", $"{gradStrokeDef}</defs>");
+        }
+        // Compound line (cmpd=dbl/thickThin/thinThick/tri): SVG strokes are a single path,
+        // so we approximate "two parallel lines" by overlaying a thinner transparent-gap
+        // stroke down the center of the full-width stroke. This splits the visible stroke
+        // into two parallel runs without computing offset geometry.
+        var isCompound = lineCmpd != "sng";
+        var compoundGapAttrs = isCompound
+            ? $"stroke=\"transparent\" stroke-width=\"{lineWidth / 3.0:0.##}pt\" fill=\"none\"{linecapAttr}"
+            : "";
 
         var dataPathAttr = string.IsNullOrEmpty(dataPath) ? "" : $" data-path=\"{HtmlEncode(dataPath)}\"";
         // CONSISTENCY(shape-rotation): connectors use the same Transform2D.Rotation
@@ -1100,7 +2084,33 @@ public partial class PowerPointHandler
         var cxnRotTransform = "";
         if (xfrm?.Rotation != null && xfrm.Rotation.Value != 0)
             cxnRotTransform = $";transform:rotate({xfrm.Rotation.Value / 60000.0:0.##}deg)";
-        sb.AppendLine($"    <div class=\"connector\"{dataPathAttr} style=\"left:{Units.EmuToPt(renderX)}pt;top:{Units.EmuToPt(renderY)}pt;width:{widthPt}pt;height:{heightPt}pt{cxnRotTransform}\">");
+        // Effects (outer shadow / glow / blur) — connectors carry a:effectLst on their
+        // spPr just like shapes/pictures and PowerPoint renders the shadow beneath the
+        // line. RenderConnector previously dropped it entirely; mirror the shape path
+        // (the SVG sits in an overflow:visible div, so filter:drop-shadow applies to the
+        // stroke). Inner shadow has no CSS-filter equivalent on a line, so skip it.
+        var cxnEffectList = spPr?.GetFirstChild<Drawing.EffectList>();
+        // Style-matrix fallback: when the connector's spPr carries no explicit
+        // <a:effectLst>, resolve its <p:style>/<a:effectRef> against the theme
+        // EffectStyleList — exactly as the shape (RenderShape ~line 347) and
+        // picture (~line 1508) paths already do. A connector styled via the
+        // "Shadow"/effect connector-style gallery stores its shadow in effectRef,
+        // not in spPr; without this fallback PowerPoint draws the shadow but the
+        // preview dropped it. Explicit spPr effects still win.
+        if (cxnEffectList == null && part != null)
+            cxnEffectList = ResolveStyleEffectRefList(style, part);
+        var cxnFilterParts = new List<string>();
+        var cxnShadowCss = EffectListToShadowCss(cxnEffectList, themeColors);
+        if (!string.IsNullOrEmpty(cxnShadowCss) && !cxnShadowCss.StartsWith("box-shadow:"))
+            cxnFilterParts.Add(cxnShadowCss.Replace("filter:", ""));
+        var cxnGlowCss = EffectListToGlowCss(cxnEffectList, themeColors);
+        if (!string.IsNullOrEmpty(cxnGlowCss))
+            cxnFilterParts.Add(cxnGlowCss.Replace("filter:", ""));
+        var cxnBlurCss = EffectListToBlurCss(cxnEffectList);
+        if (!string.IsNullOrEmpty(cxnBlurCss))
+            cxnFilterParts.Add(cxnBlurCss);
+        var cxnFilter = cxnFilterParts.Count > 0 ? $";filter:{string.Join(" ", cxnFilterParts)}" : "";
+        sb.AppendLine($"    <div class=\"connector\"{dataPathAttr} style=\"left:{Units.EmuToPt(renderX)}pt;top:{Units.EmuToPt(renderY)}pt;width:{widthPt}pt;height:{heightPt}pt{cxnRotTransform}{cxnFilter}\">");
 
         if (preset.StartsWith("bentConnector", StringComparison.Ordinal))
         {
@@ -1109,16 +2119,50 @@ public partial class PowerPointHandler
             // bentConnector2: single 90-degree bend (2 segments, 3 points).
             // bentConnector3 (default): 3 segments with mid bend — (0,0) -> (50,0) -> (50,100) -> (100,100).
             // bentConnector4/5: approximate with 25/75 splits when no adjustments set.
-            string points = preset switch
+            // The elbow position(s) are driven by avLst adjusts (a user dragging the
+            // elbow handle writes <a:gd name="adjN" fmla="val P"/>, P in 1/100000).
+            // Previously the elbows were hardcoded (50% for bentConnector3; 25/50/75 for
+            // 4/5), so any non-default elbow rendered in the wrong place.
+            var ci = System.Globalization.CultureInfo.InvariantCulture;
+            double ConnAdj(string name, double def)
             {
-                "bentConnector2" => "0,0 100,0 100,100",
-                "bentConnector4" or "bentConnector5" => "0,0 25,0 25,50 75,50 75,100 100,100",
-                _ => "0,0 50,0 50,100 100,100", // bentConnector3
-            };
-            sb.AppendLine("      <svg width=\"100%\" height=\"100%\" viewBox=\"0 0 100 100\" preserveAspectRatio=\"none\" style=\"overflow:visible;display:block\">");
+                var f = prstGeom?.GetFirstChild<Drawing.AdjustValueList>()?.Elements<Drawing.ShapeGuide>()
+                    .FirstOrDefault(g => g.Name?.Value == name)?.Formula?.Value;
+                if (f != null && f.StartsWith("val ", StringComparison.Ordinal)
+                    && double.TryParse(f.AsSpan(4), System.Globalization.NumberStyles.Float, ci, out var v))
+                    return v / 100000.0 * 100.0;
+                return def;
+            }
+            string N(double v) => v.ToString("0.##", ci);
+            string points;
+            if (preset == "bentConnector2")
+                points = "0,0 100,0 100,100";
+            else if (preset is "bentConnector4" or "bentConnector5")
+            {
+                var a1 = ConnAdj("adj1", 25); var a2 = ConnAdj("adj2", 50); var a3 = ConnAdj("adj3", 75);
+                points = $"0,0 {N(a1)},0 {N(a1)},{N(a2)} {N(a3)},{N(a2)} {N(a3)},100 100,100";
+            }
+            else // bentConnector3
+            {
+                var ex = ConnAdj("adj1", 50);
+                points = $"0,0 {N(ex)},0 {N(ex)},100 100,100";
+            }
+            // R27: mirror the polyline in the 0..100 viewBox when flipH/flipV is
+            // set so a flipped elbow lands on the shape edges (the straight branch
+            // already flips via svgX1/Y1/X2/Y2). flipH → x'=100-x, flipV → y'=100-y.
+            points = MirrorConnectorPoints(points, flipH, flipV);
+            // Author the SVG in the connector's real pt box, not a 0..100 square
+            // stretched with preserveAspectRatio=none: a tall thin elbow
+            // (3.5pt × 151pt) scaled X by 0.035 and Y by 1.5, so the vertical
+            // segments and the arrowhead were drawn with a 0.07px stroke and
+            // vanished. Same points, scaled into the box, uniform stroke.
+            points = ScaleConnectorPoints(points, widthPt, heightPt);
+            sb.AppendLine($"      <svg width=\"100%\" height=\"100%\" viewBox=\"0 0 {widthPt} {heightPt}\" preserveAspectRatio=\"none\" style=\"overflow:visible;display:block\">");
             if (!string.IsNullOrEmpty(markerDefs))
                 sb.AppendLine($"        {markerDefs}");
             sb.AppendLine($"        <polyline points=\"{points}\" {strokeAttrs}/>");
+            if (isCompound)
+                sb.AppendLine($"        <polyline points=\"{points}\" {compoundGapAttrs}/>");
             sb.AppendLine("      </svg>");
         }
         else if (preset.StartsWith("curvedConnector", StringComparison.Ordinal))
@@ -1131,10 +2175,17 @@ public partial class PowerPointHandler
                 "curvedConnector4" or "curvedConnector5" => "M 0,0 C 25,0 25,50 50,50 C 75,50 75,100 100,100",
                 _ => "M 0,0 C 50,0 50,100 100,100", // curvedConnector3
             };
-            sb.AppendLine("      <svg width=\"100%\" height=\"100%\" viewBox=\"0 0 100 100\" preserveAspectRatio=\"none\" style=\"overflow:visible;display:block\">");
+            // R27: mirror the bezier control points in the 0..100 viewBox when
+            // flipH/flipV is set (parity with the bent + straight branches).
+            d = MirrorConnectorPath(d, flipH, flipV);
+            // Same real-box authoring as the bent branch (uniform stroke width).
+            d = ScaleConnectorPath(d, widthPt, heightPt);
+            sb.AppendLine($"      <svg width=\"100%\" height=\"100%\" viewBox=\"0 0 {widthPt} {heightPt}\" preserveAspectRatio=\"none\" style=\"overflow:visible;display:block\">");
             if (!string.IsNullOrEmpty(markerDefs))
                 sb.AppendLine($"        {markerDefs}");
             sb.AppendLine($"        <path d=\"{d}\" {strokeAttrs}/>");
+            if (isCompound)
+                sb.AppendLine($"        <path d=\"{d}\" {compoundGapAttrs}/>");
             sb.AppendLine("      </svg>");
         }
         else
@@ -1143,14 +2194,116 @@ public partial class PowerPointHandler
             if (!string.IsNullOrEmpty(markerDefs))
                 sb.AppendLine($"        {markerDefs}");
             sb.AppendLine($"        <line x1=\"{svgX1}\" y1=\"{svgY1}\" x2=\"{svgX2}\" y2=\"{svgY2}\" {strokeAttrs}/>");
+            if (isCompound)
+                sb.AppendLine($"        <line x1=\"{svgX1}\" y1=\"{svgY1}\" x2=\"{svgX2}\" y2=\"{svgY2}\" {compoundGapAttrs}/>");
             sb.AppendLine("      </svg>");
+        }
+        // R15-1: overlay the connector's text label, centered over the line's bounding
+        // box. The connector div is position:absolute with no intrinsic text host, so we
+        // emit an absolutely-positioned, centered inner div and render the txBody into it.
+        if (cxnTextBody != null && !string.IsNullOrWhiteSpace(cxnTextBody.InnerText))
+        {
+            sb.Append("      <div style=\"position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none\">");
+            RenderTextBody(sb, cxnTextBody, themeColors);
+            sb.AppendLine("</div>");
         }
         sb.AppendLine("    </div>");
     }
 
+    // Map 0..100 percent coordinates into the connector's real pt box so the
+    // SVG can use a viewBox equal to its rendered size (uniform stroke scaling).
+    private static string ScaleConnectorPoints(string points, double widthPt, double heightPt)
+    {
+        var ci = System.Globalization.CultureInfo.InvariantCulture;
+        var pairs = points.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < pairs.Length; i++)
+        {
+            var xy = pairs[i].Split(',');
+            if (xy.Length != 2) continue;
+            if (double.TryParse(xy[0], System.Globalization.NumberStyles.Float, ci, out var px))
+                xy[0] = (px / 100.0 * widthPt).ToString("0.###", ci);
+            if (double.TryParse(xy[1], System.Globalization.NumberStyles.Float, ci, out var py))
+                xy[1] = (py / 100.0 * heightPt).ToString("0.###", ci);
+            pairs[i] = $"{xy[0]},{xy[1]}";
+        }
+        return string.Join(' ', pairs);
+    }
+
+    // Path form of ScaleConnectorPoints for the bezier branch: every "x,y" pair
+    // in the M/Q/C data is scaled; the command letters pass through.
+    private static string ScaleConnectorPath(string d, double widthPt, double heightPt)
+    {
+        var ci = System.Globalization.CultureInfo.InvariantCulture;
+        var tokens = d.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < tokens.Length; i++)
+        {
+            var xy = tokens[i].Split(',');
+            if (xy.Length != 2) continue;
+            if (double.TryParse(xy[0], System.Globalization.NumberStyles.Float, ci, out var px))
+                xy[0] = (px / 100.0 * widthPt).ToString("0.###", ci);
+            if (double.TryParse(xy[1], System.Globalization.NumberStyles.Float, ci, out var py))
+                xy[1] = (py / 100.0 * heightPt).ToString("0.###", ci);
+            tokens[i] = $"{xy[0]},{xy[1]}";
+        }
+        return string.Join(' ', tokens);
+    }
+
+    // R27: mirror a "x,y x,y ..." polyline-points string in the 0..100 viewBox.
+    // flipH → x'=100-x; flipV → y'=100-y. Both axes are applied independently so
+    // a bent/curved connector flips to the same orientation real PowerPoint routes.
+    private static string MirrorConnectorPoints(string points, bool flipH, bool flipV)
+    {
+        if (!flipH && !flipV) return points;
+        var pairs = points.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < pairs.Length; i++)
+        {
+            var xy = pairs[i].Split(',');
+            if (xy.Length != 2) continue;
+            if (flipH && double.TryParse(xy[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var px))
+                xy[0] = (100 - px).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+            if (flipV && double.TryParse(xy[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var py))
+                xy[1] = (100 - py).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+            pairs[i] = $"{xy[0]},{xy[1]}";
+        }
+        return string.Join(' ', pairs);
+    }
+
+    // R27: mirror an SVG path "d" of the form "M x,y C/Q x,y x,y x,y" — the
+    // command letters (M/C/Q) pass through; every "x,y" coordinate token is
+    // mirrored via MirrorConnectorPoints' per-pair logic.
+    private static string MirrorConnectorPath(string d, bool flipH, bool flipV)
+    {
+        if (!flipH && !flipV) return d;
+        var tokens = d.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < tokens.Length; i++)
+        {
+            if (!tokens[i].Contains(',')) continue; // command letter (M/C/Q)
+            tokens[i] = MirrorConnectorPoints(tokens[i], flipH, flipV);
+        }
+        return string.Join(' ', tokens);
+    }
+
     // ==================== Group Rendering ====================
 
-    private void RenderGroup(StringBuilder sb, GroupShape grp, SlidePart slidePart, Dictionary<string, string> themeColors, string? dataPath = null)
+    // CONSISTENCY(shape-group-parity): build the group container transform from
+    // rotation + flip, mirroring RenderShape (rotate before scale). A flipped
+    // group mirrors all its children in real PowerPoint, so the container div
+    // must carry the flip too. Returns "" or ";transform:...".
+    private static string BuildGroupTransform(Drawing.TransformGroup? grpXfrm)
+    {
+        var parts = new List<string>();
+        if (grpXfrm?.Rotation != null && grpXfrm.Rotation.Value != 0)
+            parts.Add($"rotate({grpXfrm.Rotation.Value / 60000.0:0.##}deg)");
+        if (grpXfrm?.HorizontalFlip?.Value == true && grpXfrm.VerticalFlip?.Value == true)
+            parts.Add("scale(-1,-1)");
+        else if (grpXfrm?.HorizontalFlip?.Value == true)
+            parts.Add("scaleX(-1)");
+        else if (grpXfrm?.VerticalFlip?.Value == true)
+            parts.Add("scaleY(-1)");
+        return parts.Count > 0 ? $";transform:{string.Join(" ", parts)}" : "";
+    }
+
+    private void RenderGroup(StringBuilder sb, GroupShape grp, OpenXmlPart slidePart, Dictionary<string, string> themeColors, string? dataPath = null)
     {
         var grpXfrm = grp.GroupShapeProperties?.TransformGroup;
         if (grpXfrm?.Offset == null || grpXfrm?.Extents == null) return;
@@ -1177,13 +2330,13 @@ public partial class PowerPointHandler
         // (transform:rotate(Ndeg)). OOXML group rotation rotates children as a composite
         // around the group's bounding-box center; CSS default transform-origin (50% 50%)
         // matches this.
-        var grpTransform = "";
-        if (grpXfrm?.Rotation != null && grpXfrm.Rotation.Value != 0)
-            grpTransform = $";transform:rotate({grpXfrm.Rotation.Value / 60000.0:0.##}deg)";
+        var grpTransform = BuildGroupTransform(grpXfrm);
         sb.AppendLine($"    <div class=\"group\"{dataPathAttr} style=\"left:{Units.EmuToPt(x)}pt;top:{Units.EmuToPt(y)}pt;width:{Units.EmuToPt(cx)}pt;height:{Units.EmuToPt(cy)}pt{grpTransform}\">");
 
         foreach (var child in grp.ChildElements)
         {
+            // <p:cNvPr hidden="1"> — a hidden member stays hidden inside its group.
+            if (SlideComposition.IsHidden(child)) continue;
             switch (child)
             {
                 case Shape shape:
@@ -1223,13 +2376,119 @@ public partial class PowerPointHandler
                     // placed the connector far outside the group (invisible).
                     var pos = CalcGroupChildPos(cxn.ShapeProperties?.Transform2D, offX, offY, scaleX, scaleY);
                     if (pos.HasValue)
-                        RenderConnector(sb, cxn, themeColors, dataPath: null, overridePos: pos);
+                        RenderConnector(sb, cxn, themeColors, dataPath: null, overridePos: pos, part: slidePart);
+                    break;
+                }
+                case GraphicFrame gf:
+                {
+                    // R14-2: chart/table inside a group. Re-project the graphicFrame's
+                    // <p:xfrm> into the group's child coordinate system, then route to
+                    // RenderTable / RenderChart like the slide-level dispatch does.
+                    var pos = CalcGraphicFramePos(gf, offX, offY, scaleX, scaleY);
+                    if (pos.HasValue)
+                    {
+                        if (gf.Descendants<Drawing.Table>().Any())
+                            RenderTable(sb, gf, themeColors, dataPath: null, overridePos: pos, part: slidePart);
+                        else if (slidePart is SlidePart sp)
+                            RenderChart(sb, gf, sp, themeColors, dataPath: null, overridePos: pos);
+                    }
+                    break;
+                }
+                default:
+                {
+                    // mc:AlternateContent inside a group (e.g. an a14 math text box
+                    // grouped with other shapes) — see RenderAlternateContent (#228).
+                    if (child.LocalName == "AlternateContent")
+                        RenderGroupAltContent(sb, child, slidePart, themeColors, offX, offY, scaleX, scaleY);
                     break;
                 }
             }
         }
 
         sb.AppendLine("    </div>");
+    }
+
+    // Shapes inside an mc:AlternateContent child of a group. Same drop-fix as
+    // RenderAlternateContent's general branch (#228), but mirroring the group
+    // child branches: each inner shape's slide-space xfrm must be re-projected
+    // into the group's child coordinate system (CONSISTENCY(group-child-pos)).
+    private static void RenderGroupAltContent(StringBuilder sb, OpenXmlElement acElement,
+        OpenXmlPart slidePart, Dictionary<string, string> themeColors,
+        long offX, long offY, double scaleX, double scaleY)
+    {
+        var altChild = acElement.ChildElements.FirstOrDefault(e => e.LocalName == "Choice")
+                    ?? acElement.ChildElements.FirstOrDefault(e => e.LocalName == "Fallback");
+        if (altChild == null) return;
+        foreach (var inner in altChild.ChildElements)
+        {
+            // Inside a group the SDK leaves the mc:AlternateContent subtree
+            // untyped (OpenXmlUnknownElement), so `is Shape` never matches —
+            // re-hydrate the strongly-typed element from its XML.
+            switch (CoerceAltContentChild(inner))
+            {
+                case Shape sp:
+                {
+                    var pos = CalcGroupChildPos(sp.ShapeProperties?.Transform2D, offX, offY, scaleX, scaleY);
+                    if (pos.HasValue)
+                        RenderShape(sb, sp, slidePart, themeColors, pos);
+                    break;
+                }
+                case Picture pic:
+                {
+                    var pos = CalcGroupChildPos(pic.ShapeProperties?.Transform2D, offX, offY, scaleX, scaleY);
+                    if (pos.HasValue)
+                        RenderPicture(sb, pic, slidePart, themeColors, pos);
+                    break;
+                }
+                case ConnectionShape cxn:
+                {
+                    var pos = CalcGroupChildPos(cxn.ShapeProperties?.Transform2D, offX, offY, scaleX, scaleY);
+                    if (pos.HasValue)
+                        RenderConnector(sb, cxn, themeColors, dataPath: null, overridePos: pos, part: slidePart);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Re-hydrate an mc:Choice/mc:Fallback child into its strongly-typed SDK
+    // element. Where the schema doesn't admit AlternateContent (e.g. inside
+    // p:grpSp) the SDK parses the subtree as OpenXmlUnknownElement, so typed
+    // pattern matches and typed property accessors (ShapeProperties, TextBody)
+    // silently yield null. Already-typed elements pass through unchanged.
+    private static OpenXmlElement CoerceAltContentChild(OpenXmlElement inner)
+    {
+        if (inner is not OpenXmlUnknownElement) return inner;
+        try
+        {
+            return inner.LocalName switch
+            {
+                "sp" => new Shape(inner.OuterXml),
+                "pic" => new Picture(inner.OuterXml),
+                "cxnSp" => new ConnectionShape(inner.OuterXml),
+                "graphicFrame" => new GraphicFrame(inner.OuterXml),
+                _ => inner,
+            };
+        }
+        catch { return inner; }
+    }
+
+    /// <summary>
+    /// Pure calculation: re-project a grouped GraphicFrame's <p:xfrm> into the
+    /// group's child coordinate system. Returns null if the frame has no xfrm.
+    /// </summary>
+    private static (long x, long y, long cx, long cy)? CalcGraphicFramePos(
+        GraphicFrame gf, long offX, long offY, double scaleX, double scaleY)
+    {
+        var off = gf.Transform?.Offset;
+        var ext = gf.Transform?.Extents;
+        if (off == null || ext == null) return null;
+        return (
+            (long)(((off.X?.Value ?? 0) - offX) * scaleX),
+            (long)(((off.Y?.Value ?? 0) - offY) * scaleY),
+            (long)((ext.Cx?.Value ?? 0) * scaleX),
+            (long)((ext.Cy?.Value ?? 0) * scaleY)
+        );
     }
 
     /// <summary>
@@ -1258,7 +2517,7 @@ public partial class PowerPointHandler
     /// Render a nested group with pre-calculated position (from parent group transform).
     /// Recursively handles arbitrary nesting depth.
     /// </summary>
-    private void RenderNestedGroup(StringBuilder sb, GroupShape grp, SlidePart slidePart,
+    private void RenderNestedGroup(StringBuilder sb, GroupShape grp, OpenXmlPart slidePart,
         Dictionary<string, string> themeColors, long x, long y, long cx, long cy, int depth = 0)
     {
         // CONSISTENCY(dos-hardening): nested-group recursion is unbounded; a
@@ -1277,13 +2536,13 @@ public partial class PowerPointHandler
         var offY = childOff?.Y?.Value ?? 0;
 
         // CONSISTENCY(group-rotation): same idiom as RenderGroup
-        var grpTransform = "";
-        if (grpXfrm?.Rotation != null && grpXfrm.Rotation.Value != 0)
-            grpTransform = $";transform:rotate({grpXfrm.Rotation.Value / 60000.0:0.##}deg)";
+        var grpTransform = BuildGroupTransform(grpXfrm);
         sb.AppendLine($"    <div class=\"group\" style=\"left:{Units.EmuToPt(x)}pt;top:{Units.EmuToPt(y)}pt;width:{Units.EmuToPt(cx)}pt;height:{Units.EmuToPt(cy)}pt{grpTransform}\">");
 
         foreach (var child in grp.ChildElements)
         {
+            // <p:cNvPr hidden="1"> — a hidden member stays hidden inside its group.
+            if (SlideComposition.IsHidden(child)) continue;
             switch (child)
             {
                 case Shape shape:
@@ -1318,7 +2577,27 @@ public partial class PowerPointHandler
                     // CONSISTENCY(group-child-pos): see RenderGroup ConnectionShape branch.
                     var pos = CalcGroupChildPos(cxn.ShapeProperties?.Transform2D, offX, offY, scaleX, scaleY);
                     if (pos.HasValue)
-                        RenderConnector(sb, cxn, themeColors, dataPath: null, overridePos: pos);
+                        RenderConnector(sb, cxn, themeColors, dataPath: null, overridePos: pos, part: slidePart);
+                    break;
+                }
+                case GraphicFrame gf:
+                {
+                    // R14-2: see RenderGroup GraphicFrame branch.
+                    var pos = CalcGraphicFramePos(gf, offX, offY, scaleX, scaleY);
+                    if (pos.HasValue)
+                    {
+                        if (gf.Descendants<Drawing.Table>().Any())
+                            RenderTable(sb, gf, themeColors, dataPath: null, overridePos: pos, part: slidePart);
+                        else if (slidePart is SlidePart sp)
+                            RenderChart(sb, gf, sp, themeColors, dataPath: null, overridePos: pos);
+                    }
+                    break;
+                }
+                default:
+                {
+                    // mc:AlternateContent — see RenderGroup default branch (#228).
+                    if (child.LocalName == "AlternateContent")
+                        RenderGroupAltContent(sb, child, slidePart, themeColors, offX, offY, scaleX, scaleY);
                     break;
                 }
             }
@@ -1338,7 +2617,37 @@ public partial class PowerPointHandler
     {
         var isModel3D = acElement.Descendants().Any(d => d.LocalName == "model3d");
         var isZoom = acElement.Descendants().Any(d => d.LocalName == "sldZm");
-        if (!isModel3D && !isZoom) return;
+        if (!isModel3D && !isZoom)
+        {
+            // General mc:AlternateContent — e.g. a text box whose body carries
+            // Office 2010 math (mc:Choice Requires="a14" around a p:sp). Returning
+            // early here silently dropped the whole shape, equations and text alike
+            // (#228). Route the shapes inside mc:Choice (preferred: it carries the
+            // full-fidelity content our renderer understands, e.g. a14:m equations)
+            // or mc:Fallback through the normal shape/picture pipeline instead.
+            var altChild = acElement.ChildElements.FirstOrDefault(e => e.LocalName == "Choice")
+                        ?? acElement.ChildElements.FirstOrDefault(e => e.LocalName == "Fallback");
+            if (altChild == null) return;
+            foreach (var acInner in altChild.ChildElements)
+            {
+                switch (CoerceAltContentChild(acInner))
+                {
+                    case Shape acSp:
+                        RenderShape(sb, acSp, slidePart, themeColors, dataPath: dataPath);
+                        break;
+                    case Picture acPic:
+                        RenderPicture(sb, acPic, slidePart, themeColors, dataPath: dataPath);
+                        break;
+                    case ConnectionShape acCxn:
+                        RenderConnector(sb, acCxn, themeColors, dataPath: dataPath, part: slidePart);
+                        break;
+                    case GraphicFrame acGf when acGf.Descendants<Drawing.Table>().Any():
+                        RenderTable(sb, acGf, themeColors, dataPath: dataPath, part: slidePart);
+                        break;
+                }
+            }
+            return;
+        }
 
         // Extract position from mc:Choice > graphicFrame/sp > xfrm
         var choice = acElement.ChildElements.FirstOrDefault(e => e.LocalName == "Choice");
@@ -1375,6 +2684,41 @@ public partial class PowerPointHandler
         }
     }
 
+    // Per-render counter ensuring each line's arrowhead marker gets a globally-unique
+    // HTML id (markers share the document id-space across separate <svg> elements).
+    private static int _markerCounter;
+
+    // Build the SVG geometry for an arrowhead marker of the given OOXML end type.
+    // Coordinate space: 0..len along the line (x), 0..width perpendicular (y); line
+    // enters from the left, tip at the right (refX=len, refY=width/2). The two
+    // dimensions are independent so @w (width) and @len (length) render with the
+    // correct aspect ratio — a wide-but-short arrowhead is NOT an equilateral one.
+    // marker-start flips this via orient.
+    private static string ArrowMarkerGeometry(string endType, double len, double width, string color)
+    {
+        var s = len;            // extent along the line (x)
+        var w = width;          // extent perpendicular (y)
+        var h = width / 2;      // perpendicular centre
+        var m = len / 2;        // mid along the line
+        return endType switch
+        {
+            // Rhombus centered on the tip: left, top, right, bottom vertices.
+            "diamond" => $"<polygon points=\"0 {h:0.#},{m:0.#} 0,{s:0.#} {h:0.#},{m:0.#} {w:0.#}\" fill=\"{color}\"/>",
+            // Filled ellipse sitting at the line end (circle when len==width).
+            "oval" => $"<ellipse cx=\"{m:0.#}\" cy=\"{h:0.#}\" rx=\"{m:0.#}\" ry=\"{h:0.#}\" fill=\"{color}\"/>",
+            // Concave/notched arrow: triangle with a notch cut into the back edge.
+            "stealth" => $"<polygon points=\"0 0,{s:0.#} {h:0.#},0 {w:0.#},{m:0.#} {h:0.#}\" fill=\"{color}\"/>",
+            // R37-B: OOXML type="arrow" is an OPEN arrowhead — two strokes meeting at the
+            // tip (like ">"), NOT a filled area. Emit an open chevron via <polyline> with
+            // fill="none" and an explicit stroke (the marker's internal coordinate space does
+            // not inherit the outer line's stroke-width, so set it explicitly ≈ width/6).
+            // Back corners at (0,0) and (0,w), tip at the right (s,h).
+            "arrow" => $"<polyline points=\"0 0,{s:0.#} {h:0.#},0 {w:0.#}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{w / 6:0.##}\"/>",
+            // triangle / default: right-pointing solid triangle (▶).
+            _ => $"<polygon points=\"0 0,{s:0.#} {h:0.#},0 {w:0.#}\" fill=\"{color}\"/>",
+        };
+    }
+
     private static int _model3dCounter;
     // Cache: GLB content hash → JS variable name, to avoid embedding the same
     // GLB multiple times within a single render. MUST be reset between renders
@@ -1385,6 +2729,7 @@ public partial class PowerPointHandler
     internal static void ResetModel3DRenderState()
     {
         _model3dCounter = 0;
+        _markerCounter = 0;
         _glbDataCache.Clear();
     }
 
@@ -1427,7 +2772,7 @@ public partial class PowerPointHandler
             if (!_glbDataCache.TryGetValue(hash, out glbVarName!))
             {
                 glbVarName = $"_glb{_glbDataCache.Count}";
-                sb.AppendLine($"<script>window.{glbVarName}='{Convert.ToBase64String(bytes)}';</script>");
+                sb.AppendLine($"<script{Core.PreviewCsp.NonceAttr}>window.{glbVarName}='{Convert.ToBase64String(bytes)}';</script>");
                 _glbDataCache[hash] = glbVarName;
             }
         }
@@ -1496,16 +2841,23 @@ public partial class PowerPointHandler
             sb.AppendLine($"      <img class=\"m3d-fallback\" src=\"{fallbackImgSrc}\" style=\"width:100%;height:100%;object-fit:contain;display:none;\" />");
         sb.AppendLine("    </div>");
 
-        sb.AppendLine($@"    <script type=""module"">
+        sb.AppendLine($@"    <script type=""module""{Core.PreviewCsp.NonceAttr}>
     let THREE, GLTFLoader;
     try {{
+      // Mirror-first via the importmap (CONSISTENCY(katex-mirror), see Core/ThreeAssets)
       THREE = await import('three');
       ({{ GLTFLoader }} = await import('three/addons/loaders/GLTFLoader.js'));
     }} catch(e) {{
-      // Three.js unavailable (offline) — show fallback image
-      const c = document.getElementById('{canvasId}');
-      if (c) {{ c.style.display='none'; const fb=c.parentElement?.querySelector('.m3d-fallback'); if(fb) fb.style.display='block'; }}
-      throw e; // stop execution of this module
+      try {{
+        // Mirror unreachable — CDN /+esm bypasses the importmap (absolute rewritten imports)
+        THREE = await import('{Core.ThreeAssets.CdnEsmThreeUrl}');
+        ({{ GLTFLoader }} = await import('{Core.ThreeAssets.CdnEsmGltfLoaderUrl}'));
+      }} catch(e2) {{
+        // Three.js unavailable (offline) — show fallback image
+        const c = document.getElementById('{canvasId}');
+        if (c) {{ c.style.display='none'; const fb=c.parentElement?.querySelector('.m3d-fallback'); if(fb) fb.style.display='block'; }}
+        throw e2; // stop execution of this module
+      }}
     }}
     (function() {{
       const canvas = document.getElementById('{canvasId}');
@@ -1629,7 +2981,136 @@ public partial class PowerPointHandler
     /// the slide canvas is not silently empty and selection has a data-path
     /// to bind to.
     /// </summary>
-    private static void RenderOlePlaceholder(StringBuilder sb, GraphicFrame gf, string? dataPath = null)
+    // SmartArt (diagram) GraphicFrame. Prefer rendering the cached dsp drawing
+    // part (the fully laid-out <dsp:sp> shapes). Resolve chain:
+    //   gf → dgm:relIds/@r:dm → DiagramDataPart
+    //   data part → <dsp:dataModelExt @relId> → DiagramPersistLayoutPart (slide rel)
+    //   drawing part → <dsp:spTree> with <dsp:sp> shapes
+    // Each <dsp:sp> is structurally identical to <p:sp>; we namespace-swap the
+    // drawing XML to the presentation namespace, reparse into a ShapeTree, and
+    // reuse RenderShape. dsp shape xfrm offsets are in the diagram's own space,
+    // which (per the dsp drawing contract) shares the graphicFrame's EMU origin,
+    // so we offset each shape by the frame's top-left. When the drawing part is
+    // absent/unresolvable, fall back to a labeled placeholder (mirrors
+    // RenderOlePlaceholder) so the SmartArt is never silently invisible.
+    private void RenderSmartArt(StringBuilder sb, GraphicFrame gf, OpenXmlPart slidePart,
+        Dictionary<string, string> themeColors, string? dataPath = null)
+    {
+        var xfrm = gf.Transform;
+        var fx = xfrm?.Offset?.X?.Value ?? 0;
+        var fy = xfrm?.Offset?.Y?.Value ?? 0;
+        var fcx = xfrm?.Extents?.Cx?.Value ?? 0;
+        var fcy = xfrm?.Extents?.Cy?.Value ?? 0;
+
+        var drawingPart = TryResolveDiagramDrawingPart(gf, slidePart);
+        if (drawingPart != null)
+        {
+            try
+            {
+                string raw;
+                using (var s = drawingPart.GetStream(FileMode.Open, FileAccess.Read))
+                using (var r = new StreamReader(s))
+                    raw = r.ReadToEnd();
+
+                // Swap the dsp namespace to the presentation namespace so <dsp:sp>
+                // (and its nvSpPr/spPr/txBody) reparse as p:sp / Shape, and the
+                // drawing/spTree roots as p:cSld/p:spTree. dsp shares the same
+                // child element local-names + Drawing (a:) children as p:.
+                const string dspNs = "http://schemas.microsoft.com/office/drawing/2008/diagram";
+                const string pNs = "http://schemas.openxmlformats.org/presentationml/2006/main";
+                // Swap both the element prefix (<dsp:spTree> → <p:spTree>, and the
+                // xmlns:dsp= declaration → xmlns:p=) AND the namespace URI. Replacing
+                // only the URI leaves the elements as <dsp:...>, so the spTree
+                // extraction below would never match (dead drawing-render path).
+                var swapped = raw.Replace("dsp:", "p:").Replace(dspNs, pNs);
+
+                // Wrap the spTree in a throwaway slide so reparse yields a Slide we
+                // can walk for Shape children. The dsp drawing root is <dsp:drawing>
+                // with a <dsp:spTree>; after the swap it's <p:drawing>/<p:spTree>.
+                // Extract just the spTree subtree and host it in a minimal p:sld.
+                int treeStart = swapped.IndexOf("<p:spTree", StringComparison.Ordinal);
+                int treeEnd = swapped.LastIndexOf("</p:spTree>", StringComparison.Ordinal);
+                if (treeStart >= 0 && treeEnd > treeStart)
+                {
+                    var treeXml = swapped.Substring(treeStart, treeEnd - treeStart + "</p:spTree>".Length);
+                    var sldXml =
+                        $"<p:sld xmlns:p=\"{pNs}\" " +
+                        "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" " +
+                        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">" +
+                        "<p:cSld>" + treeXml + "</p:cSld></p:sld>";
+                    var slide = new Slide(sldXml);
+                    var spTree = slide.CommonSlideData?.ShapeTree;
+                    if (spTree != null)
+                    {
+                        bool emittedAny = false;
+                        bool dpUsed = false;
+                        foreach (var shape in spTree.Elements<Shape>())
+                        {
+                            var sx = shape.ShapeProperties?.Transform2D?.Offset?.X?.Value ?? 0;
+                            var sy = shape.ShapeProperties?.Transform2D?.Offset?.Y?.Value ?? 0;
+                            var scx = shape.ShapeProperties?.Transform2D?.Extents?.Cx?.Value ?? 0;
+                            var scy = shape.ShapeProperties?.Transform2D?.Extents?.Cy?.Value ?? 0;
+                            // The dsp spTree origin maps to the frame origin; offset
+                            // each shape's local position by the frame's top-left.
+                            var pos = (x: fx + sx, y: fy + sy, cx: scx, cy: scy);
+                            RenderShape(sb, shape, slidePart, themeColors, overridePos: pos,
+                                dataPath: dpUsed ? null : dataPath);
+                            dpUsed = true;
+                            emittedAny = true;
+                        }
+                        if (emittedAny) return;
+                    }
+                }
+            }
+            catch { /* fall through to placeholder */ }
+        }
+
+        // Fallback: labeled placeholder so the element is never silently invisible.
+        var leftPt = Units.EmuToPt(fx);
+        var topPt = Units.EmuToPt(fy);
+        var widthPt = Units.EmuToPt(fcx);
+        var heightPt = Units.EmuToPt(fcy);
+        var dpAttr = string.IsNullOrEmpty(dataPath) ? "" : $" data-path=\"{HtmlEncode(dataPath)}\"";
+        sb.AppendLine($"    <div class=\"smartart-placeholder\"{dpAttr} style=\"position:absolute;" +
+            $"left:{leftPt:0.##}pt;top:{topPt:0.##}pt;" +
+            $"width:{widthPt:0.##}pt;height:{heightPt:0.##}pt;" +
+            $"border:2px dashed rgba(108,117,125,0.6);border-radius:4px;" +
+            $"display:flex;align-items:center;justify-content:center;" +
+            $"font:11pt sans-serif;color:#495057;background:rgba(248,249,250,0.7);" +
+            $"overflow:hidden;text-align:center;padding:4px;box-sizing:border-box;\">" +
+            $"SmartArt</div>");
+    }
+
+    // Resolve the dsp cached-drawing part for a SmartArt graphicFrame, or null.
+    private static DiagramPersistLayoutPart? TryResolveDiagramDrawingPart(GraphicFrame gf, OpenXmlPart slidePart)
+    {
+        try
+        {
+            const string dgmNs = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+            const string dspNs = "http://schemas.microsoft.com/office/drawing/2008/diagram";
+            var relIds = gf.Descendants().FirstOrDefault(e =>
+                e.LocalName == "relIds" && e.NamespaceUri == dgmNs);
+            if (relIds == null) return null;
+            string? dataRid = null;
+            foreach (var a in relIds.GetAttributes())
+                if (a.LocalName == "dm") { dataRid = a.Value; break; }
+            if (string.IsNullOrEmpty(dataRid)) return null;
+
+            if (slidePart.GetPartById(dataRid!) is not DiagramDataPart dataPart) return null;
+            var ext = dataPart.DataModelRoot?.Descendants().FirstOrDefault(e =>
+                e.LocalName == "dataModelExt" && e.NamespaceUri == dspNs);
+            string? drawingRelId = null;
+            if (ext != null)
+                foreach (var a in ext.GetAttributes())
+                    if (a.LocalName == "relId") { drawingRelId = a.Value; break; }
+            if (string.IsNullOrEmpty(drawingRelId)) return null;
+
+            return slidePart.GetPartById(drawingRelId!) as DiagramPersistLayoutPart;
+        }
+        catch { return null; }
+    }
+
+    private static void RenderOlePlaceholder(StringBuilder sb, GraphicFrame gf, OpenXmlPart slidePart, string? dataPath = null)
     {
         var xfrm = gf.Transform;
         var x = xfrm?.Offset?.X?.Value ?? 0;
@@ -1646,6 +3127,21 @@ public partial class PowerPointHandler
         var label = HtmlEncode($"OLE: {progId}");
         var dpAttr = string.IsNullOrEmpty(dataPath) ? "" : $" data-path=\"{HtmlEncode(dataPath)}\"";
 
+        // RR5: PowerPoint stores the OLE's rendered preview as an embedded p:pic
+        // blip (inside p:oleObj, or in an mc:AlternateContent/mc:Fallback wrapper
+        // around the graphicFrame). Surface that thumbnail as an inline <img>
+        // data-uri — mirroring RenderPicture's blip → base64 emission — instead
+        // of only showing the dashed-box "OLE: {progId}" text placeholder.
+        var oleImgSrc = TryExtractOlePreviewDataUri(gf, slidePart);
+        if (oleImgSrc != null)
+        {
+            sb.AppendLine($"    <img class=\"ole-preview\"{dpAttr} src=\"{oleImgSrc}\" alt=\"{label}\" style=\"position:absolute;" +
+                $"left:{leftPt:0.##}pt;top:{topPt:0.##}pt;" +
+                $"width:{widthPt:0.##}pt;height:{heightPt:0.##}pt;" +
+                $"object-fit:contain;box-sizing:border-box;\"/>");
+            return;
+        }
+
         sb.AppendLine($"    <div class=\"ole-placeholder\"{dpAttr} style=\"position:absolute;" +
             $"left:{leftPt:0.##}pt;top:{topPt:0.##}pt;" +
             $"width:{widthPt:0.##}pt;height:{heightPt:0.##}pt;" +
@@ -1654,5 +3150,30 @@ public partial class PowerPointHandler
             $"font:11pt sans-serif;color:#495057;background:rgba(248,249,250,0.7);" +
             $"overflow:hidden;text-align:center;padding:4px;box-sizing:border-box;\">" +
             $"{label}</div>");
+    }
+
+    // RR5: locate the OLE preview blip (any a:blip with an r:embed under the
+    // graphicFrame — covers p:oleObj/p:pic and the mc:Fallback variant) and
+    // return its image bytes as a data-uri, or null when none is present.
+    private static string? TryExtractOlePreviewDataUri(GraphicFrame gf, OpenXmlPart slidePart)
+    {
+        const string rNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        foreach (var blip in gf.Descendants().Where(d => d.LocalName == "blip"))
+        {
+            var embedId = blip.GetAttribute("embed", rNs).Value;
+            if (string.IsNullOrEmpty(embedId)) continue;
+            try
+            {
+                var imgPart = slidePart.GetPartById(embedId!);
+                using var stream = imgPart.GetStream();
+                using var ms = new MemoryStream();
+                stream.CopyTo(ms);
+                var base64 = Convert.ToBase64String(ms.ToArray());
+                var contentType = SanitizeContentType(imgPart.ContentType ?? "image/png");
+                return $"data:{contentType};base64,{base64}";
+            }
+            catch { /* unresolved rel — try the next blip */ }
+        }
+        return null;
     }
 }

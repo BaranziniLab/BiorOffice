@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 //
 // Render xlsx shapes (xdr:sp) and textboxes as absolutely-positioned SVG/HTML
@@ -22,9 +22,9 @@ public partial class ExcelHandler
     /// anchor row/col positions (same tuple shape as CollectSheetCharts so the
     /// existing overlay positioning code can consume the result).
     /// </summary>
-    private List<(int fromRow, int toRow, int fromCol, int toCol, string html)> CollectSheetShapes(WorksheetPart worksheetPart)
+    private List<(int fromRow, int toRow, int fromCol, int toCol, double colOffsetPt, string html)> CollectSheetShapes(WorksheetPart worksheetPart)
     {
-        var result = new List<(int fromRow, int toRow, int fromCol, int toCol, string html)>();
+        var result = new List<(int fromRow, int toRow, int fromCol, int toCol, double colOffsetPt, string html)>();
         var drawingsPart = worksheetPart.DrawingsPart;
         if (drawingsPart?.WorksheetDrawing == null) return result;
 
@@ -60,7 +60,9 @@ public partial class ExcelHandler
 
             var sb = new StringBuilder();
             RenderShape(sb, shape);
-            result.Add((fromRow, toRow, fromCol, toCol, sb.ToString()));
+            // 0 offset: shapes fill their anchor box via the overlay loop's
+            // whole-column sum (no sub-column remainder threaded for shapes).
+            result.Add((fromRow, toRow, fromCol, toCol, 0.0, sb.ToString()));
         }
 
         return result;

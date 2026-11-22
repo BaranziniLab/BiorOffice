@@ -18,16 +18,16 @@ import urllib.request
 from pathlib import Path
 
 # Pinned engine release. Bump RELEASE_TAG and SHA256SUMS together.
-RELEASE_TAG = "v1.0.108"
+RELEASE_TAG = "v1.0.163"
 DOWNLOAD_BASE = f"https://github.com/iOfficeAI/OfficeCLI/releases/download/{RELEASE_TAG}"
 
 SHA256SUMS = {
-    "officecli-linux-arm64": "904f335db3bbd0b24a74d87a44bc6adefa911c943d445ffb72989c3d7c66bd68",
-    "officecli-linux-x64": "a6b020f8ef97f3eb4245d2a3bac3d4cf1fea8305c1031d4b67d53780f0317215",
-    "officecli-mac-arm64": "7a58472396a1a44b1a5bdd4b46d302cb798ce1b15f412f9e76c37b5e146587a8",
-    "officecli-mac-x64": "778173ea29d2533c3b92cfb2f5c3184deba9928e3fd870d8cb9e44901f1e599a",
-    "officecli-win-arm64.exe": "4c583e396c108e4d0b2700e4266cd73f012797040121c9876194ae6a40e218fb",
-    "officecli-win-x64.exe": "643485a71367c1e0389f4c7e6781976e2ab80c84a0d43491d3b9c3fddb727f62",
+    "officecli-linux-arm64": "94dd4e1e5db095d2eec691a74c6fd508bf4b651432aade07d41a217cf997ff83",
+    "officecli-linux-x64": "ba4d75d293aefee222659793074d569a3f94a34a28e2894bfe6d018015cffa95",
+    "officecli-mac-arm64": "12bbe7c322a4114533bcc115e8ff6255917a35de0432c85111be534c82a9cbe1",
+    "officecli-mac-x64": "d9737acd91771bcdbc33850423a7edc4a805cc8dd4053a910cd88401baba630c",
+    "officecli-win-arm64.exe": "0ef9eff51e2df2ee7cdbfa35e3b5660914412bd288960ce0323c43720856f7f9",
+    "officecli-win-x64.exe": "8c351bff88728b538f2754bbfd3a09ea2cf6199c78a9e4feeca717d0135a9f56",
 }
 
 
@@ -134,8 +134,13 @@ def resolve_binary() -> Path:
 
 
 def main() -> None:
-    # Keep the pinned engine deterministic unless the user opts out.
-    os.environ.setdefault("OFFICECLI_SKIP_UPDATE", "1")
+    # The engine is pinned and checksum-verified, so it must never update
+    # itself. OFFICECLI_SKIP_UPDATE=1 also stops OfficeCLI's version-change
+    # step that rewrites officecli skill files already installed for other
+    # agents (Copilot, Claude Code, ...) under the user's home folder.
+    # OFFICECLI_NO_AUTO_INSTALL=1 stops it copying itself to ~/.local/bin.
+    os.environ["OFFICECLI_SKIP_UPDATE"] = "1"
+    os.environ["OFFICECLI_NO_AUTO_INSTALL"] = "1"
     binary = resolve_binary()
     _log(f"starting OfficeCLI MCP stdio server ({binary})")
     argv = [str(binary), "mcp"]

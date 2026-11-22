@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text;
@@ -16,8 +16,10 @@ namespace OfficeCli.Handlers;
 public partial class WordHandler
 {
     public string Add(string parentPath, string type, InsertPosition? position, Dictionary<string, string> properties)
+        => MarkModified(() => AddCore(parentPath, type, position, properties));
+
+    private string AddCore(string parentPath, string type, InsertPosition? position, Dictionary<string, string> properties)
     {
-        Modified = true;
         // The signature is non-nullable, but the body uses `type?.Equals(...)`
         // below to short-circuit header/footer routing — that null-conditional
         // makes the C# flow analyzer treat `type` as nullable from that point
@@ -44,6 +46,7 @@ public partial class WordHandler
         // it as a WARNING line so curated-surface gaps stop being silent.
         LastAddUnsupportedProps = new List<string>();
         LastAddWarnings = new List<string>();
+        LastUnrecognizedLatex = new List<string>();
 
         // Reject negative --index up front with a clean message instead of
         // letting it fall through and surface as a raw .NET
@@ -134,6 +137,36 @@ public partial class WordHandler
         // whole index).
         if (parent is Body) ClearBodyChildIndex();
 
+        // PERF(nav-child-cache): a run/cell add under a paragraph (parent != Body)
+        // does NOT change the body-direct index above, but it DOES change the
+        // paragraph's run set — so a cached /<para>/r[K] (or /<row>/tc[K]) list
+        // must be dropped or a later resolve returns stale runs. This must fire
+        // on EXIT, not here at entry: an --after/--before add navigates to its
+        // anchor (e.g. /body/tbl[1]/tr[2]) DURING the add, which repopulates the
+        // very row/cell cache from the PRE-insert tree; an entry-only clear would
+        // then be overwritten and leave the positional insert resolving against a
+        // stale index (symptom: `add row --before tr[2]` lands at the wrong slot).
+        // Always-armed (cheap Dictionary.Clear; build-time nav caches are empty,
+        // so the append fast-path is untouched). Mirrors the _anchorCacheGuard
+        // exit-timing rationale below.
+        using var _navChildCacheGuard = new NavCacheClearGuard(this);
+
+        // --after/--before poisons the cache mid-Add: ResolveAnchorPosition
+        // navigates to the anchor, which REBUILDS the child-index cache from
+        // the pre-mutation tree; the positional insert then leaves it stale
+        // for the rest of the session (symptom: "No tbl found at /body" while
+        // the same error lists tbl(1) as available — navigation read the
+        // poisoned cache, the error message enumerated the live DOM).
+        // AddParagraph invalidates after its own positional insert, but other
+        // types (table, ...) did not — so arm an exit-invalidate guard, the
+        // same pattern Remove/Move/Swap/CopyFrom use (BodyCacheGuard, "must
+        // invalidate on exit, after the structural change has happened").
+        // Conditional on an anchor position: the append hot path (batch replay
+        // of thousands of paragraphs) must keep its caches or it turns O(n²).
+        using var _anchorCacheGuard = parent is Body && (position?.After != null || position?.Before != null)
+            ? new BodyCacheGuard(this)
+            : default;
+
         // Reject add operations whose parent/child combination would produce
         // schema-invalid OOXML (e.g. /body/sectPr accepting a paragraph child,
         // or /body/p[N] accepting a nested paragraph/table). `position` is
@@ -174,6 +207,14 @@ public partial class WordHandler
         {
             "paragraph" or "p" => AddParagraph(parent, parentPath, index, properties),
             "equation" or "formula" or "math" => AddEquation(parent, parentPath, index, properties),
+            // `diagram` is overloaded: the mermaid synthesizer (mermaid/text/dsl/src)
+            // and the dump→batch verbatim carrier that rebuilds a native OOXML
+            // SmartArt diagram from raw parts (carries `runXml`). Route to mermaid
+            // only when it is NOT the parts carrier; `flowchart` is always mermaid.
+            "flowchart" => AddDiagram(parent, parentPath, index, properties),
+            "diagram" when !properties.ContainsKey("runXml")
+                => AddDiagram(parent, parentPath, index, properties),
+            "markdown" or "md" => AddMarkdown(parent, parentPath, index, properties),
             "run" or "r" => AddRun(parent, parentPath, index, properties),
             "table" or "tbl" => AddTable(parent, parentPath, index, properties),
             "row" or "tr" => AddRow(parent, parentPath, index, properties),
@@ -184,8 +225,17 @@ public partial class WordHandler
             "chart" => AddChart(parent, parentPath, index, properties),
             "picture" or "image" or "img" => AddPicture(parent, parentPath, index, properties),
             "ole" or "oleobject" or "object" or "embed" => AddOle(parent, parentPath, index, properties),
+            // Unified verbatim part-owning carrier (dump→batch only). The former
+            // per-element verbs (chartpart/diagram/smartart/vmlshape/drawingshape/
+            // activex) differed only in a marker check and all delegated to the
+            // same routine; they remain accepted as input aliases for hand-written
+            // batches, but the emitter now emits the single canonical `inlinedparts`.
+            "inlinedparts" or "chartpart" or "activex" or "diagram" or "smartart"
+                or "vmlshape" or "drawingshape"
+                => AddInlinedPartsRun(parent, parentPath, properties, "inlinedparts"),
             "comment" => AddComment(parent, parentPath, index, properties),
             "bookmark" => AddBookmark(parent, parentPath, index, properties),
+            "bookmarkend" => AddBookmarkEnd(parent, parentPath, index, properties),
             "permstart" or "permend" => AddPerm(parent, parentPath, index, properties, type),
             "hyperlink" or "link" => AddHyperlink(parent, parentPath, index, properties),
             "section" or "sectionbreak" => AddSection(parent, parentPath, index, properties),
@@ -230,6 +280,15 @@ public partial class WordHandler
             "commentrangestart" or "commentrangeend" or "commentreference" =>
                 throw new ArgumentException(
                     $"Cannot add '{type}' directly. Adding a bare comment range marker into a paragraph destroys existing runs (schema-aware sequence reset). Use `add --type comment --prop start=... --prop end=... --prop text=...` to create the comment atomically."),
+            // Reject altChunk: it embeds alternate-format payloads (HTML/RTF
+            // fragments) via OOXML relationship-bound parts. AddDefault would
+            // fall through to TryCreateTypedElement which writes user props
+            // as raw unnamespaced attrs (e.g. src=...) — schema-invalid; Word
+            // rejects the file. Batch dump already warns+drops altChunk for
+            // the same reason.
+            "altchunk" =>
+                throw new ArgumentException(
+                    "Cannot add 'altChunk' directly. altChunk embeds alternate-format payloads via OOXML relationships which require a curated implementation. Use the batch import or raw-set path for round-trip fidelity."),
             _ => AddDefault(parent, parentPath, index, properties, type),
         };
         }
@@ -306,8 +365,10 @@ public partial class WordHandler
 
         // /body/sectPr cannot contain added children via `add` — the section
         // element only holds layout primitives (pgSz, pgMar, cols, ...), all
-        // of which are managed via `set` on /body/sectPr instead.
-        if (parent is SectionProperties)
+        // of which are managed via `set` on /body/sectPr instead. EXCEPTION:
+        // header/footer adds are routed by section selector; the actual part
+        // attachment runs via ResolveTargetSectPrForHeaderFooter.
+        if (parent is SectionProperties && t != "header" && t != "footer")
         {
             throw new ArgumentException(
                 $"Cannot add '{type}' under {parentPath}. SectionProperties only holds layout metadata; use 'officecli set' to modify pgSz, pgMar, cols, etc.");
@@ -403,12 +464,22 @@ public partial class WordHandler
                 case "oleobject":
                 case "object":
                 case "embed":
+                // The inlined-parts carrier wraps the run in a cell paragraph, same
+                // as AddOle — block-level schema requirement satisfied. Old verb
+                // aliases kept alongside the unified `inlinedparts`.
+                case "inlinedparts":
+                case "activex":
+                case "diagram":
+                case "smartart":
+                case "vmlshape":
+                case "drawingshape":
                     break;
                 // BUG-FIX(B2): bookmark is an inline-level construct, but
                 // AddBookmark redirects into the cell's first paragraph
                 // (auto-creating one if needed) so the resulting XML stays
                 // schema-valid (cell only accepts block-level children).
                 case "bookmark":
+                case "bookmarkend":
                     break;
                 case "cell":
                 case "tc":
@@ -436,11 +507,18 @@ public partial class WordHandler
                 $"Cannot add '{type}' under {parentPath}: numbering definitions belong under /numbering.");
         }
 
-        // /numbering only accepts numbering definitions (num, abstractNum). Reject everything else
-        // so a stray --type p doesn't corrupt numbering.xml.
+        // /numbering only accepts numbering definitions. Reject stray curated
+        // types (a typo'd --type p) so they can't corrupt numbering.xml. A
+        // namespace-prefixed type (e.g. w:abstractNum, w:num, w:numPicBullet) is
+        // an explicit generic-add request — the dump→batch recursive emitter
+        // rebuilds the whole subtree this way, bypassing the curated
+        // abstractNum/num seeding (which auto-fills 9 default levels). Let those
+        // through to AddDefault, mirroring how /styles children (w:pPr, w:rPr,
+        // w:tblStylePr, …) reach the generic path. CONSISTENCY(numbering-typed-decomp).
         if (parent is Numbering)
         {
-            if (t != "num" && t != "abstractnum")
+            bool prefixedGeneric = t.Contains(':');
+            if (t != "num" && t != "abstractnum" && !prefixedGeneric)
                 throw new ArgumentException(
                     $"Cannot add '{type}' under /numbering. /numbering only holds numbering definitions — use --type num (with --prop abstractNumId=N) or --type abstractNum.");
         }
@@ -528,6 +606,9 @@ public partial class WordHandler
     }
 
     public (string RelId, string PartPath) AddPart(string parentPartPath, string partType, Dictionary<string, string>? properties = null)
+        => MarkModified(() => AddPartCore(parentPartPath, partType, properties));
+
+    private (string RelId, string PartPath) AddPartCore(string parentPartPath, string partType, Dictionary<string, string>? properties)
     {
         var mainPart = _doc.MainDocumentPart!;
 
@@ -606,6 +687,17 @@ public partial class WordHandler
                     settingsPart.Settings.Save();
                     break;
 
+                case "recalcfields":
+                    // Compute + write cached values we can do WITHOUT a layout
+                    // engine: today that's SEQ numbering (document-order count).
+                    // PAGE/PAGEREF/TOC page numbers need pagination — pair with
+                    // `--prop updateFields=true` to defer those to Word.
+                    if (value.Trim().ToLowerInvariant() is "seq" or "all" or "true" or "")
+                        RecalcSeqFields();
+                    else
+                        (unsupported ??= new()).Add($"recalcFields={value} (supported: seq)");
+                    break;
+
                 case "defaultfont":
                     // Delegate to TrySetDocDefaults which uses EnsureRunPropsDefault()
                     // to create the DocDefaults chain when absent (e.g. blank documents).
@@ -631,6 +723,19 @@ public partial class WordHandler
                 case "pagemargin":
                     if (string.Equals(value, "none", StringComparison.OrdinalIgnoreCase))
                         BodySectionPropertiesForRemove()?.RemoveAllChildren<PageMargin>();
+                    break;
+
+                // BUG-DUMP-R31-1: emitter signal that the source body carried a
+                // <w:sectPr> element (possibly childless). Materialize it so a
+                // bare <w:sectPr/> round-trips — a missing sectPr renders at a
+                // different page width than an empty one. EnsureSectionProperties
+                // creates the body sectPr if absent; no child is added, so an
+                // otherwise-empty source stays empty. Combined with pageSize=none /
+                // pageMargin=none, this also suppresses the drop-the-empty-sectPr
+                // path below (RemovedBothPageGeometry sees sectPr=present).
+                case "sectpr":
+                    if (string.Equals(value, "present", StringComparison.OrdinalIgnoreCase))
+                        EnsureBareSectionProperties();
                     break;
 
                 case "pagewidth" or "width":
@@ -718,6 +823,16 @@ public partial class WordHandler
                             "trackedchanges" => DocumentProtectionValues.TrackedChanges,
                             _ => DocumentProtectionValues.Forms
                         };
+                        // BUG-DUMP-PROTECTION-ENFORCE: honor an accompanying
+                        // protectionEnforced flag so a protection mode that is
+                        // DEFINED-but-NOT-ENFORCED in the source (w:enforcement="0")
+                        // round-trips as unenforced. Forcing enforcement on flips
+                        // Word into form-fill mode and shifts every line ~12px.
+                        // Default to enforced when the flag is absent so the
+                        // single-command `set / --prop protection=forms` still means
+                        // "enforce".
+                        bool enforce = !properties.TryGetValue("protectionEnforced", out var enfVal)
+                            || enfVal == null || IsTruthy(enfVal);
                         if (existing != null)
                         {
                             // Update Edit + Enforcement in place; preserve any
@@ -725,14 +840,14 @@ public partial class WordHandler
                             // that were injected via raw-set. A replace-new
                             // path would silently destroy the password payload.
                             existing.Edit = new EnumValue<DocumentProtectionValues>(editValue);
-                            existing.Enforcement = new OnOffValue(true);
+                            existing.Enforcement = new OnOffValue(enforce);
                         }
                         else
                         {
                             var prot = new DocumentProtection
                             {
                                 Edit = new EnumValue<DocumentProtectionValues>(editValue),
-                                Enforcement = new OnOffValue(true)
+                                Enforcement = new OnOffValue(enforce)
                             };
                             // CONSISTENCY(settings-schema-order): w:documentProtection
                             // must precede w:compat / w:charSpacingControl in w:settings
@@ -744,6 +859,26 @@ public partial class WordHandler
                     }
 
                     protSettingsPart.Settings.Save();
+                    break;
+                }
+
+                case "protectionenforced":
+                {
+                    // BUG-DUMP-PROTECTION-ENFORCE: enforcement state for
+                    // documentProtection. Apply to the existing protection element
+                    // if one is present; a no-op when there is none (the
+                    // `protection` case — which may run before or after this one in
+                    // the same multi-prop op, dict order being unspecified — is
+                    // authoritative and reads this flag directly). Having a real
+                    // case also stops the generic-setting fallthrough from emitting
+                    // a spurious warning on a round-tripped protectionEnforced prop.
+                    var enfPart = _doc.MainDocumentPart?.DocumentSettingsPart;
+                    var existingProt = enfPart?.Settings?.GetFirstChild<DocumentProtection>();
+                    if (existingProt != null)
+                    {
+                        existingProt.Enforcement = new OnOffValue(IsTruthy(value));
+                        enfPart!.Settings!.Save();
+                    }
                     break;
                 }
 
@@ -784,6 +919,20 @@ public partial class WordHandler
             if (bodySectPr != null && IsEmptyDefaultSectionProperties(bodySectPr))
                 bodySectPr.Remove();
         }
+        // BUG-DUMP-R31-1: the source carried a childless <w:sectPr/> (sectPr=
+        // present + both geometry-none sentinels). The drop path above is
+        // suppressed so the element survives, but the blank rebuild target still
+        // holds the template's default <w:docGrid w:type="default"/>. Strip that
+        // trivial default so the rebuilt sectPr is bare like the source — a bare
+        // <w:sectPr/> and a sectPr carrying a stray default docGrid resolve to
+        // the same page width, but a byte-faithful empty round-trip is cleaner
+        // and matches the source's IsEmptyDefaultSectionProperties shape.
+        else if (KeptEmptySectPr(properties))
+        {
+            var bodySectPr = _doc.MainDocumentPart?.Document?.Body?.GetFirstChild<SectionProperties>();
+            if (bodySectPr != null && IsEmptyDefaultSectionProperties(bodySectPr))
+                bodySectPr.RemoveAllChildren<DocGrid>();
+        }
         }
         catch
         {
@@ -805,7 +954,7 @@ public partial class WordHandler
     /// </summary>
     private static bool RemovedBothPageGeometry(Dictionary<string, string> properties)
     {
-        bool pgSzNone = false, pgMarNone = false;
+        bool pgSzNone = false, pgMarNone = false, sectPrPresent = false;
         foreach (var (key, value) in properties)
         {
             switch (key.ToLowerInvariant())
@@ -816,9 +965,43 @@ public partial class WordHandler
                 case "pagemargin" when string.Equals(value, "none", StringComparison.OrdinalIgnoreCase):
                     pgMarNone = true;
                     break;
+                // BUG-DUMP-R31-1: the source body genuinely carried a <w:sectPr>
+                // (even childless). A bare sectPr must round-trip — its absence
+                // changes the rendered page width — so the drop-the-empty-sectPr
+                // path must NOT fire even though both geometry-none sentinels did.
+                case "sectpr" when string.Equals(value, "present", StringComparison.OrdinalIgnoreCase):
+                    sectPrPresent = true;
+                    break;
             }
         }
-        return pgSzNone && pgMarNone;
+        return pgSzNone && pgMarNone && !sectPrPresent;
+    }
+
+    /// <summary>
+    /// BUG-DUMP-R31-1: True when this `set /` carried BOTH geometry-none
+    /// sentinels AND the sectPr=present marker — the source had a childless
+    /// &lt;w:sectPr/&gt;. The element must be KEPT (not dropped) but trimmed of
+    /// the blank template's default docGrid so it round-trips bare.
+    /// </summary>
+    private static bool KeptEmptySectPr(Dictionary<string, string> properties)
+    {
+        bool pgSzNone = false, pgMarNone = false, sectPrPresent = false;
+        foreach (var (key, value) in properties)
+        {
+            switch (key.ToLowerInvariant())
+            {
+                case "pagesize" when string.Equals(value, "none", StringComparison.OrdinalIgnoreCase):
+                    pgSzNone = true;
+                    break;
+                case "pagemargin" when string.Equals(value, "none", StringComparison.OrdinalIgnoreCase):
+                    pgMarNone = true;
+                    break;
+                case "sectpr" when string.Equals(value, "present", StringComparison.OrdinalIgnoreCase):
+                    sectPrPresent = true;
+                    break;
+            }
+        }
+        return pgSzNone && pgMarNone && sectPrPresent;
     }
 
     /// <summary>
@@ -866,6 +1049,18 @@ public partial class WordHandler
         return (sectPr.GetFirstChild<PageSize>() != null,
                 sectPr.GetFirstChild<PageMargin>() != null);
     }
+
+    /// <summary>
+    /// BUG-DUMP-R31-1: True when the source body carries a &lt;w:sectPr&gt;
+    /// element at all (even a childless one). The pageSize=none / pageMargin=none
+    /// sentinels alone can't distinguish "source had NO sectPr" from "source had
+    /// an EMPTY &lt;w:sectPr/&gt;" — and the two render at DIFFERENT page widths
+    /// in real Word (a bare sectPr resolves to one default geometry, a missing
+    /// sectPr to another). The emitter uses this to decide whether the drop-the-
+    /// empty-sectPr path may fire (only when the source truly had none).
+    /// </summary>
+    internal bool BodyHasSectionProperties()
+        => _doc.MainDocumentPart?.Document?.Body?.GetFirstChild<SectionProperties>() != null;
 
     /// <summary>
     /// Raw body-sectPr page geometry in native OOXML twips, keyed by the same
@@ -919,6 +1114,26 @@ public partial class WordHandler
     private SectionProperties? BodySectionPropertiesForRemove()
         => _doc.MainDocumentPart?.Document?.Body?.GetFirstChild<SectionProperties>();
 
+    /// <summary>
+    /// BUG-DUMP-R31-1: ensure the body has a &lt;w:sectPr&gt; element WITHOUT
+    /// stamping the default A4 pgSz the way EnsureSectionProperties does. Used by
+    /// the sectPr=present round-trip signal: an empty source sectPr must stay
+    /// empty (pgSz/pgMar were stripped by the pageSize=none/pageMargin=none
+    /// sentinels), and re-stamping A4 here would re-introduce the geometry the
+    /// sentinels just removed.
+    /// </summary>
+    private SectionProperties EnsureBareSectionProperties()
+    {
+        var body = _doc.MainDocumentPart!.Document!.Body!;
+        var sectPr = body.GetFirstChild<SectionProperties>();
+        if (sectPr == null)
+        {
+            sectPr = new SectionProperties();
+            body.AppendChild(sectPr);
+        }
+        return sectPr;
+    }
+
     private SectionProperties EnsureSectionProperties()
     {
         var body = _doc.MainDocumentPart!.Document!.Body!;
@@ -930,14 +1145,15 @@ public partial class WordHandler
         }
         if (sectPr.GetFirstChild<PageSize>() == null)
         {
-            var pgSz = new PageSize { Width = WordPageDefaults.A4WidthTwips, Height = WordPageDefaults.A4HeightTwips };
-            // Schema order: pgSz must come before pgMar, cols, and docGrid
-            var firstNonRef = sectPr.ChildElements.FirstOrDefault(c =>
-                c is not HeaderReference && c is not FooterReference && c is not SectionType);
-            if (firstNonRef != null)
-                firstNonRef.InsertBeforeSelf(pgSz);
-            else
-                sectPr.AppendChild(pgSz);
+            // Place by CT_SectPr rank. headerReference/footerReference/SectionType
+            // are not the only children that precede pgSz — footnotePr and
+            // endnotePr do too, and treating them as "first non-ref" put pgSz
+            // ahead of them, which Word's validator rejects.
+            InsertSectPrChildInOrder(sectPr, new PageSize
+            {
+                Width = WordPageDefaults.A4WidthTwips,
+                Height = WordPageDefaults.A4HeightTwips,
+            });
         }
         return sectPr;
     }
@@ -949,12 +1165,7 @@ public partial class WordHandler
         if (margin == null)
         {
             margin = new PageMargin { Top = 1440, Bottom = 1440, Left = 1800, Right = 1800 };
-            // Insert after PageSize to maintain CT_SectPr schema order: pgSz → pgMar → ...
-            var pgSz = sectPr.GetFirstChild<PageSize>();
-            if (pgSz != null)
-                pgSz.InsertAfterSelf(margin);
-            else
-                sectPr.AddChild(margin, throwOnError: false);
+            InsertSectPrChildInOrder(sectPr, margin);
         }
         return margin;
     }

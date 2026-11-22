@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text;
@@ -81,6 +81,24 @@ public partial class PowerPointHandler
                         new Drawing.Point { X = x2.ToString(), Y = y2.ToString() }
                     ));
                     TrackMax(ref maxX, ref maxY, x2, y2);
+                    break;
+                }
+                case "A":
+                {
+                    // arcTo. NodeBuilder.ReconstructCustomGeometryPath emits only
+                    // "A{wR},{hR}" (the width/height radii), so the token carries a
+                    // single "wR,hR" coordinate pair. stAng/swAng are not round-tripped
+                    // by the emitter, so default them to 0 (a degenerate-but-valid arc
+                    // that preserves the ArcTo element across Get→Add). Radii are
+                    // scaled ×1000 like every other coordinate token.
+                    var (wr, hr) = ParsePointToken(tokens[i++]);
+                    path.AppendChild(new Drawing.ArcTo
+                    {
+                        WidthRadius = wr.ToString(),
+                        HeightRadius = hr.ToString(),
+                        StartAngle = "0",
+                        SwingAngle = "0",
+                    });
                     break;
                 }
                 case "Z":
@@ -266,10 +284,23 @@ public partial class PowerPointHandler
     /// expression for @fmla ("val N", "*/ adj1 width …", named references
     /// resolved by the preset's own definition).
     /// </summary>
-    internal static void ApplyAdjustHandles(Drawing.AdjustValueList avLst, string spec)
+    internal static void ApplyAdjustHandles(Drawing.AdjustValueList avLst, string spec,
+        Drawing.ShapeTypeValues? preset = null)
     {
         avLst.RemoveAllChildren<Drawing.ShapeGuide>();
         if (string.IsNullOrWhiteSpace(spec)) return;
+        // R19b BUG: a preset whose definition declares MORE THAN ONE adjust
+        // guide (e.g. hexagon = adj + vf, star6 = adj + hf) corrupts the file
+        // in real PowerPoint (0x80070570) if the authored avLst contains only
+        // a subset of those guides — even though the OpenXML SDK validates it.
+        // PowerPoint requires either an empty avLst (uses built-in defaults) or
+        // the COMPLETE declared guide set. So we collect the user-supplied
+        // guides keyed by canonical name, then emit the preset's full guide set
+        // in declaration order, using the user formula where given and the
+        // preset's default formula for the rest.
+        var supplied = new Dictionary<string, string>(StringComparer.Ordinal);
+        var orderSupplied = new List<string>();
+        int idx = 0;
         foreach (var raw in spec.Split(',', StringSplitOptions.RemoveEmptyEntries))
         {
             var entry = raw.Trim();
@@ -283,7 +314,194 @@ public partial class PowerPointHandler
             if (name.Length == 0 || fmla.Length == 0)
                 throw new ArgumentException(
                     $"Invalid adj spec '{entry}'. Both name and formula must be non-empty.");
-            avLst.AppendChild(new Drawing.ShapeGuide { Name = name, Formula = fmla });
+            // Bare numeric convenience: "adj:25000" means "adj:val 25000".
+            if (long.TryParse(fmla, out _)) fmla = $"val {fmla}";
+            // Validate the guide-formula grammar. fmla is xs:string in the
+            // schema, so our validator stays green on garbage — but real
+            // PowerPoint refuses the file (0x80070570) when fmla isn't a
+            // well-formed ECMA-376 guide formula.
+            ValidateGuideFormula(entry, fmla);
+            // R18 BUG A: PowerPoint validates each <a:gd name="…"> against the
+            // names the preset's own definition declares; an unknown name (e.g.
+            // "adj1" on a single-handle preset whose guide is literally "adj")
+            // makes real PowerPoint refuse the file (0x80070570) even though the
+            // OpenXML SDK considers it schema-valid. Remap the supplied name to
+            // the canonical handle name expected at this position for the preset.
+            name = CanonicalAdjName(preset, idx, name);
+            // Issue #235: after the remap, a name the preset does not declare
+            // (any guide on rect/ellipse, adj3 on a two-handle arrow, …) still
+            // makes real PowerPoint refuse the file. Reject it here, like a
+            // malformed formula, instead of writing a file that validates green.
+            RejectUndeclaredAdjName(preset, entry, name);
+            if (supplied.TryAdd(name, fmla)) orderSupplied.Add(name);
+            else supplied[name] = fmla;
+            idx++;
         }
+
+        // If this preset has a known multi-guide definition, always emit the
+        // full guide set so PowerPoint accepts the authored avLst.
+        if (preset != null && TryGetMultiGuideDefaults(preset.Value, out var defaults))
+        {
+            foreach (var (name, defFmla) in defaults)
+            {
+                var fmla = supplied.TryGetValue(name, out var userFmla) ? userFmla : defFmla;
+                avLst.AppendChild(new Drawing.ShapeGuide { Name = name, Formula = fmla });
+            }
+            return;
+        }
+
+        // Unknown / single-guide preset: keep prior behavior — emit exactly what
+        // the user supplied, in their order.
+        foreach (var name in orderSupplied)
+            avLst.AppendChild(new Drawing.ShapeGuide { Name = name, Formula = supplied[name] });
+    }
+
+    // ECMA-376 §20.1.9.11 guide formula: an operator followed by numeric or
+    // guide-name arguments (e.g. "val 25000", "*/ w 1 2", "+- adj 0 100000").
+    private static readonly HashSet<string> GuideFormulaOps = new(StringComparer.Ordinal)
+    {
+        "val", "*/", "+-", "+/", "?:", "abs", "at2", "cat2", "cos",
+        "max", "min", "mod", "pin", "sat2", "sin", "sqrt", "tan",
+    };
+
+    private static void ValidateGuideFormula(string entry, string fmla)
+    {
+        var tokens = fmla.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var ok = tokens.Length >= 2 && GuideFormulaOps.Contains(tokens[0])
+            && tokens.Skip(1).All(t =>
+                long.TryParse(t, out _)
+                || System.Text.RegularExpressions.Regex.IsMatch(t, "^[A-Za-z_][A-Za-z0-9_]*$"));
+        if (!ok)
+            throw new ArgumentException(
+                $"Invalid adj formula in '{entry}'. Expected an ECMA-376 guide formula " +
+                "such as 'val 25000' (or a bare number), got '" + fmla + "'.");
+    }
+
+    /// <summary>
+    /// The full (guide name → default formula) set of a preset whose ECMA-376
+    /// presetShapeDefinition declares MORE THAN ONE adjust guide. Real
+    /// PowerPoint rejects (0x80070570) an avLst that contains a subset of a
+    /// multi-guide preset's guides, so when the user authors an `adj=...` on
+    /// any of these we must emit the complete set, filling unspecified guides
+    /// with these defaults. Single-guide presets return false — they
+    /// round-trip fine as a lone `adj`.
+    /// </summary>
+    private static bool TryGetMultiGuideDefaults(Drawing.ShapeTypeValues preset, out (string Name, string Fmla)[] guides)
+    {
+        if (PresetAdjustGuides.TryGetValue(PresetName(preset), out var all) && all.Length > 1)
+        {
+            guides = all;
+            return true;
+        }
+        guides = System.Array.Empty<(string, string)>();
+        return false;
+    }
+
+    /// <summary>
+    /// Map the adjust-handle name at <paramref name="index"/> to the name the
+    /// given <paramref name="preset"/> actually declares. A preset with a
+    /// single adjust handle names it <c>adj</c> (roundRect, donut, triangle,
+    /// chevron, …); writing the generic <c>adj1</c> there yields a file real
+    /// PowerPoint rejects, so the first supplied guide is renamed to the one
+    /// declared name. Multi-handle presets pass through (their names are
+    /// checked by <see cref="RejectUndeclaredAdjName"/>). Unknown presets keep
+    /// the caller-supplied name verbatim.
+    /// </summary>
+    private static string CanonicalAdjName(Drawing.ShapeTypeValues? preset, int index, string supplied)
+    {
+        if (preset == null || index != 0) return supplied;
+        if (PresetAdjustGuideNames.TryGetValue(PresetName(preset.Value), out var declared)
+            && declared.Length == 1)
+            return declared[0];
+        return supplied;
+    }
+
+    /// <summary>
+    /// Throw when <paramref name="name"/> is not an adjust guide the preset
+    /// declares. Presets absent from <see cref="PresetAdjustGuideNames"/> are
+    /// not checked.
+    /// </summary>
+    /// <summary>
+    /// Bring an existing avLst in line with the geometry's CURRENT preset
+    /// after the preset changed (<c>set geometry=</c> / <c>set preset=</c>).
+    /// Guides the new preset does not declare are dropped — a roundRect's
+    /// <c>adj</c> left on an ellipse makes real PowerPoint refuse the file
+    /// (issue #235) — and a multi-guide preset left holding a partial set is
+    /// completed with its defaults, since PowerPoint rejects a subset too.
+    /// Guides the new preset declares keep their values. Presets absent from
+    /// <see cref="PresetAdjustGuideNames"/> are left untouched.
+    /// </summary>
+    internal static void ReconcileAdjustGuides(Drawing.PresetGeometry geom)
+    {
+        if (geom.Preset?.Value is not { } preset) return;
+        if (!PresetAdjustGuideNames.TryGetValue(PresetName(preset), out var declared)) return;
+        var avLst = geom.GetFirstChild<Drawing.AdjustValueList>();
+        if (avLst == null) return;
+        var kept = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var gd in avLst.Elements<Drawing.ShapeGuide>().ToList())
+        {
+            var n = gd.Name?.Value;
+            if (n != null && System.Array.IndexOf(declared, n) >= 0 && gd.Formula?.Value is { } f)
+                kept[n] = f;
+            gd.Remove();
+        }
+        if (kept.Count == 0) return;
+        if (TryGetMultiGuideDefaults(preset, out var defaults))
+        {
+            foreach (var (n, defFmla) in defaults)
+                avLst.AppendChild(new Drawing.ShapeGuide { Name = n, Formula = kept.TryGetValue(n, out var f) ? f : defFmla });
+            return;
+        }
+        foreach (var n in declared)
+            if (kept.TryGetValue(n, out var f))
+                avLst.AppendChild(new Drawing.ShapeGuide { Name = n, Formula = f });
+    }
+
+    /// <summary>
+    /// Say why PowerPoint will refuse the file over this geometry's avLst, or
+    /// return null when it will not. PowerPoint opens a preset geometry only
+    /// when its avLst is empty or holds exactly the guides the preset declares,
+    /// in the declared order; anything else — a name the preset does not
+    /// declare, a partial set, the full set reordered — fails the whole file
+    /// with 0x80070570, while the schema (and so <c>validate</c>) accepts it.
+    /// <c>rect</c> is the one preset whose avLst PowerPoint does not check.
+    /// Presets absent from <see cref="PresetAdjustGuideNames"/> are not judged.
+    /// </summary>
+    internal static string? DescribeRefusedAdjustGuides(Drawing.PresetGeometry geom)
+    {
+        if (geom.Preset?.Value is not { } preset) return null;
+        var prst = PresetName(preset);
+        if (prst == "rect") return null;
+        if (!PresetAdjustGuideNames.TryGetValue(prst, out var declared)) return null;
+        var avLst = geom.GetFirstChild<Drawing.AdjustValueList>();
+        if (avLst == null) return null;
+        var present = avLst.Elements<Drawing.ShapeGuide>().Select(g => g.Name?.Value ?? "").ToList();
+        if (present.Count == 0 || present.SequenceEqual(declared, StringComparer.Ordinal)) return null;
+
+        var undeclared = present.Where(n => System.Array.IndexOf(declared, n) < 0).Distinct().ToList();
+        if (undeclared.Count > 0)
+            return $"Preset '{prst}' carries adjust value(s) {string.Join(", ", undeclared.Select(n => $"'{n}'"))} it does not declare"
+                + (declared.Length == 0 ? " (the preset has no adjust handles)" : $" (it declares {string.Join(", ", declared)})");
+        var missing = declared.Where(n => !present.Contains(n)).ToList();
+        if (missing.Count > 0)
+            return $"Preset '{prst}' carries only part of its adjust values (missing {string.Join(", ", missing)})";
+        return $"Preset '{prst}' carries its adjust values out of order or repeated (expected {string.Join(", ", declared)})";
+    }
+
+    // SDK v3 enum structs render as "ShapeTypeValues { }" under ToString();
+    // IEnumValue.Value is the OOXML token (prstGeom/@prst).
+    private static string PresetName(Drawing.ShapeTypeValues preset)
+        => ((DocumentFormat.OpenXml.IEnumValue)preset).Value;
+
+    private static void RejectUndeclaredAdjName(Drawing.ShapeTypeValues? preset, string entry, string name)
+    {
+        if (preset == null) return;
+        var prst = PresetName(preset.Value);
+        if (!PresetAdjustGuideNames.TryGetValue(prst, out var declared)) return;
+        if (System.Array.IndexOf(declared, name) >= 0) return;
+        throw new ArgumentException(declared.Length == 0
+            ? $"Invalid adj '{entry}': preset '{prst}' has no adjust handles. " +
+              "Remove adj, or choose a geometry that has them (e.g. roundRect, chevron, rightArrow)."
+            : $"Invalid adj '{entry}': preset '{prst}' declares adjust handle(s) {string.Join(", ", declared)}, not '{name}'.");
     }
 }

@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using DocumentFormat.OpenXml;
@@ -45,7 +45,28 @@ internal static partial class ChartHelper
         // matching what a freshly-built N-series chart would use for slot N —
         // not the cloned neighbor's color.
         newSer.GetFirstChild<C.ShapeProperties>()?.Remove();
-        ApplySeriesColor(newSer, DefaultSeriesColors[(int)(newIdx % (uint)DefaultSeriesColors.Length)]);
+        // color=… (same lenient vocabulary as `set series color=`) overrides
+        // the palette default — the schema declares color add:true, so
+        // silently dropping it violated the help contract.
+        // Palette default: index-based pick collided after remove + re-add: a
+        // chart whose surviving series already hold accent1+accent3 got
+        // accent3 again for the new slot-3 series (two gray bars). Prefer the
+        // first palette entry no surviving series explicitly uses; fall back
+        // to the index rule only when every entry is taken.
+        var color = properties.GetValueOrDefault("color");
+        if (string.IsNullOrEmpty(color))
+        {
+            var usedFills = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var ser in existing)
+            {
+                var serSpPr = ser.ChildElements.FirstOrDefault(e => e.LocalName == "spPr");
+                var fill = serSpPr?.Descendants<Drawing.RgbColorModelHex>().FirstOrDefault()?.Val?.Value;
+                if (!string.IsNullOrEmpty(fill)) usedFills.Add(fill);
+            }
+            color = DefaultSeriesColors.FirstOrDefault(c => !usedFills.Contains(c))
+                ?? DefaultSeriesColors[(int)(newIdx % (uint)DefaultSeriesColors.Length)];
+        }
+        ApplySeriesColor(newSer, color);
 
         // Renumber c:idx / c:order on the clone.
         if (newSer.GetFirstChild<C.Index>() is { } ix) ix.Val = newIdx;
@@ -76,9 +97,92 @@ internal static partial class ChartHelper
             else newSer.AppendChild(new C.Values(numLit));
         }
 
-        chartTypeEl.AppendChild(newSer);
+        // BUG-002: insert directly after the last existing <c:ser>, not at the
+        // end of the chart-type element — CT_*Chart is an ordered sequence and
+        // a ser appended after <c:marker>/<c:axId> fails OOXML validation.
+        chartTypeEl.InsertAfter(newSer, existing[^1]);
         chartPart.ChartSpace!.Save();
         return (int)newIdx + 1;
+    }
+
+    /// <summary>
+    /// BUG-002: rewrite the literal values/categories of series[seriesIdx]
+    /// (1-based) into range references (c:numRef / c:strRef), preserving the
+    /// literal data as the cached snapshot — the same shape
+    /// ApplySeriesReferences emits at chart-Add time. Used by xlsx
+    /// `add --type chart-series` where series data is normally supplied as
+    /// cell ranges. cachedCategories seeds the strCache when the cloned
+    /// series carried no literal categories to convert.
+    /// </summary>
+    internal static void ApplySeriesRangeRefs(
+        ChartPart chartPart, int seriesIdx, string? valuesRef, string? categoriesRef,
+        IReadOnlyList<string>? cachedCategories = null)
+    {
+        if (string.IsNullOrEmpty(valuesRef) && string.IsNullOrEmpty(categoriesRef)) return;
+        var plotArea = chartPart.ChartSpace?.GetFirstChild<C.Chart>()?.GetFirstChild<C.PlotArea>();
+        if (plotArea == null) return;
+        var sers = plotArea.Descendants<OpenXmlCompositeElement>()
+            .Where(e => e.LocalName == "ser").ToList();
+        if (seriesIdx < 1 || seriesIdx > sers.Count) return;
+        var ser = sers[seriesIdx - 1];
+
+        if (!string.IsNullOrEmpty(valuesRef))
+        {
+            OpenXmlCompositeElement? valEl = ser.GetFirstChild<C.Values>()
+                ?? (OpenXmlCompositeElement?)ser.GetFirstChild<C.YValues>();
+            if (valEl != null)
+            {
+                var numCache = BuildNumberingCacheFromLiteral(valEl.GetFirstChild<C.NumberLiteral>());
+                valEl.RemoveAllChildren();
+                var numRef = new C.NumberReference(new C.Formula(valuesRef));
+                if (numCache != null) numRef.AppendChild(numCache);
+                valEl.AppendChild(numRef);
+            }
+        }
+
+        // CONSISTENCY(scatter-bubble-no-cat): scatter/bubble series carry
+        // x-data in <c:xVal>, not <c:cat>; skip the cat rewrite for them.
+        if (!string.IsNullOrEmpty(categoriesRef)
+            && ser is not (C.ScatterChartSeries or C.BubbleChartSeries))
+        {
+            C.StringCache? BuildCacheFromLabels() =>
+                cachedCategories is { Count: > 0 }
+                    ? BuildStringCacheFromLabels(cachedCategories)
+                    : null;
+
+            var catEl = ser.GetFirstChild<C.CategoryAxisData>();
+            if (catEl != null)
+            {
+                // The clone may carry a strLit, or a strRef copied from the
+                // source series (whose cache is still valid category text).
+                var strCache = BuildStringCacheFromLiteral(catEl.GetFirstChild<C.StringLiteral>())
+                    ?? catEl.GetFirstChild<C.StringReference>()?.GetFirstChild<C.StringCache>()?.CloneNode(true) as C.StringCache
+                    ?? BuildCacheFromLabels();
+                catEl.RemoveAllChildren();
+                var strRef = new C.StringReference(new C.Formula(categoriesRef));
+                if (strCache != null) strRef.AppendChild(strCache);
+                catEl.AppendChild(strRef);
+            }
+            else
+            {
+                var strRef = new C.StringReference(new C.Formula(categoriesRef));
+                var strCache = BuildCacheFromLabels();
+                if (strCache != null) strRef.AppendChild(strCache);
+                var newCat = new C.CategoryAxisData(strRef);
+                var valAnchor = ser.GetFirstChild<C.Values>();
+                if (valAnchor != null) valAnchor.InsertBeforeSelf(newCat);
+                else ser.AppendChild(newCat);
+            }
+        }
+        chartPart.ChartSpace!.Save();
+    }
+
+    private static C.StringCache BuildStringCacheFromLabels(IReadOnlyList<string> labels)
+    {
+        var cache = new C.StringCache(new C.PointCount { Val = (uint)labels.Count });
+        for (int i = 0; i < labels.Count; i++)
+            cache.AppendChild(new C.StringPoint(new C.NumericValue(labels[i])) { Index = (uint)i });
+        return cache;
     }
 
     /// <summary>
@@ -119,6 +223,13 @@ internal static partial class ChartHelper
         var chart = chartSpace?.GetFirstChild<C.Chart>();
         if (chart == null) { unsupported.AddRange(properties.Keys); return unsupported; }
 
+        // CONSISTENCY(series-name-alias): rewrite flat `series{N}Name=` to the
+        // dotted `series{N}.name=` form so Set accepts the same surface as
+        // Add (ParseSeriesData calls this for Add). Without this, series2Name
+        // falls through to the legacy `series{N}=` parser and is reported as
+        // unsupported (int.TryParse("2Name") fails).
+        NormalizeFlatSeriesNameAliases(properties);
+
         // R24-3: expand combined "legend.layout=x:N,y:N,w:N,h:N" (and the same
         // form for plotArea/title/trendlineLabel/displayUnitsLabel) into the
         // individual {prefix}.x/y/w/h keys consumed by the dispatch table
@@ -138,7 +249,15 @@ internal static partial class ChartHelper
             // rebuild wipes the secondary axis (R26: combo + secondaryAxis +
             // combotypes left every series on the primary axis).
             if (lower is "combotypes" or "combo.types") return 0;
+            // secondaryaxis hides the secondary category axis (delete=1 +
+            // majorTickMark/tickLblPos=none). It must run BEFORE the chart-level
+            // majortickmark/ticklabelpos setters so those can skip the now-hidden
+            // axis; otherwise the hidden secondary catAx reappears after replay.
+            if (lower is "secondaryaxis" or "secondary") return 1;
             if (lower is "title" or "legend" or "datalabels" or "labels") return 1;
+            // axis-title TEXT must build the <c:title> element before axistitle.pPr
+            // (order 2) replaces its paragraph properties.
+            if (lower is "axistitle" or "vtitle" or "cattitle" or "htitle") return 1;
             return 2;
         }
         var ordered = properties.OrderBy(kv => PropOrder(kv.Key));
@@ -152,15 +271,17 @@ internal static partial class ChartHelper
                     if (presetProps == null)
                         throw new ArgumentException(
                             $"Unknown chart preset '{value}'. Available: {string.Join(", ", ChartPresets.PresetNames)}.");
-                    // Recursively apply preset properties
-                    var presetUnsupported = SetChartProperties(chartPart, presetProps);
-                    // Silently skip title.* properties when chart has no title —
-                    // presets include title styling but charts may legitimately have no title
-                    var hasTitle = chart.GetFirstChild<C.Title>() != null;
-                    if (!hasTitle)
-                        presetUnsupported.RemoveAll(k => k.StartsWith("title.", StringComparison.OrdinalIgnoreCase)
-                            || (k.StartsWith("title", StringComparison.OrdinalIgnoreCase) && k.Length > 5));
-                    unsupported.AddRange(presetUnsupported);
+                    // A preset describes how a title looks IF the chart has
+                    // one; it must not fabricate a title nor fail a chart that
+                    // legitimately has none. Drop the title.* styling keys up
+                    // front when no title exists (and the preset sets none),
+                    // since the styling keys reject a missing title.
+                    var hasTitle = chart.GetFirstChild<C.Title>() != null || presetProps.ContainsKey("title");
+                    var effectivePreset = hasTitle ? presetProps : presetProps
+                        .Where(kv => !(kv.Key.StartsWith("title.", StringComparison.OrdinalIgnoreCase)
+                            || (kv.Key.StartsWith("title", StringComparison.OrdinalIgnoreCase) && kv.Key.Length > 5)))
+                        .ToDictionary(kv => kv.Key, kv => kv.Value);
+                    unsupported.AddRange(SetChartProperties(chartPart, effectivePreset));
                     break;
                 }
 
@@ -174,6 +295,7 @@ internal static partial class ChartHelper
                         // the new title element is present but suppressed at render.
                         chart.RemoveAllChildren<C.AutoTitleDeleted>();
                         properties.TryGetValue("title.lang", out var setterTitleLang);
+                        OfficeCli.Core.ParseHelpers.ValidateXmlText(value, "title");
                         chart.PrependChild(BuildChartTitle(value, setterTitleLang));
                     }
                     break;
@@ -187,7 +309,14 @@ internal static partial class ChartHelper
                 case "title.lang" or "titlelang":
                 {
                     var ctitle = chart.GetFirstChild<C.Title>();
-                    if (ctitle == null) { unsupported.Add(key); break; }
+                    // Styling needs a title to style. The key itself is
+                    // supported, so this is a precondition failure, not an
+                    // unknown prop — and no empty title is fabricated to carry
+                    // the style (it would render as nothing).
+                    if (ctitle == null)
+                        throw new CliException(
+                            $"'{key}' styles the chart title, but this chart has no title. Pass title=<text> in the same command (title is applied first).")
+                { Code = "invalid_value", Suggestion = "Add --prop title=<text> to the same set command, or set title first." };
                     foreach (var run in ctitle.Descendants<Drawing.Run>())
                     {
                         var rPr = run.RunProperties ?? (run.RunProperties = new Drawing.RunProperties());
@@ -213,9 +342,13 @@ internal static partial class ChartHelper
                             case "color":
                             {
                                 rPr.RemoveAllChildren<Drawing.SolidFill>();
-                                var (rgb, _) = ParseHelpers.SanitizeColorForOoxml(value);
+                                // Chart title text legitimately uses theme colors
+                                // (schemeClr tx1/accent1/…); BuildChartColorElement
+                                // accepts both scheme names and hex, where the bare
+                                // SanitizeColorForOoxml rejected scheme names and
+                                // aborted the whole chart add.
                                 DrawingEffectsHelper.InsertFillInRunProperties(rPr,
-                                    new Drawing.SolidFill(new Drawing.RgbColorModelHex { Val = rgb }));
+                                    new Drawing.SolidFill(BuildChartColorElement(value)));
                                 break;
                             }
                             case "bold":
@@ -251,7 +384,20 @@ internal static partial class ChartHelper
                     if (legend == null) { unsupported.Add(key); break; }
                     legend.RemoveAllChildren<C.TextProperties>();
                     var parts = value.Split(':');
-                    var fontSize = parts.Length > 0 && int.TryParse(parts[0], out var fs) ? fs * 100 : 1000;
+                    // Strip "pt" suffix and accept fractional sizes (e.g.
+                    // "10.5pt") — without this, int.TryParse("14pt") fails and
+                    // silently falls back to the 10pt default, ignoring the
+                    // user's intended size.
+                    int fontSize = 1000;
+                    if (parts.Length > 0)
+                    {
+                        var fsStr = parts[0].Trim();
+                        if (fsStr.EndsWith("pt", StringComparison.OrdinalIgnoreCase))
+                            fsStr = fsStr[..^2].Trim();
+                        if (double.TryParse(fsStr, System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture, out var fsD))
+                            fontSize = (int)Math.Round(fsD * 100);
+                    }
                     var color = parts.Length > 1 ? parts[1] : null;
                     var fontName = parts.Length > 2 ? parts[2] : null;
                     var defRp = new Drawing.DefaultRunProperties { FontSize = fontSize };
@@ -275,23 +421,48 @@ internal static partial class ChartHelper
                 }
 
                 case "legend":
-                    chart.RemoveAllChildren<C.Legend>();
-                    if (!value.Equals("false", StringComparison.OrdinalIgnoreCase) &&
-                        !value.Equals("none", StringComparison.OrdinalIgnoreCase))
+                    if (value.Equals("false", StringComparison.OrdinalIgnoreCase) ||
+                        value.Equals("none", StringComparison.OrdinalIgnoreCase))
                     {
-                        // CONSISTENCY(strict-enums / R34-1): unknown legend
-                        // positions used to silently fall through to "bottom",
-                        // producing a contradictory "Updated: legend=hidden"
-                        // success message while the file actually carried
-                        // legend=bottom. Reject up front with the valid set
-                        // so users see typos at Set time.
-                        var pos = ParseLegendPosition(value);
-                        var plotVisOnly = chart.GetFirstChild<C.PlotVisibleOnly>();
-                        var insertBefore = plotVisOnly as OpenXmlElement ?? chart.LastChild;
-                        chart.InsertBefore(new C.Legend(
-                            new C.LegendPosition { Val = pos },
-                            new C.Overlay { Val = false }
-                        ), insertBefore);
+                        // Turn the legend off entirely.
+                        chart.RemoveAllChildren<C.Legend>();
+                    }
+                    else
+                    {
+                        // CONSISTENCY(strict-enums / R34-1): validate the position
+                        // BEFORE mutating, so an unknown value (typo) is rejected
+                        // without disturbing the existing legend.
+                        // BUGFIX (EnumExhaustivenessScanTests): the schema lists
+                        // `true` as a valid legend value (mirror of `false`=hide), so
+                        // `legend=true` must show the legend at the default position
+                        // (right) rather than erroring as an invalid position.
+                        var pos = value.Equals("true", StringComparison.OrdinalIgnoreCase)
+                            ? C.LegendPositionValues.Right
+                            : ParseLegendPosition(value);
+                        var legend = chart.GetFirstChild<C.Legend>();
+                        if (legend == null)
+                        {
+                            var plotVisOnly = chart.GetFirstChild<C.PlotVisibleOnly>();
+                            var insertBefore = plotVisOnly as OpenXmlElement ?? chart.LastChild;
+                            chart.InsertBefore(new C.Legend(
+                                new C.LegendPosition { Val = pos },
+                                new C.Overlay { Val = false }
+                            ), insertBefore);
+                        }
+                        else
+                        {
+                            // BUGFIX (CompanionInterferenceScanTests): the legend
+                            // already exists — only change its POSITION, preserving
+                            // txPr (legend font), overlay, legendEntry, layout, spPr,
+                            // etc. The previous RemoveAllChildren<Legend> + rebuild
+                            // wiped legendFont whenever the user only changed the
+                            // legend position. CT_Legend order: legendPos is first.
+                            var posEl = legend.GetFirstChild<C.LegendPosition>();
+                            if (posEl != null)
+                                posEl.Val = pos;
+                            else
+                                legend.InsertAt(new C.LegendPosition { Val = pos }, 0);
+                        }
                     }
                     break;
 
@@ -303,7 +474,11 @@ internal static partial class ChartHelper
                     // implicitly enable showVal when used as the dataLabels value. Declared up-front
                     // for the pre-validation step below.
                     var positionValues = new HashSet<string> { "outsideend", "center", "insideend", "insidebase",
-                        "top", "bottom", "left", "right", "bestfit", "t", "b", "l", "r", "outend", "ctr" };
+                        "top", "bottom", "left", "right", "bestfit", "t", "b", "l", "r", "outend", "ctr",
+                        // Raw schema tokens the Reader emits + remaining friendly
+                        // aliases, so every ParseDataLabelPosition spelling is
+                        // recognized as a position token on this path too.
+                        "inend", "inbase", "inside", "outside", "base", "best" };
                     // CONSISTENCY(datalabels-validate-first): the original code called
                     // RemoveAllChildren<C.DataLabels>() BEFORE inspecting tokens, so an unknown
                     // value (e.g. "categoryAndValue") silently wiped the existing dLbls element
@@ -329,6 +504,15 @@ internal static partial class ChartHelper
                     foreach (var chartTypeEl in plotArea2.ChildElements
                         .Where(e => e.LocalName.Contains("Chart") || e.LocalName.Contains("chart")))
                     {
+                        // BUGFIX (CompanionInterferenceScanTests): capture an
+                        // existing dLblPos before the rebuild. `dataLabels=value`
+                        // (content only, no position token) used to wipe a
+                        // previously-set `labelPos` because RemoveAllChildren +
+                        // rebuild produced a fresh dLbls with no position. If the
+                        // new value carries no position token, carry the old one
+                        // over (it was already valid for this chart type).
+                        var preservedDLblPos = chartTypeEl.GetFirstChild<C.DataLabels>()
+                            ?.GetFirstChild<C.DataLabelPosition>()?.Val;
                         chartTypeEl.RemoveAllChildren<C.DataLabels>();
                         if (!value.Equals("none", StringComparison.OrdinalIgnoreCase))
                         {
@@ -352,11 +536,11 @@ internal static partial class ChartHelper
                             // positionValues is declared above the validation block.
                             var isPositionValue = parts.Any(p => positionValues.Contains(p));
                             var showVal = parts.Contains("value") || parts.Contains("true") || parts.Contains("all") || isPositionValue;
-                            dl.AppendChild(new C.ShowLegendKey { Val = false });
-                            dl.AppendChild(new C.ShowValue { Val = showVal });
-                            dl.AppendChild(new C.ShowCategoryName { Val = parts.Contains("category") || parts.Contains("all") });
-                            dl.AppendChild(new C.ShowSeriesName { Val = parts.Contains("series") || parts.Contains("all") });
-                            dl.AppendChild(new C.ShowPercent { Val = parts.Contains("percent") || parts.Contains("all") });
+                            // Per CT_DLbls (EG_DLblShared) schema order, dLblPos
+                            // MUST precede showLegendKey/showVal/... Build the
+                            // position element first and append it before the
+                            // show* group; otherwise the validator reports
+                            // "unexpected child element 'c:dLblPos'".
                             // If a position value was given, apply it as dLblPos —
                             // but ONLY when the chartType's CT_DLbls accepts the
                             // requested value per ST_DLblPos*. Otherwise the
@@ -380,10 +564,10 @@ internal static partial class ChartHelper
 
                                 bool allowed = !isAreaRadar && posVal switch
                                 {
-                                    "bestfit" => isPieLike,
-                                    "outsideend" or "outend" => isBarLike || isPieLike,
-                                    "insideend" => isBarLike || isPieLike,
-                                    "insidebase" => isBarLike,
+                                    "bestfit" or "best" => isPieLike,
+                                    "outsideend" or "outside" or "outend" => isBarLike || isPieLike,
+                                    "insideend" or "inside" or "inend" => isBarLike || isPieLike,
+                                    "insidebase" or "inbase" or "base" => isBarLike,
                                     "center" or "ctr" => isBarLike || isLineLike || isPieLike,
                                     "top" or "t" => isLineLike,
                                     "bottom" or "b" => isLineLike,
@@ -394,22 +578,22 @@ internal static partial class ChartHelper
 
                                 if (allowed)
                                 {
-                                    var dLblPos = posVal switch
-                                    {
-                                        "outsideend" or "outend" => C.DataLabelPositionValues.OutsideEnd,
-                                        "insideend" => C.DataLabelPositionValues.InsideEnd,
-                                        "insidebase" => C.DataLabelPositionValues.InsideBase,
-                                        "center" or "ctr" => C.DataLabelPositionValues.Center,
-                                        "top" or "t" => C.DataLabelPositionValues.Top,
-                                        "bottom" or "b" => C.DataLabelPositionValues.Bottom,
-                                        "left" or "l" => C.DataLabelPositionValues.Left,
-                                        "right" or "r" => C.DataLabelPositionValues.Right,
-                                        "bestfit" => C.DataLabelPositionValues.BestFit,
-                                        _ => C.DataLabelPositionValues.OutsideEnd
-                                    };
-                                    dl.AppendChild(new C.DataLabelPosition { Val = dLblPos });
+                                    dl.AppendChild(new C.DataLabelPosition { Val = ParseDataLabelPosition(posVal) });
                                 }
                             }
+                            else if (preservedDLblPos != null)
+                            {
+                                // No position token in the new value — preserve the
+                                // pre-existing dLblPos so content-only updates don't
+                                // drop the label position.
+                                dl.AppendChild(new C.DataLabelPosition { Val = preservedDLblPos });
+                            }
+                            // show* group follows dLblPos per schema order.
+                            dl.AppendChild(new C.ShowLegendKey { Val = false });
+                            dl.AppendChild(new C.ShowValue { Val = showVal });
+                            dl.AppendChild(new C.ShowCategoryName { Val = parts.Contains("category") || parts.Contains("all") });
+                            dl.AppendChild(new C.ShowSeriesName { Val = parts.Contains("series") || parts.Contains("all") });
+                            dl.AppendChild(new C.ShowPercent { Val = parts.Contains("percent") || parts.Contains("all") });
                             // Insert dLbls before dropLines/hiLowLines/upDownBars/gapWidth/overlap/
                             // showMarker/holeSize/firstSliceAngle/axId per schema order. CT_StockChart
                             // and CT_LineChart both place dLbls before dropLines/hiLowLines/upDownBars;
@@ -421,7 +605,8 @@ internal static partial class ChartHelper
                     break;
                 }
 
-                case "labelpos" or "labelposition":
+                case "labelpos" or "labelposition"
+                    or "datalabels.position" or "datalabels.pos" or "datalabels.labelpos":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     if (plotArea2 == null) { unsupported.Add(key); break; }
@@ -560,10 +745,7 @@ internal static partial class ChartHelper
                         }
                     }
                     foreach (var dl in existingLabels)
-                    {
-                        dl.RemoveAllChildren<C.DataLabelPosition>();
-                        dl.PrependChild(new C.DataLabelPosition { Val = dlblPos });
-                    }
+                        SetDLblsChild(dl, new C.DataLabelPosition { Val = dlblPos });
                     break;
                 }
 
@@ -573,11 +755,7 @@ internal static partial class ChartHelper
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     var dls = EnsureDataLabelsOnAllChartGroups(plotArea2);
                     foreach (var dl in dls)
-                    {
-                        dl.RemoveAllChildren<C.TextProperties>();
-                        var tp = BuildLabelTextProperties(value);
-                        dl.PrependChild(tp);
-                    }
+                        SetDLblsChild(dl, BuildLabelTextProperties(value));
                     break;
                 }
 
@@ -640,22 +818,25 @@ internal static partial class ChartHelper
                         ? new C.DateAxis()
                         : new C.CategoryAxis();
                     // CONSISTENCY(catax-dateax-stripcatonly): CT_CatAx defines
-                    // <auto>, <lblAlgn>, <lblOffset>, <noMultiLvlLbl> that
-                    // CT_DateAxis does NOT accept. BuildCategoryAxis emits
-                    // <lblAlgn> + <lblOffset> by default, so a fresh cat→date
-                    // conversion would always carry them across and produce a
-                    // schema-invalid <c:dateAx>. Strip them on the cat→date
-                    // path; date→cat preserves everything (no incompatible
-                    // elements in the reverse direction).
+                    // <lblAlgn> and <noMultiLvlLbl> that CT_DateAx does NOT
+                    // accept (per ECMA-376 CT_DateAx keeps <auto> and
+                    // <lblOffset> — real date axes carry both). Strip only
+                    // the truly cat-only pair on the cat→date path; date→cat
+                    // preserves everything (no incompatible elements in the
+                    // reverse direction).
                     var catOnlyLocalNames = new System.Collections.Generic.HashSet<string>(
                         System.StringComparer.Ordinal)
-                    { "auto", "lblAlgn", "lblOffset", "noMultiLvlLbl" };
+                    { "lblAlgn", "noMultiLvlLbl" };
                     foreach (var child in existing.ChildElements.ToList())
                     {
                         child.Remove();
                         if (wantDate && catOnlyLocalNames.Contains(child.LocalName)) continue;
                         replacement.AppendChild(child);
                     }
+                    // baseTimeUnit is NOT hardcoded here: PowerPoint auto-
+                    // selects one when absent, and the axis-level Set surface
+                    // (`set axis[@role=category] baseTimeUnit=…`) carries the
+                    // source's explicit value on dump→replay.
                     plotArea2.InsertBefore(replacement, existing);
                     existing.Remove();
                     break;
@@ -787,11 +968,12 @@ internal static partial class ChartHelper
                 case "axistitle" or "vtitle":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAxis = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAxis = PrimaryValueAxis(plotArea2);
                     if (valAxis == null) { unsupported.Add(key); break; }
                     valAxis.RemoveAllChildren<C.Title>();
                     if (!value.Equals("none", StringComparison.OrdinalIgnoreCase))
                     {
+                        OfficeCli.Core.ParseHelpers.ValidateXmlText(value, "axisTitle");
                         var insertAfter = (OpenXmlElement?)valAxis.GetFirstChild<C.MinorGridlines>()
                             ?? (OpenXmlElement?)valAxis.GetFirstChild<C.MajorGridlines>()
                             ?? valAxis.GetFirstChild<C.AxisPosition>();
@@ -808,6 +990,7 @@ internal static partial class ChartHelper
                     catAxis.RemoveAllChildren<C.Title>();
                     if (!value.Equals("none", StringComparison.OrdinalIgnoreCase))
                     {
+                        OfficeCli.Core.ParseHelpers.ValidateXmlText(value, "catTitle");
                         var insertAfter = (OpenXmlElement?)catAxis.GetFirstChild<C.MinorGridlines>()
                             ?? (OpenXmlElement?)catAxis.GetFirstChild<C.MajorGridlines>()
                             ?? catAxis.GetFirstChild<C.AxisPosition>();
@@ -819,18 +1002,25 @@ internal static partial class ChartHelper
                 case "axismin" or "min":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAxis = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAxis = PrimaryValueAxis(plotArea2);
                     var scaling = valAxis?.GetFirstChild<C.Scaling>();
                     if (scaling == null) { unsupported.Add(key); break; }
+                    var minVal = ParseHelpers.SafeParseDouble(value, "axismin");
+                    // A log-scaled axis cannot have min <= 0 — real Excel refuses
+                    // the file (0x800A03EC). Validate the combined state before
+                    // mutating.
+                    if (minVal <= 0 && scaling.GetFirstChild<C.LogBase>() != null)
+                        throw new ArgumentException(
+                            $"axisMin={value} is invalid on a log-scaled axis: a logarithmic axis minimum must be greater than 0.");
                     scaling.RemoveAllChildren<C.MinAxisValue>();
-                    scaling.AppendChild(new C.MinAxisValue { Val = ParseHelpers.SafeParseDouble(value, "axismin") });
+                    scaling.AppendChild(new C.MinAxisValue { Val = minVal });
                     break;
                 }
 
                 case "axismax" or "max":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAxis = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAxis = PrimaryValueAxis(plotArea2);
                     var scaling = valAxis?.GetFirstChild<C.Scaling>();
                     if (scaling == null) { unsupported.Add(key); break; }
                     scaling.RemoveAllChildren<C.MaxAxisValue>();
@@ -845,7 +1035,7 @@ internal static partial class ChartHelper
                 case "majorunit":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAxis = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAxis = PrimaryValueAxis(plotArea2);
                     if (valAxis == null) { unsupported.Add(key); break; }
                     var mu = ParseHelpers.SafeParseDouble(value, "majorunit");
                     // OOXML ST_AxisUnit: positive double. 0 or negative would
@@ -862,7 +1052,7 @@ internal static partial class ChartHelper
                 case "minorunit":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAxis = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAxis = PrimaryValueAxis(plotArea2);
                     if (valAxis == null) { unsupported.Add(key); break; }
                     var nu = ParseHelpers.SafeParseDouble(value, "minorunit");
                     if (!(nu > 0))
@@ -875,7 +1065,7 @@ internal static partial class ChartHelper
                 case "axisnumfmt" or "axisnumberformat":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAxis = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAxis = PrimaryValueAxis(plotArea2);
                     if (valAxis == null) { unsupported.Add(key); break; }
                     valAxis.RemoveAllChildren<C.NumberingFormat>();
                     var nf = new C.NumberingFormat { FormatCode = value, SourceLinked = false };
@@ -912,7 +1102,7 @@ internal static partial class ChartHelper
                 case "gridlines" or "majorgridlines":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAxis = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAxis = PrimaryValueAxis(plotArea2);
                     if (valAxis == null) { unsupported.Add(key); break; }
                     valAxis.RemoveAllChildren<C.MajorGridlines>();
                     if (!value.Equals("none", StringComparison.OrdinalIgnoreCase) &&
@@ -929,7 +1119,7 @@ internal static partial class ChartHelper
                 case "minorgridlines":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAxis = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAxis = PrimaryValueAxis(plotArea2);
                     if (valAxis == null) { unsupported.Add(key); break; }
                     valAxis.RemoveAllChildren<C.MinorGridlines>();
                     if (!value.Equals("none", StringComparison.OrdinalIgnoreCase) &&
@@ -953,42 +1143,42 @@ internal static partial class ChartHelper
                 // already declares get/set: true for these.
                 case "gridlinecolor" or "majorgridlinecolor":
                 {
-                    var gl = chart.GetFirstChild<C.PlotArea>()?.GetFirstChild<C.ValueAxis>()?.GetFirstChild<C.MajorGridlines>();
+                    var gl = PrimaryValueAxis(chart.GetFirstChild<C.PlotArea>())?.GetFirstChild<C.MajorGridlines>();
                     if (gl == null) { unsupported.Add(key); break; }
                     SetGridlineColor(gl, value);
                     break;
                 }
                 case "gridlinewidth" or "majorgridlinewidth":
                 {
-                    var gl = chart.GetFirstChild<C.PlotArea>()?.GetFirstChild<C.ValueAxis>()?.GetFirstChild<C.MajorGridlines>();
+                    var gl = PrimaryValueAxis(chart.GetFirstChild<C.PlotArea>())?.GetFirstChild<C.MajorGridlines>();
                     if (gl == null) { unsupported.Add(key); break; }
                     if (!SetGridlineWidth(gl, value)) { unsupported.Add(key); }
                     break;
                 }
                 case "gridlinedash" or "majorgridlinedash":
                 {
-                    var gl = chart.GetFirstChild<C.PlotArea>()?.GetFirstChild<C.ValueAxis>()?.GetFirstChild<C.MajorGridlines>();
+                    var gl = PrimaryValueAxis(chart.GetFirstChild<C.PlotArea>())?.GetFirstChild<C.MajorGridlines>();
                     if (gl == null) { unsupported.Add(key); break; }
                     SetGridlineDash(gl, value);
                     break;
                 }
                 case "minorgridlinecolor":
                 {
-                    var gl = chart.GetFirstChild<C.PlotArea>()?.GetFirstChild<C.ValueAxis>()?.GetFirstChild<C.MinorGridlines>();
+                    var gl = PrimaryValueAxis(chart.GetFirstChild<C.PlotArea>())?.GetFirstChild<C.MinorGridlines>();
                     if (gl == null) { unsupported.Add(key); break; }
                     SetGridlineColor(gl, value);
                     break;
                 }
                 case "minorgridlinewidth":
                 {
-                    var gl = chart.GetFirstChild<C.PlotArea>()?.GetFirstChild<C.ValueAxis>()?.GetFirstChild<C.MinorGridlines>();
+                    var gl = PrimaryValueAxis(chart.GetFirstChild<C.PlotArea>())?.GetFirstChild<C.MinorGridlines>();
                     if (gl == null) { unsupported.Add(key); break; }
                     if (!SetGridlineWidth(gl, value)) { unsupported.Add(key); }
                     break;
                 }
                 case "minorgridlinedash":
                 {
-                    var gl = chart.GetFirstChild<C.PlotArea>()?.GetFirstChild<C.ValueAxis>()?.GetFirstChild<C.MinorGridlines>();
+                    var gl = PrimaryValueAxis(chart.GetFirstChild<C.PlotArea>())?.GetFirstChild<C.MinorGridlines>();
                     if (gl == null) { unsupported.Add(key); break; }
                     SetGridlineDash(gl, value);
                     break;
@@ -1033,7 +1223,12 @@ internal static partial class ChartHelper
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     if (plotArea2 == null) { unsupported.Add(key); break; }
-                    var widthEmu = (int)(ParseHelpers.SafeParseDouble(value, "linewidth") * EmuConverter.EmuPerPoint);
+                    if (!TryParseLineWidthEmu(value, out var widthEmu))
+                    {
+                        // Preserve the structured invalid_value error for garbage input.
+                        ParseHelpers.SafeParseDouble(value, "linewidth");
+                        break;
+                    }
                     foreach (var ser in plotArea2.Descendants<OpenXmlCompositeElement>().Where(e => e.LocalName == "ser"))
                         ApplySeriesLineWidth(ser, widthEmu);
                     break;
@@ -1072,7 +1267,7 @@ internal static partial class ChartHelper
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     if (plotArea2 == null) { unsupported.Add(key); break; }
-                    var mSize = ParseHelpers.SafeParseByte(value, "markersize");
+                    var mSize = ParseHelpers.ParseMarkerSize(value, "markersize");
                     foreach (var ser in plotArea2.Descendants<OpenXmlCompositeElement>().Where(e => e.LocalName == "ser"))
                     {
                         if (ser is not (C.LineChartSeries or C.ScatterChartSeries or C.RadarChartSeries))
@@ -1138,6 +1333,11 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     var alphaPercent = ParseHelpers.SafeParseDouble(value, key);
+                    // BUGFIX (NumericBoundaryScanTests): transparency/opacity/alpha
+                    // are 0-100 percent. Out-of-range input drove the computed
+                    // <a:alpha val> outside [0,100000] → schema-invalid file.
+                    if (double.IsNaN(alphaPercent) || double.IsInfinity(alphaPercent) || alphaPercent < 0 || alphaPercent > 100)
+                        throw new ArgumentException($"Invalid {key}: '{value}'. Expected a percentage 0-100.");
                     // If key is "transparency", convert to opacity (e.g. 30% transparency = 70% opacity)
                     if (key.Equals("transparency", StringComparison.OrdinalIgnoreCase))
                         alphaPercent = 100.0 - alphaPercent;
@@ -1246,7 +1446,10 @@ internal static partial class ChartHelper
                         break;
                     }
                     var v3dParts = value.Split(',');
-                    chart.RemoveAllChildren<C.View3D>();
+                    // Build+validate the new element BEFORE removing the old one:
+                    // a range throw mid-build used to leave the prior valid
+                    // <c:view3D> already deleted (atomicity bug). Same rule as
+                    // gapWidth/overlap/holeSize.
                     var view3d = new C.View3D();
                     if (v3dParts.Length == 1)
                     {
@@ -1256,6 +1459,8 @@ internal static partial class ChartHelper
                             unsupported.Add(key);
                             break;
                         }
+                        if (p < 0 || p > 240)
+                            throw new ArgumentException($"view3d perspective must be between 0 and 240 (OOXML ST_Perspective MaxInclusive=240), got {p}.");
                         view3d.AppendChild(new C.Perspective { Val = (byte)p });
                     }
                     else
@@ -1278,12 +1483,45 @@ internal static partial class ChartHelper
                         }
                         if (v3dParts.Length >= 3 && !string.IsNullOrWhiteSpace(v3dParts[2])
                             && int.TryParse(v3dParts[2], out var persp))
+                        {
+                            if (persp < 0 || persp > 240)
+                                throw new ArgumentException($"view3d perspective must be between 0 and 240 (OOXML ST_Perspective MaxInclusive=240), got {persp}.");
                             view3d.AppendChild(new C.Perspective { Val = (byte)persp });
+                        }
                     }
+                    // All fields validated — now safe to swap the old element.
+                    chart.RemoveAllChildren<C.View3D>();
                     // Schema order: title, autoTitleDeleted, pivotFmts, view3D, ..., plotArea
                     var v3dPlotArea = chart.GetFirstChild<C.PlotArea>();
                     if (v3dPlotArea != null) chart.InsertBefore(view3d, v3dPlotArea);
                     else chart.AppendChild(view3d);
+                    break;
+                }
+
+                case "floorraw" or "sidewallraw" or "backwallraw":
+                {
+                    // Verbatim 3D wall/floor elements (<c:floor>/<c:sideWall>/
+                    // <c:backWall>) — sources hide the wall grid with
+                    // <a:ln><a:noFill/> spPr; without them the rebuilt 3D
+                    // chart shows PowerPoint's default wall outlines.
+                    if (string.IsNullOrWhiteSpace(value)) break;
+                    OpenXmlCompositeElement wallEl = key.ToLowerInvariant() switch
+                    {
+                        "floorraw" => new C.Floor(),
+                        "sidewallraw" => new C.SideWall(),
+                        _ => new C.BackWall(),
+                    };
+                    wallEl.InnerXml = value;
+                    switch (wallEl)
+                    {
+                        case C.Floor: chart.RemoveAllChildren<C.Floor>(); break;
+                        case C.SideWall: chart.RemoveAllChildren<C.SideWall>(); break;
+                        default: chart.RemoveAllChildren<C.BackWall>(); break;
+                    }
+                    // Schema: view3D?, floor?, sideWall?, backWall?, plotArea.
+                    var wallPlotArea = chart.GetFirstChild<C.PlotArea>();
+                    if (wallPlotArea != null) chart.InsertBefore(wallEl, wallPlotArea);
+                    else chart.AppendChild(wallEl);
                     break;
                 }
 
@@ -1344,8 +1582,9 @@ internal static partial class ChartHelper
                         spPr.RemoveAllChildren<Drawing.Outline>();
                         if (!value.Equals("none", StringComparison.OrdinalIgnoreCase))
                         {
-                            var widthPt = outParts.Length > 1 && double.TryParse(outParts[1], System.Globalization.CultureInfo.InvariantCulture, out var w) ? w : 0.5;
-                            var outline = new Drawing.Outline { Width = (int)(widthPt * EmuConverter.EmuPerPoint) };
+                            var widthEmu = outParts.Length > 1 && TryParseLineWidthEmu(outParts[1], out var w)
+                                ? w : (int)(0.5 * EmuConverter.EmuPerPoint);
+                            var outline = new Drawing.Outline { Width = widthEmu };
                             var sf = new Drawing.SolidFill();
                             sf.AppendChild(BuildChartColorElement(outParts[0]));
                             outline.AppendChild(sf);
@@ -1365,6 +1604,11 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     if (!int.TryParse(value, out var gw)) throw new ArgumentException($"Invalid gapWidth: '{value}'. Expected integer (0-500).");
+                    // BUGFIX (NumericBoundaryScanTests): enforce the stated 0-500
+                    // range. CT_GapAmount is ST_GapAmountUShort (0-500); out-of-range
+                    // (incl. negatives wrapping via (ushort) cast) produced a
+                    // schema-invalid c:gapWidth PowerPoint refuses to open.
+                    if (gw < 0 || gw > 500) throw new ArgumentException($"Invalid gapWidth: '{value}'. Expected integer 0-500.");
                     bool gapUpdated = false;
                     foreach (var gapEl in plotArea2.Descendants<C.GapWidth>())
                     {
@@ -1442,9 +1686,13 @@ internal static partial class ChartHelper
                             .Count(e => e.LocalName == "ser");
                         secondaryIndices = new HashSet<int>(Enumerable.Range(2, Math.Max(0, totalSeries - 1)));
                     }
-                    else if (value.Equals("false", StringComparison.OrdinalIgnoreCase)
+                    else if (string.IsNullOrWhiteSpace(value)
+                          || value.Equals("false", StringComparison.OrdinalIgnoreCase)
                           || value.Equals("none", StringComparison.OrdinalIgnoreCase))
                     {
+                        // R16-9: empty/blank is a no-op. Without this, "" fell to
+                        // the else-branch → SeriesIndicesForChartType(.., "") →
+                        // StartsWith("") matched every series → silent combo rebuild.
                         // No-op: a "no secondary axis" state is the default;
                         // demoting an already-split chart back to single-axis
                         // would require a full rebuild path that doesn't yet
@@ -1454,8 +1702,17 @@ internal static partial class ChartHelper
                     else
                     {
                         // value = series indices on secondary axis, e.g. "2,3" (1-based)
+                        // or "series2"/"series2,series3" alias forms (R47).
                         secondaryIndices = value.Split(',')
-                            .Select(s => int.TryParse(s.Trim(), out var v) ? v : -1)
+                            .Select(s =>
+                            {
+                                var trimmed = s.Trim();
+                                if (int.TryParse(trimmed, out var v)) return v;
+                                var m = System.Text.RegularExpressions.Regex.Match(
+                                    trimmed, @"^series(\d+)$",
+                                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                                return m.Success && int.TryParse(m.Groups[1].Value, out var sv) ? sv : -1;
+                            })
                             .Where(v => v > 0).ToHashSet();
                         // Type-name form, e.g. "line" on a combo chart — route every
                         // series whose parent CT_*Chart element matches that type to
@@ -1464,6 +1721,13 @@ internal static partial class ChartHelper
                         // to the primary axId (the R26 combo bug).
                         if (secondaryIndices.Count == 0)
                             secondaryIndices = SeriesIndicesForChartType(plotArea2, value);
+                        // R47: still empty → value was not a valid index, type name,
+                        // or seriesN alias. Throw instead of silent no-op.
+                        if (secondaryIndices.Count == 0)
+                            throw new ArgumentException(
+                                $"Invalid 'secondaryAxis' value: '{value}'. Valid forms: " +
+                                "index ('2'), comma index list ('2,3'), 'true', 'false'/'none', " +
+                                "seriesN alias ('series2'), or a chart-type name on a combo chart ('line').");
                     }
                     ApplySecondaryAxis(plotArea2, secondaryIndices);
                     break;
@@ -1559,7 +1823,7 @@ internal static partial class ChartHelper
                 case "valaxisvisible" or "valaxis.visible":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAx = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAx = PrimaryValueAxis(plotArea2);
                     if (valAx == null) { unsupported.Add(key); break; }
                     valAx.RemoveAllChildren<C.Delete>();
                     valAx.InsertAfter(new C.Delete { Val = !ParseHelpers.IsTruthy(value) }, valAx.GetFirstChild<C.Scaling>());
@@ -1571,9 +1835,13 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     var tickVal = ParseTickMark(value);
-                    foreach (var ax in plotArea2.Elements<C.ValueAxis>())
+                    // Skip hidden axes (delete=1). A combo chart's secondary
+                    // category axis is intentionally hidden with majorTickMark/
+                    // tickLblPos=none; applying the chart-level primary-axis value
+                    // to it would make it reappear (out/nextTo) after replay.
+                    foreach (var ax in plotArea2.Elements<C.ValueAxis>().Where(a => !IsDeletedAxis(a)))
                     { ax.RemoveAllChildren<C.MajorTickMark>(); InsertAxisChildInOrder(ax, new C.MajorTickMark { Val = tickVal }); }
-                    foreach (var ax in plotArea2.Elements<C.CategoryAxis>())
+                    foreach (var ax in plotArea2.Elements<C.CategoryAxis>().Where(a => !IsDeletedAxis(a)))
                     { ax.RemoveAllChildren<C.MajorTickMark>(); InsertAxisChildInOrder(ax, new C.MajorTickMark { Val = tickVal }); }
                     break;
                 }
@@ -1583,9 +1851,9 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     var tickVal = ParseTickMark(value);
-                    foreach (var ax in plotArea2.Elements<C.ValueAxis>())
+                    foreach (var ax in plotArea2.Elements<C.ValueAxis>().Where(a => !IsDeletedAxis(a)))
                     { ax.RemoveAllChildren<C.MinorTickMark>(); InsertAxisChildInOrder(ax, new C.MinorTickMark { Val = tickVal }); }
-                    foreach (var ax in plotArea2.Elements<C.CategoryAxis>())
+                    foreach (var ax in plotArea2.Elements<C.CategoryAxis>().Where(a => !IsDeletedAxis(a)))
                     { ax.RemoveAllChildren<C.MinorTickMark>(); InsertAxisChildInOrder(ax, new C.MinorTickMark { Val = tickVal }); }
                     break;
                 }
@@ -1599,11 +1867,12 @@ internal static partial class ChartHelper
                         "none" => C.TickLabelPositionValues.None,
                         "high" or "top" => C.TickLabelPositionValues.High,
                         "low" or "bottom" => C.TickLabelPositionValues.Low,
-                        _ => C.TickLabelPositionValues.NextTo
+                        "nextto" => C.TickLabelPositionValues.NextTo,
+                        _ => throw new ArgumentException($"Invalid 'tickLabelPos' value: '{value}'. Valid: none, high, low, nextTo.")
                     };
-                    foreach (var ax in plotArea2.Elements<C.ValueAxis>())
+                    foreach (var ax in plotArea2.Elements<C.ValueAxis>().Where(a => !IsDeletedAxis(a)))
                     { ax.RemoveAllChildren<C.TickLabelPosition>(); InsertAxisChildInOrder(ax, new C.TickLabelPosition { Val = tlPos }); }
-                    foreach (var ax in plotArea2.Elements<C.CategoryAxis>())
+                    foreach (var ax in plotArea2.Elements<C.CategoryAxis>().Where(a => !IsDeletedAxis(a)))
                     { ax.RemoveAllChildren<C.TickLabelPosition>(); InsertAxisChildInOrder(ax, new C.TickLabelPosition { Val = tlPos }); }
                     break;
                 }
@@ -1618,7 +1887,7 @@ internal static partial class ChartHelper
                         "bottom" or "b" => C.AxisPositionValues.Bottom,
                         "left" or "l" => C.AxisPositionValues.Left,
                         "right" or "r" => C.AxisPositionValues.Right,
-                        _ => C.AxisPositionValues.Bottom
+                        _ => throw new ArgumentException($"Invalid 'axisPos' value: '{value}'. Valid: top, bottom, left, right.")
                     };
                     foreach (var ax in plotArea2.Elements<C.CategoryAxis>())
                     {
@@ -1636,7 +1905,7 @@ internal static partial class ChartHelper
                 case "crosses":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAx = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAx = PrimaryValueAxis(plotArea2);
                     if (valAx == null) { unsupported.Add(key); break; }
                     // Remove only same-type predecessors. The pre-fix code also
                     // removed C.CrossesAt here, which silently wiped a sibling
@@ -1644,13 +1913,16 @@ internal static partial class ChartHelper
                     // call (e.g. crosses + crossesAt + crossBetween together):
                     // the second branch reset both children and the first
                     // branch's write disappeared.
-                    valAx.RemoveAllChildren<C.Crosses>();
+                    // Validate BEFORE mutating — a throw after RemoveAllChildren
+                    // would wipe the prior valid crosses value on bad input.
                     var crossVal = value.ToLowerInvariant() switch
                     {
                         "max" => C.CrossesValues.Maximum,
                         "min" => C.CrossesValues.Minimum,
-                        _ => C.CrossesValues.AutoZero
+                        "autozero" => C.CrossesValues.AutoZero,
+                        _ => throw new ArgumentException($"Invalid 'crosses' value: '{value}'. Valid: autoZero, max, min.")
                     };
+                    valAx.RemoveAllChildren<C.Crosses>();
                     // CONSISTENCY(chart/crosses-schema-order): CT_ValAx requires
                     // crossAx → crosses → crossesAt → crossBetween. Insert
                     // before whichever later sibling exists.
@@ -1665,11 +1937,13 @@ internal static partial class ChartHelper
                 case "crossesat":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAx = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAx = PrimaryValueAxis(plotArea2);
                     if (valAx == null) { unsupported.Add(key); break; }
+                    // Validate BEFORE mutating (SafeParseDouble can throw).
+                    var crossesAtVal = ParseHelpers.SafeParseDouble(value, "crossesAt");
                     // Same-type only — see comment on the crosses branch above.
                     valAx.RemoveAllChildren<C.CrossesAt>();
-                    var newCrossesAt = new C.CrossesAt { Val = ParseHelpers.SafeParseDouble(value, "crossesAt") };
+                    var newCrossesAt = new C.CrossesAt { Val = crossesAtVal };
                     // CONSISTENCY(chart/crosses-schema-order): crossesAt sits
                     // between crosses and crossBetween. Insert before
                     // crossBetween if present; otherwise append.
@@ -1690,14 +1964,16 @@ internal static partial class ChartHelper
                 case "crossbetween":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAx = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAx = PrimaryValueAxis(plotArea2);
                     if (valAx == null) { unsupported.Add(key); break; }
-                    valAx.RemoveAllChildren<C.CrossBetween>();
+                    // Validate BEFORE mutating.
                     var cbVal = value.ToLowerInvariant() switch
                     {
                         "midcat" or "midpoint" => C.CrossBetweenValues.MidpointCategory,
-                        _ => C.CrossBetweenValues.Between
+                        "between" => C.CrossBetweenValues.Between,
+                        _ => throw new ArgumentException($"Invalid 'crossBetween' value: '{value}'. Valid: midCat, between.")
                     };
+                    valAx.RemoveAllChildren<C.CrossBetween>();
                     // CT_ValAx schema: crossAx, crosses?, crossesAt?, crossBetween?,
                     // majorUnit?, minorUnit?, dispUnits?, extLst?. AppendChild lands
                     // it after majorUnit / minorUnit which the validator rejects.
@@ -1713,23 +1989,28 @@ internal static partial class ChartHelper
                 case "axisorientation" or "axisreverse":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAx = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAx = PrimaryValueAxis(plotArea2);
                     var scaling = valAx?.GetFirstChild<C.Scaling>();
                     if (scaling == null) { unsupported.Add(key); break; }
                     scaling.RemoveAllChildren<C.Orientation>();
                     var orient = (ParseHelpers.IsValidBooleanString(value) && ParseHelpers.IsTruthy(value)) || value.Equals("maxmin", StringComparison.OrdinalIgnoreCase)
                         ? C.OrientationValues.MaxMin : C.OrientationValues.MinMax;
-                    scaling.PrependChild(new C.Orientation { Val = orient });
+                    // CT_Scaling order is logBase, orientation, max, min — orientation
+                    // must follow logBase, so insert after it when a log scale exists
+                    // (a bare PrependChild would push orientation ahead of logBase).
+                    var orientEl = new C.Orientation { Val = orient };
+                    var existingLogBase = scaling.GetFirstChild<C.LogBase>();
+                    if (existingLogBase != null) scaling.InsertAfter(orientEl, existingLogBase);
+                    else scaling.PrependChild(orientEl);
                     break;
                 }
 
                 case "logbase" or "logscale" or "yaxisscale":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAx = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAx = PrimaryValueAxis(plotArea2);
                     var scaling = valAx?.GetFirstChild<C.Scaling>();
                     if (scaling == null) { unsupported.Add(key); break; }
-                    scaling.RemoveAllChildren<C.LogBase>();
                     // DEFERRED(xlsx/chart-logscale) CL23: accept `logScale=true`
                     // as shorthand for logBase=10 (Excel's default log base).
                     // `false`/`none` removes the log scale. `logBase=<n>` still
@@ -1737,18 +2018,33 @@ internal static partial class ChartHelper
                     // R19-2: also accept `yAxisScale=log` / `yAxisScale=linear`
                     // as a verb-style alias. `log` == shorthand for logBase=10,
                     // `linear`/`none` removes the log scale.
+                    // Resolve+validate the target BEFORE mutating so a bad
+                    // numeric base doesn't wipe the prior valid log scale.
+                    double? newLogBase;
                     if (value.Equals("true", StringComparison.OrdinalIgnoreCase) ||
                         value.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
-                        value.Equals("log", StringComparison.OrdinalIgnoreCase) ||
-                        value == "1")
+                        value.Equals("log", StringComparison.OrdinalIgnoreCase))
                     {
-                        scaling.PrependChild(new C.LogBase { Val = 10d });
+                        // "1" was historically treated as truthy shorthand too,
+                        // but ST_LogBase has minInclusive=2.0 — letting "1"
+                        // mean logBase=10 silently masked out-of-range input.
+                        // Numeric "1" now falls through to the range-check below.
+                        newLogBase = 10d;
                     }
-                    else if (!value.Equals("none", StringComparison.OrdinalIgnoreCase) &&
-                             !value.Equals("linear", StringComparison.OrdinalIgnoreCase) &&
-                             !value.Equals("false", StringComparison.OrdinalIgnoreCase) &&
-                             !value.Equals("no", StringComparison.OrdinalIgnoreCase) &&
-                             value != "0")
+                    else if (value.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+                             value.Equals("linear", StringComparison.OrdinalIgnoreCase) ||
+                             value.Equals("false", StringComparison.OrdinalIgnoreCase) ||
+                             value.Equals("no", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Falsy shorthand: remove the log scale (linear).
+                        newLogBase = null;
+                    }
+                    else
+                    // "0" was historically treated as the falsy shorthand for
+                    // "no log scale" alongside false/no/none/linear, but the
+                    // resulting silent accept hid out-of-range numeric input.
+                    // Drop the "0" guard so numeric 0 falls into the range
+                    // check below and throws (matches the "1" treatment from R33).
                     {
                         var logVal = ParseHelpers.SafeParseDouble(value, "logBase");
                         // OOXML ST_LogBase: numeric range [2.0, 1000.0]. Values
@@ -1756,22 +2052,28 @@ internal static partial class ChartHelper
                         // rewrites the chart back to linear on open and drops
                         // the user's intent silently). Reject up front so the
                         // caller sees the clamp rather than ghost-rewriting.
-                        // Truthy/falsy shorthands (true/yes/log/1, false/no/
-                        // none/linear/0) are intercepted earlier and don't
-                        // reach this branch.
-                        // ST_LogBase: minInclusive=2.0, maxExclusive=1000.0.
-                        // logBase=1000 itself is rejected (matches Excel's clamp); logBase=2 is the lower bound.
-                        if (logVal < 2.0 || logVal >= 1000.0)
-                            throw new ArgumentException($"Invalid logBase '{value}': must be in the OOXML range [2, 1000) (ST_LogBase).");
-                        scaling.PrependChild(new C.LogBase { Val = logVal });
+                        // ST_LogBase: minInclusive=2.0, maxInclusive=1000.0.
+                        if (logVal < 2.0 || logVal > 1000.0)
+                            throw new ArgumentException($"Invalid logBase '{value}': must be in the OOXML range [2, 1000] (ST_LogBase).");
+                        newLogBase = logVal;
                     }
+                    // Enabling a log scale on an axis whose min is <= 0 makes
+                    // real Excel refuse the file (0x800A03EC). Validate before
+                    // mutating (the reverse of the axisMin guard above).
+                    if (newLogBase != null
+                        && scaling.GetFirstChild<C.MinAxisValue>()?.Val?.Value is { } curMin && curMin <= 0)
+                        throw new ArgumentException(
+                            $"logBase cannot be enabled while the axis minimum ({curMin}) is <= 0: a logarithmic axis minimum must be greater than 0.");
+                    scaling.RemoveAllChildren<C.LogBase>();
+                    if (newLogBase != null)
+                        scaling.PrependChild(new C.LogBase { Val = newLogBase.Value });
                     break;
                 }
 
                 case "dispunits" or "displayunits":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAx = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAx = PrimaryValueAxis(plotArea2);
                     if (valAx == null) { unsupported.Add(key); break; }
                     valAx.RemoveAllChildren<C.DisplayUnits>();
                     if (!value.Equals("none", StringComparison.OrdinalIgnoreCase))
@@ -1811,14 +2113,19 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     var catAx = plotArea2?.GetFirstChild<C.CategoryAxis>();
                     if (catAx == null) { unsupported.Add(key); break; }
+                    var loVal = ParseHelpers.SafeParseInt(value, "labelOffset");
+                    // OOXML ST_LabelOffset: MinInclusive=0, MaxInclusive=1000.
+                    // Without this guard a value > 65535 wrapped via the ushort
+                    // cast and 1001..65535 stored above the documented max.
+                    if (loVal < 0 || loVal > 1000)
+                        throw new ArgumentException($"Invalid 'labelOffset' value: '{value}'. Must be 0..1000 (OOXML ST_LabelOffset MaxInclusive=1000).");
                     // CONSISTENCY(catax-schema-order): bare AppendChild lands
                     // lblOffset after any later-order siblings already present
                     // (e.g. tickLblSkip from a prior Set), producing an invalid
                     // file. InsertAxisChildInOrder anchors on the schema-order
                     // list shared across catAx setters.
                     catAx.RemoveAllChildren<C.LabelOffset>();
-                    InsertAxisChildInOrder(catAx,
-                        new C.LabelOffset { Val = (ushort)ParseHelpers.SafeParseInt(value, "labelOffset") });
+                    InsertAxisChildInOrder(catAx, new C.LabelOffset { Val = (ushort)loVal });
                     break;
                 }
 
@@ -1827,10 +2134,14 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     var catAx = plotArea2?.GetFirstChild<C.CategoryAxis>();
                     if (catAx == null) { unsupported.Add(key); break; }
-                    // Same schema-order rationale as labelOffset above.
+                    var tlsVal = ParseHelpers.SafeParseInt(value, "tickLabelSkip");
+                    // OOXML ST_Skip: Min=1, Max=65535 (xsd:unsignedShort).
+                    // SafeParseInt accepts the full Int32 range, so 65536+ has
+                    // to be rejected explicitly.
+                    if (tlsVal < 1 || tlsVal > 65535)
+                        throw new ArgumentException($"Invalid 'tickLabelSkip' value: '{value}'. Must be an integer 1..65535 (OOXML ST_Skip).");
                     catAx.RemoveAllChildren<C.TickLabelSkip>();
-                    InsertAxisChildInOrder(catAx,
-                        new C.TickLabelSkip { Val = ParseHelpers.SafeParseInt(value, "tickLabelSkip") });
+                    InsertAxisChildInOrder(catAx, new C.TickLabelSkip { Val = tlsVal });
                     break;
                 }
 
@@ -1902,6 +2213,24 @@ internal static partial class ChartHelper
                             $"Invalid scatterStyle '{value}'. Valid values: line, lineMarker, marker, smooth, smoothMarker.")
                     };
                     sc.PrependChild(new C.ScatterStyle { Val = ssVal });
+                    // #500: PowerPoint and other renderers draw by the series line and
+                    // ignore scatterStyle, so switching to markers-only must
+                    // also turn each series line off — moving its colour onto
+                    // the markers — or the points stay connected.
+                    if (ssVal == C.ScatterStyleValues.Marker)
+                    {
+                        foreach (var ser in sc.Elements<C.ScatterChartSeries>())
+                        {
+                            var spPrS = ser.GetFirstChild<C.ChartShapeProperties>();
+                            var lnS = spPrS?.GetFirstChild<Drawing.Outline>();
+                            if (lnS?.GetFirstChild<Drawing.NoFill>() != null) continue;
+                            var rgb = lnS?.GetFirstChild<Drawing.SolidFill>()?.GetFirstChild<Drawing.RgbColorModelHex>()?.Val?.Value;
+                            var spPrNew = new C.ChartShapeProperties(new Drawing.Outline(new Drawing.NoFill()));
+                            if (spPrS != null) { spPrS.InsertAfterSelf(spPrNew); spPrS.Remove(); }
+                            else InsertSeriesChildInOrder(ser, spPrNew);
+                            if (rgb != null) ColorScatterMarker(ser, rgb);
+                        }
+                    }
                     break;
                 }
 
@@ -1910,10 +2239,17 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     var varyVal = ParseHelpers.IsTruthy(value);
+                    // ECMA-376 declares varyColors on bar/bar3D, line/line3D,
+                    // area/area3D, pie/pie3D/ofPie/doughnut, radar, scatter and
+                    // bubble groups only; stockChart and surface/surface3DChart
+                    // have no such child and the validator rejects it there.
+                    var varyApplied = 0;
                     foreach (var ct in plotArea2.ChildElements
                         .Where(e => e.LocalName.Contains("Chart") || e.LocalName.Contains("chart"))
+                        .Where(e => e.LocalName is not ("stockChart" or "surfaceChart" or "surface3DChart"))
                         .OfType<OpenXmlCompositeElement>())
                     {
+                        varyApplied++;
                         ct.RemoveAllChildren<C.VaryColors>();
                         // ECMA-376: in every chart-type element (CT_BarChart,
                         // CT_LineChart, CT_PieChart, CT_AreaChart, ...) varyColors
@@ -1937,6 +2273,7 @@ internal static partial class ChartHelper
                         if (anchor != null) anchor.InsertAfterSelf(vc);
                         else ct.PrependChild(vc);
                     }
+                    if (varyApplied == 0) unsupported.Add(key);
                     break;
                 }
 
@@ -1963,7 +2300,12 @@ internal static partial class ChartHelper
                 case "roundedcorners":
                 {
                     chartSpace!.RemoveAllChildren<C.RoundedCorners>();
-                    chartSpace.PrependChild(new C.RoundedCorners { Val = ParseHelpers.IsTruthy(value) });
+                    var rcEl = new C.RoundedCorners { Val = ParseHelpers.IsTruthy(value) };
+                    // CT_ChartSpace order: date1904, lang, roundedCorners, …
+                    var rcAfter = (OpenXmlElement?)chartSpace.GetFirstChild<C.EditingLanguage>()
+                        ?? chartSpace.GetFirstChild<C.Date1904>();
+                    if (rcAfter != null) rcAfter.InsertAfterSelf(rcEl);
+                    else chartSpace.PrependChild(rcEl);
                     break;
                 }
 
@@ -2006,7 +2348,14 @@ internal static partial class ChartHelper
                     var specs = !value.Equals("none", StringComparison.OrdinalIgnoreCase) && value.Contains(';')
                         ? value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                         : new[] { value };
-                    foreach (var ser in plotArea2.Descendants<OpenXmlCompositeElement>().Where(e => e.LocalName == "ser"))
+                    // CONSISTENCY(pie-only-prop): c:trendline exists on CT_BarSer,
+                    // CT_LineSer, CT_ScatterSer, CT_BubbleSer and CT_AreaSer only;
+                    // pie / doughnut / radar / surface series have no slot for it.
+                    var tlTargets = plotArea2.Descendants<OpenXmlCompositeElement>()
+                        .Where(e => e is C.BarChartSeries || e is C.LineChartSeries || e is C.ScatterChartSeries
+                                    || e is C.BubbleChartSeries || e is C.AreaChartSeries).ToList();
+                    if (tlTargets.Count == 0) { unsupported.Add(key); break; }
+                    foreach (var ser in tlTargets)
                     {
                         ser.RemoveAllChildren<C.Trendline>();
                         if (!value.Equals("none", StringComparison.OrdinalIgnoreCase))
@@ -2026,7 +2375,15 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     var inv = ParseHelpers.IsTruthy(value);
-                    foreach (var ser in plotArea2.Descendants<OpenXmlCompositeElement>().Where(e => e.LocalName == "ser"))
+                    // CONSISTENCY(pie-only-prop): c:invertIfNegative exists only on
+                    // CT_BarSer and CT_BubbleSer. Writing it into a line/pie/area
+                    // series produces a schema-invalid part (validate fails, Excel
+                    // repairs). Target only the series types that carry it and
+                    // report unsupported when none do.
+                    var invTargets = plotArea2.Descendants<OpenXmlCompositeElement>()
+                        .Where(e => e is C.BarChartSeries || e is C.BubbleChartSeries).ToList();
+                    if (invTargets.Count == 0) { unsupported.Add(key); break; }
+                    foreach (var ser in invTargets)
                     {
                         ser.RemoveAllChildren<C.InvertIfNegative>();
                         InsertSeriesChildInOrder(ser, new C.InvertIfNegative { Val = inv });
@@ -2155,10 +2512,7 @@ internal static partial class ChartHelper
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     var show = ParseHelpers.IsTruthy(value);
                     foreach (var dl in plotArea2.Descendants<C.DataLabels>())
-                    {
-                        dl.RemoveAllChildren<C.ShowLeaderLines>();
-                        dl.AppendChild(new C.ShowLeaderLines { Val = show });
-                    }
+                        SetDLblsChild(dl, new C.ShowLeaderLines { Val = show });
                     break;
                 }
 
@@ -2170,9 +2524,8 @@ internal static partial class ChartHelper
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     foreach (var dl in plotArea2.Descendants<C.DataLabels>())
                     {
-                        dl.RemoveAllChildren<C.Separator>();
                         var sep = value.Replace("\\n", "\n");
-                        dl.AppendChild(new C.Separator { Text = sep });
+                        SetDLblsChild(dl, new C.Separator { Text = sep });
                     }
                     break;
                 }
@@ -2182,10 +2535,7 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     foreach (var dl in plotArea2.Descendants<C.DataLabels>())
-                    {
-                        dl.RemoveAllChildren<C.NumberingFormat>();
-                        dl.PrependChild(new C.NumberingFormat { FormatCode = value, SourceLinked = false });
-                    }
+                        SetDLblsChild(dl, new C.NumberingFormat { FormatCode = value, SourceLinked = false });
                     break;
                 }
 
@@ -2195,10 +2545,7 @@ internal static partial class ChartHelper
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     var show = ParseHelpers.IsTruthy(value);
                     foreach (var dl in plotArea2.Descendants<C.DataLabels>())
-                    {
-                        dl.RemoveAllChildren<C.ShowLeaderLines>();
-                        dl.AppendChild(new C.ShowLeaderLines { Val = show });
-                    }
+                        SetDLblsChild(dl, new C.ShowLeaderLines { Val = show });
                     break;
                 }
 
@@ -2207,10 +2554,7 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     if (plotArea2 == null) { unsupported.Add(key); break; }
                     foreach (var dl in plotArea2.Descendants<C.DataLabels>())
-                    {
-                        dl.RemoveAllChildren<C.ShowBubbleSize>();
-                        dl.AppendChild(new C.ShowBubbleSize { Val = ParseHelpers.IsTruthy(value) });
-                    }
+                        SetDLblsChild(dl, new C.ShowBubbleSize { Val = ParseHelpers.IsTruthy(value) });
                     break;
                 }
 
@@ -2227,7 +2571,7 @@ internal static partial class ChartHelper
                     if (!EnsureDataLabelsForShowToggle(chart, key, unsupported, out var dls)) break;
                     var show = ParseHelpers.IsTruthy(value);
                     foreach (var dl in dls)
-                        SetDLblsShowFlag(dl, new C.ShowValue { Val = show });
+                        SetDLblsChild(dl, new C.ShowValue { Val = show });
                     break;
                 }
 
@@ -2237,7 +2581,7 @@ internal static partial class ChartHelper
                     if (!EnsureDataLabelsForShowToggle(chart, key, unsupported, out var dls)) break;
                     var show = ParseHelpers.IsTruthy(value);
                     foreach (var dl in dls)
-                        SetDLblsShowFlag(dl, new C.ShowPercent { Val = show });
+                        SetDLblsChild(dl, new C.ShowPercent { Val = show });
                     break;
                 }
 
@@ -2247,7 +2591,7 @@ internal static partial class ChartHelper
                     if (!EnsureDataLabelsForShowToggle(chart, key, unsupported, out var dls)) break;
                     var show = ParseHelpers.IsTruthy(value);
                     foreach (var dl in dls)
-                        SetDLblsShowFlag(dl, new C.ShowCategoryName { Val = show });
+                        SetDLblsChild(dl, new C.ShowCategoryName { Val = show });
                     break;
                 }
 
@@ -2257,7 +2601,7 @@ internal static partial class ChartHelper
                     if (!EnsureDataLabelsForShowToggle(chart, key, unsupported, out var dls)) break;
                     var show = ParseHelpers.IsTruthy(value);
                     foreach (var dl in dls)
-                        SetDLblsShowFlag(dl, new C.ShowSeriesName { Val = show });
+                        SetDLblsChild(dl, new C.ShowSeriesName { Val = show });
                     break;
                 }
 
@@ -2266,7 +2610,7 @@ internal static partial class ChartHelper
                     if (!EnsureDataLabelsForShowToggle(chart, key, unsupported, out var dls)) break;
                     var show = ParseHelpers.IsTruthy(value);
                     foreach (var dl in dls)
-                        SetDLblsShowFlag(dl, new C.ShowLegendKey { Val = show });
+                        SetDLblsChild(dl, new C.ShowLegendKey { Val = show });
                     break;
                 }
 
@@ -2379,7 +2723,14 @@ internal static partial class ChartHelper
                     if (angInt < 0 || angInt > 360)
                         throw new ArgumentException($"Invalid firstSliceAngle '{value}': must be in [0, 360] (degrees).");
                     sliceHost.RemoveAllChildren<C.FirstSliceAngle>();
-                    sliceHost.AppendChild(new C.FirstSliceAngle { Val = (ushort)angInt });
+                    // CT_DoughnutChart orders firstSliceAng BEFORE holeSize (and
+                    // extLst); AppendChild put it after holeSize on a doughnut,
+                    // which validate rejects and Excel repairs on open.
+                    var sliceAnchor = (OpenXmlElement?)sliceHost.GetFirstChild<C.HoleSize>()
+                                      ?? sliceHost.GetFirstChild<C.ExtensionList>();
+                    var fsa = new C.FirstSliceAngle { Val = (ushort)angInt };
+                    if (sliceAnchor != null) sliceHost.InsertBefore(fsa, sliceAnchor);
+                    else sliceHost.AppendChild(fsa);
                     break;
                 }
 
@@ -2388,11 +2739,19 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     var doughnut = plotArea2?.GetFirstChild<C.DoughnutChart>();
                     if (doughnut == null) { unsupported.Add(key); break; }
-                    doughnut.RemoveAllChildren<C.HoleSize>();
+                    // Validate BEFORE mutating — a throw after RemoveAllChildren
+                    // used to strip the mandatory <c:holeSize> and leave a
+                    // schema-invalid doughnutChart persisted on disk despite the
+                    // reported error (atomicity bug).
                     var holeSizeInt = ParseHelpers.SafeParseInt(value, "holeSize");
-                    if (holeSizeInt < 0) holeSizeInt = 0;
-                    else if (holeSizeInt > 90) holeSizeInt = 90;
-                    doughnut.AppendChild(new C.HoleSize { Val = (byte)holeSizeInt });
+                    // OOXML ST_HoleSize: MinInclusive=1, MaxInclusive=90. Pre-fix
+                    // code silently clamped, masking out-of-range input.
+                    if (holeSizeInt < 1 || holeSizeInt > 90)
+                        throw new ArgumentException($"Invalid 'holeSize' value: '{value}'. Must be between 1 and 90 (OOXML ST_HoleSize).");
+                    doughnut.RemoveAllChildren<C.HoleSize>();
+                    var hs = new C.HoleSize { Val = (byte)holeSizeInt };
+                    var hsExt = doughnut.GetFirstChild<C.ExtensionList>();
+                    if (hsExt != null) doughnut.InsertBefore(hs, hsExt); else doughnut.AppendChild(hs);
                     break;
                 }
 
@@ -2401,7 +2760,7 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     var radar = plotArea2?.GetFirstChild<C.RadarChart>();
                     if (radar == null) { unsupported.Add(key); break; }
-                    radar.RemoveAllChildren<C.RadarStyle>();
+                    // Validate BEFORE mutating.
                     var rsVal = value.ToLowerInvariant() switch
                     {
                         "filled" or "fill" => C.RadarStyleValues.Filled,
@@ -2410,6 +2769,7 @@ internal static partial class ChartHelper
                         _ => throw new ArgumentException(
                             $"Invalid radarStyle '{value}'. Valid values: standard, filled, marker.")
                     };
+                    radar.RemoveAllChildren<C.RadarStyle>();
                     radar.PrependChild(new C.RadarStyle { Val = rsVal });
                     break;
                 }
@@ -2419,8 +2779,9 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     var bubble = plotArea2?.GetFirstChild<C.BubbleChart>();
                     if (bubble == null) { unsupported.Add(key); break; }
+                    var bubbleScaleVal = (uint)ParseHelpers.SafeParseInt(value, "bubbleScale");
                     bubble.RemoveAllChildren<C.BubbleScale>();
-                    InsertBubbleChartChildInOrder(bubble, new C.BubbleScale { Val = (uint)ParseHelpers.SafeParseInt(value, "bubbleScale") });
+                    InsertBubbleChartChildInOrder(bubble, new C.BubbleScale { Val = bubbleScaleVal });
                     break;
                 }
 
@@ -2439,12 +2800,14 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     var bubble = plotArea2?.GetFirstChild<C.BubbleChart>();
                     if (bubble == null) { unsupported.Add(key); break; }
-                    bubble.RemoveAllChildren<C.SizeRepresents>();
                     var srVal = value.ToLowerInvariant() switch
                     {
                         "width" or "w" => C.SizeRepresentsValues.Width,
-                        _ => C.SizeRepresentsValues.Area
+                        "area" or "a" => C.SizeRepresentsValues.Area,
+                        _ => throw new ArgumentException(
+                            $"Unknown sizeRepresents value '{value}'. Valid: area, width.")
                     };
+                    bubble.RemoveAllChildren<C.SizeRepresents>();
                     InsertBubbleChartChildInOrder(bubble, new C.SizeRepresents { Val = srVal });
                     break;
                 }
@@ -2456,8 +2819,9 @@ internal static partial class ChartHelper
                         ?? plotArea2?.GetFirstChild<C.Line3DChart>() as OpenXmlCompositeElement
                         ?? plotArea2?.GetFirstChild<C.Area3DChart>() as OpenXmlCompositeElement;
                     if (target3d == null) { unsupported.Add(key); break; }
+                    var gapDepthVal = (ushort)ParseHelpers.SafeParseInt(value, "gapDepth");
                     target3d.RemoveAllChildren<C.GapDepth>();
-                    InsertBar3DChartChildInOrder(target3d, new C.GapDepth { Val = (ushort)ParseHelpers.SafeParseInt(value, "gapDepth") });
+                    InsertBar3DChartChildInOrder(target3d, new C.GapDepth { Val = gapDepthVal });
                     break;
                 }
 
@@ -2466,7 +2830,6 @@ internal static partial class ChartHelper
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
                     var bar3d = plotArea2?.GetFirstChild<C.Bar3DChart>();
                     if (bar3d == null) { unsupported.Add(key); break; }
-                    bar3d.RemoveAllChildren<C.Shape>();
                     var shapeVal = value.ToLowerInvariant() switch
                     {
                         "box" or "cuboid" => C.ShapeValues.Box,
@@ -2478,6 +2841,7 @@ internal static partial class ChartHelper
                         _ => throw new ArgumentException(
                             $"Invalid bar shape '{value}'. Valid values: box, cone, coneToMax, cylinder, pyramid, pyramidToMax.")
                     };
+                    bar3d.RemoveAllChildren<C.Shape>();
                     InsertBar3DChartChildInOrder(bar3d, new C.Shape { Val = shapeVal });
                     break;
                 }
@@ -2485,7 +2849,11 @@ internal static partial class ChartHelper
                 case "droplines":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var lc = plotArea2?.GetFirstChild<C.LineChart>();
+                    // CT_StockChart carries the same dropLines/hiLowLines/upDownBars
+                    // tail as CT_LineChart; Add builds them for stock charts but Set
+                    // used to reject the keys there as unsupported.
+                    var lc = plotArea2?.GetFirstChild<C.LineChart>() as OpenXmlCompositeElement
+                        ?? plotArea2?.GetFirstChild<C.StockChart>();
                     if (lc == null) { unsupported.Add(key); break; }
                     lc.RemoveAllChildren<C.DropLines>();
                     // "false"/"none" remove the overlay; both must skip the
@@ -2508,7 +2876,11 @@ internal static partial class ChartHelper
                 case "hilowlines":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var lc = plotArea2?.GetFirstChild<C.LineChart>();
+                    // CT_StockChart carries the same dropLines/hiLowLines/upDownBars
+                    // tail as CT_LineChart; Add builds them for stock charts but Set
+                    // used to reject the keys there as unsupported.
+                    var lc = plotArea2?.GetFirstChild<C.LineChart>() as OpenXmlCompositeElement
+                        ?? plotArea2?.GetFirstChild<C.StockChart>();
                     if (lc == null) { unsupported.Add(key); break; }
                     lc.RemoveAllChildren<C.HighLowLines>();
                     if (value.Equals("none", StringComparison.OrdinalIgnoreCase)
@@ -2526,7 +2898,11 @@ internal static partial class ChartHelper
                 case "updownbars":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var lc = plotArea2?.GetFirstChild<C.LineChart>();
+                    // CT_StockChart carries the same dropLines/hiLowLines/upDownBars
+                    // tail as CT_LineChart; Add builds them for stock charts but Set
+                    // used to reject the keys there as unsupported.
+                    var lc = plotArea2?.GetFirstChild<C.LineChart>() as OpenXmlCompositeElement
+                        ?? plotArea2?.GetFirstChild<C.StockChart>();
                     if (lc == null) { unsupported.Add(key); break; }
                     lc.RemoveAllChildren<C.UpDownBars>();
                     if (value.Equals("none", StringComparison.OrdinalIgnoreCase)
@@ -2627,7 +3003,7 @@ internal static partial class ChartHelper
                 case "valaxisline" or "valaxis.line":
                 {
                     var plotArea2 = chart.GetFirstChild<C.PlotArea>();
-                    var valAx = plotArea2?.GetFirstChild<C.ValueAxis>();
+                    var valAx = PrimaryValueAxis(plotArea2);
                     if (valAx == null) { unsupported.Add(key); break; }
                     ApplyAxisLine(valAx, value);
                     break;
@@ -2641,7 +3017,7 @@ internal static partial class ChartHelper
                 // attribute-by-attribute.
                 case "valaxisline.color" or "valaxisline.width" or "valaxisline.dash":
                 {
-                    var ax = chart.GetFirstChild<C.PlotArea>()?.GetFirstChild<C.ValueAxis>();
+                    var ax = PrimaryValueAxis(chart.GetFirstChild<C.PlotArea>());
                     if (ax == null) { unsupported.Add(key); break; }
                     if (!MutateAxisLineAttr(ax, key.Substring("valaxisline.".Length), value))
                         unsupported.Add(key);
@@ -2671,6 +3047,134 @@ internal static partial class ChartHelper
                         ?? (OpenXmlCompositeElement?)chartSpace.GetFirstChild<C.ShapeProperties>();
                     if (cSpPr == null) { cSpPr = new C.ShapeProperties(); chartSpace.InsertAfter(cSpPr, chart); }
                     if (!MutateOutlineAttr(cSpPr, key.Substring("chartarea.border.".Length), value))
+                        unsupported.Add(key);
+                    break;
+                }
+
+                // BUG-DUMP-R34-1: inject the Reader's verbatim axis-line /
+                // plot-area <c:spPr> fragments. value is the captured OuterXml;
+                // parse it back into the typed SDK element and splice it in at
+                // the schema-correct position (axis: after tickLblPos, before
+                // txPr/crossAx; plotArea: last child before extLst). The
+                // fragments carry their own a:/c: namespace declarations (taken
+                // from live elements on the Reader side), so the SDK string
+                // constructor round-trips them losslessly. Out-of-order
+                // injection makes Word silently ignore the line — hence the
+                // dedicated SetAxisSpPr / SetPlotAreaSpPr helpers.
+                case "valax.sppr":
+                {
+                    if (string.IsNullOrWhiteSpace(value)) break;
+                    var valAx = PrimaryValueAxis(chart.GetFirstChild<C.PlotArea>());
+                    if (valAx == null) { unsupported.Add(key); break; }
+                    SetAxisSpPr(valAx, new C.ChartShapeProperties(value));
+                    break;
+                }
+                case "catax.sppr":
+                {
+                    if (string.IsNullOrWhiteSpace(value)) break;
+                    var plotArea2 = chart.GetFirstChild<C.PlotArea>();
+                    var catAx = (OpenXmlCompositeElement?)plotArea2?.GetFirstChild<C.CategoryAxis>()
+                        ?? plotArea2?.GetFirstChild<C.DateAxis>();
+                    if (catAx == null) { unsupported.Add(key); break; }
+                    SetAxisSpPr(catAx, new C.ChartShapeProperties(value));
+                    break;
+                }
+                case "plotarea.sppr":
+                {
+                    if (string.IsNullOrWhiteSpace(value)) break;
+                    var plotArea2 = chart.GetFirstChild<C.PlotArea>();
+                    if (plotArea2 == null) { unsupported.Add(key); break; }
+                    SetPlotAreaSpPr(plotArea2, new C.ShapeProperties(value));
+                    break;
+                }
+                case "chartarea.sppr":
+                {
+                    if (string.IsNullOrWhiteSpace(value)) break;
+                    var csParent = chart.Parent;
+                    if (csParent == null) { unsupported.Add(key); break; }
+                    csParent.RemoveAllChildren<C.ShapeProperties>();
+                    csParent.RemoveAllChildren<C.ChartShapeProperties>();
+                    // CT_ChartSpace: spPr sits directly after c:chart.
+                    var newSp = new C.ShapeProperties(value);
+                    var afterChart = csParent.GetFirstChild<C.Chart>();
+                    if (afterChart != null) csParent.InsertAfter(newSp, afterChart);
+                    else csParent.AppendChild(newSp);
+                    break;
+                }
+                case "gridline.sppr" or "minorgridline.sppr":
+                {
+                    if (string.IsNullOrWhiteSpace(value)) break;
+                    var valAxG = PrimaryValueAxis(chart.GetFirstChild<C.PlotArea>());
+                    OpenXmlCompositeElement? gl = key.ToLowerInvariant() == "gridline.sppr"
+                        ? valAxG?.GetFirstChild<C.MajorGridlines>()
+                        : valAxG?.GetFirstChild<C.MinorGridlines>();
+                    if (gl == null) { unsupported.Add(key); break; }
+                    // c:spPr is the gridlines element's only child — replace it
+                    // wholesale with the captured verbatim fragment.
+                    gl.RemoveAllChildren<C.ChartShapeProperties>();
+                    gl.AppendChild(new C.ChartShapeProperties(value));
+                    break;
+                }
+
+                // BUG-DUMP-R35-1: inject the Reader's verbatim per-axis <c:txPr>
+                // and title <a:pPr> fragments. value is the captured OuterXml;
+                // parse it back into the typed SDK element and splice it in at
+                // the schema-correct position (axis txPr: after spPr, before
+                // crossAx; title pPr: replaces the rich paragraph's pPr). The
+                // fragments carry their own a:/c: namespace declarations, so the
+                // SDK string constructor round-trips them losslessly.
+                case "valax.txpr":
+                {
+                    if (string.IsNullOrWhiteSpace(value)) break;
+                    var valAx = PrimaryValueAxis(chart.GetFirstChild<C.PlotArea>());
+                    if (valAx == null) { unsupported.Add(key); break; }
+                    SetAxisTxPr(valAx, new C.TextProperties(value));
+                    break;
+                }
+                case "catax.txpr":
+                {
+                    if (string.IsNullOrWhiteSpace(value)) break;
+                    var plotArea2 = chart.GetFirstChild<C.PlotArea>();
+                    var catAx = (OpenXmlCompositeElement?)plotArea2?.GetFirstChild<C.CategoryAxis>()
+                        ?? plotArea2?.GetFirstChild<C.DateAxis>();
+                    if (catAx == null) { unsupported.Add(key); break; }
+                    SetAxisTxPr(catAx, new C.TextProperties(value));
+                    break;
+                }
+                case "title.ppr":
+                {
+                    if (string.IsNullOrWhiteSpace(value)) break;
+                    // The title font lives in c:title/c:tx/c:rich/a:p/a:pPr.
+                    // Replace the builder's default pPr with the captured one so
+                    // the source's defRPr colour / typeface / paragraph alignment
+                    // are restored, and sync the rendering run rPr to it (see
+                    // ApplyTitlePPr). An explicit title.size/title.bold (source DID
+                    // carry a run rPr) is applied by the title.* fan-out and must
+                    // win, so it is skipped here.
+                    var ctitle = chart.GetFirstChild<C.Title>();
+                    if (!ApplyTitlePPr(ctitle, value,
+                            skipSize: properties.ContainsKey("title.size") || properties.ContainsKey("titlesize"),
+                            skipBold: properties.ContainsKey("title.bold") || properties.ContainsKey("titlebold")))
+                        unsupported.Add(key);
+                    break;
+                }
+
+                case "axistitle.ppr":
+                {
+                    if (string.IsNullOrWhiteSpace(value)) break;
+                    var vAxisTitle = PrimaryValueAxis(chart.GetFirstChild<C.PlotArea>())
+                        ?.GetFirstChild<C.Title>();
+                    if (!ApplyTitlePPr(vAxisTitle, value, skipSize: false, skipBold: false))
+                        unsupported.Add(key);
+                    break;
+                }
+
+                case "cattitle.ppr":
+                {
+                    if (string.IsNullOrWhiteSpace(value)) break;
+                    var cAxisTitle = chart.GetFirstChild<C.PlotArea>()
+                        ?.GetFirstChild<C.CategoryAxis>()?.GetFirstChild<C.Title>();
+                    if (!ApplyTitlePPr(cAxisTitle, value, skipSize: false, skipBold: false))
                         unsupported.Add(key);
                     break;
                 }
@@ -2725,7 +3229,20 @@ internal static partial class ChartHelper
                     var legendEl = chart.GetFirstChild<C.Legend>();
                     if (legendEl == null) { unsupported.Add(key); break; }
                     legendEl.RemoveAllChildren<C.Overlay>();
-                    legendEl.AppendChild(new C.Overlay { Val = ParseHelpers.IsTruthy(value) });
+                    // CT_Legend order: legendPos, legendEntry*, layout,
+                    // overlay, spPr, txPr, extLst. Insert overlay BEFORE the
+                    // first spPr/txPr/extLst so the validator doesn't report
+                    // "unexpected child element 'c:overlay'".
+                    var newLegendOverlay = new C.Overlay { Val = ParseHelpers.IsTruthy(value) };
+                    OpenXmlElement? legendInsertBefore =
+                        (OpenXmlElement?)legendEl.GetFirstChild<C.ShapeProperties>()
+                        ?? legendEl.GetFirstChild<C.ChartShapeProperties>()
+                        ?? (OpenXmlElement?)legendEl.GetFirstChild<C.TextProperties>()
+                        ?? (OpenXmlElement?)legendEl.GetFirstChild<C.ExtensionList>();
+                    if (legendInsertBefore != null)
+                        legendEl.InsertBefore(newLegendOverlay, legendInsertBefore);
+                    else
+                        legendEl.AppendChild(newLegendOverlay);
                     break;
                 }
 
@@ -2873,14 +3390,11 @@ internal static partial class ChartHelper
                         {
                             dLbl = new C.DataLabel();
                             dLbl.Index = new C.Index { Val = ooxmlIdx };
-                            // Insert dLbl before the show* elements (dLbl comes before showLegendKey per schema)
-                            var insertBefore = dLbls.GetFirstChild<C.ShowLegendKey>() as OpenXmlElement
-                                ?? dLbls.GetFirstChild<C.ShowValue>()
-                                ?? dLbls.FirstChild;
-                            if (insertBefore != null)
-                                dLbls.InsertBefore(dLbl, insertBefore);
-                            else
-                                dLbls.AppendChild(dLbl);
+                            // dLbl leads CT_DLbls, so it goes before numFmt/txPr/
+                            // dLblPos/show* — anchoring on the show flags alone
+                            // landed it after a numFmt or txPr that was already
+                            // present ("unexpected child element dLbl").
+                            InsertDLblsChildInOrder(dLbls, dLbl);
                         }
                         SetManualLayoutProperty(dLbl, dlProp, dlLayoutVal);
                         break;
@@ -2942,11 +3456,18 @@ internal static partial class ChartHelper
                         if (seriesIdx < 1 || seriesIdx > allSer.Count) { unsupported.Add(key); break; }
                         var ser = allSer[seriesIdx - 1];
 
-                        var colonIdx = value.IndexOf(':');
+                        // Split the trailing "Name:v1,v2,..." form on the LAST
+                        // colon: the value list is colon-free (comma-separated
+                        // finite numbers), so the rightmost colon is always the
+                        // name/value separator. A series name that itself
+                        // contains a colon (e.g. "Persons (Data year: 2021)")
+                        // round-trips intact instead of splitting inside the name.
+                        var colonIdx = value.LastIndexOf(':');
                         double[] vals;
                         if (colonIdx >= 0)
                         {
                             var sName = value[..colonIdx].Trim();
+                            OfficeCli.Core.ParseHelpers.ValidateXmlText(sName, "series name");
                             vals = ParseSeriesValues(value[(colonIdx + 1)..], value[..colonIdx].Trim());
                             var serText = ser.GetFirstChild<C.SeriesText>();
                             if (serText != null)
@@ -3096,7 +3617,7 @@ internal static partial class ChartHelper
                 new Drawing.ListStyle(),
                 new Drawing.Paragraph(new Drawing.ParagraphProperties(new Drawing.DefaultRunProperties()))
             );
-            dl.PrependChild(tp);
+            SetDLblsChild(dl, tp);
         }
         var para = tp.GetFirstChild<Drawing.Paragraph>()
             ?? (Drawing.Paragraph)tp.AppendChild(new Drawing.Paragraph());
@@ -3137,6 +3658,43 @@ internal static partial class ChartHelper
                 defRp.AppendChild(new Drawing.EastAsianFont { Typeface = value });
                 break;
         }
+    }
+
+    /// <summary>
+    /// Replace a chart/axis title's paragraph properties (c:title/c:tx/c:rich/a:p/
+    /// a:pPr) with the captured <paramref name="pPrXml"/>, then sync the rendering
+    /// run-level rPr's FontSize/Bold to the new defRPr. BuildChartTitle hard-codes
+    /// the run to 14pt bold; when the source styled the title only on its defRPr,
+    /// that hard-coded run would override the restored defRPr — so the run is
+    /// reconciled to the defRPr (cleared when the defRPr is silent so it governs).
+    /// <paramref name="skipSize"/> / <paramref name="skipBold"/> leave the run's
+    /// size / weight to an explicit title.size / title.bold fan-out. Returns false
+    /// when the title has no rich paragraph to patch.
+    /// </summary>
+    private static bool ApplyTitlePPr(C.Title? titleEl, string pPrXml, bool skipSize, bool skipBold)
+    {
+        var richPara = titleEl?.GetFirstChild<C.ChartText>()
+            ?.GetFirstChild<C.RichText>()
+            ?.GetFirstChild<Drawing.Paragraph>();
+        if (richPara == null) return false;
+
+        var newPPr = new Drawing.ParagraphProperties(pPrXml);
+        var oldPPr = richPara.GetFirstChild<Drawing.ParagraphProperties>();
+        // CT_TextParagraph: pPr is always the first child (before a:r / a:endParaRPr).
+        if (oldPPr != null) oldPPr.InsertAfterSelf(newPPr);
+        else richPara.PrependChild(newPPr);
+        oldPPr?.Remove();
+
+        var newDefRp = newPPr.GetFirstChild<Drawing.DefaultRunProperties>();
+        var runRp = richPara.GetFirstChild<Drawing.Run>()?.RunProperties;
+        if (newDefRp != null && runRp != null)
+        {
+            if (!skipSize)
+                runRp.FontSize = newDefRp.FontSize?.HasValue == true ? newDefRp.FontSize.Value : null;
+            if (!skipBold)
+                runRp.Bold = newDefRp.Bold?.HasValue == true ? newDefRp.Bold.Value : (DocumentFormat.OpenXml.BooleanValue?)null;
+        }
+        return true;
     }
 
     private static C.TextProperties BuildLabelTextProperties(string spec)
@@ -3235,10 +3793,11 @@ internal static partial class ChartHelper
     {
         var parts = spec.Split(':');
         var color = parts[0].Trim();
-        var widthPt = parts.Length > 1 && double.TryParse(parts[1], System.Globalization.CultureInfo.InvariantCulture, out var w) ? w : 0.5;
+        var widthEmu = parts.Length > 1 && TryParseLineWidthEmu(parts[1], out var w)
+            ? w : (int)(0.5 * EmuConverter.EmuPerPoint);
         var dash = parts.Length > 2 ? parts[2].Trim() : null;
 
-        var outline = new Drawing.Outline { Width = (int)(widthPt * EmuConverter.EmuPerPoint) };
+        var outline = new Drawing.Outline { Width = widthEmu };
         var solidFill = new Drawing.SolidFill();
         solidFill.AppendChild(BuildChartColorElement(color));
         outline.AppendChild(solidFill);
@@ -3291,11 +3850,10 @@ internal static partial class ChartHelper
 
     private static bool SetGridlineWidth(OpenXmlCompositeElement gridlines, string value)
     {
-        if (!double.TryParse(value, System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out var widthPt))
+        if (!TryParseLineWidthEmu(value, out var widthEmu))
             return false;
         var outline = GetOrCreateGridlineOutline(gridlines);
-        outline.Width = (int)(widthPt * EmuConverter.EmuPerPoint);
+        outline.Width = widthEmu;
         return true;
     }
 
@@ -3352,10 +3910,9 @@ internal static partial class ChartHelper
             }
             case "width":
             {
-                if (!double.TryParse(value, System.Globalization.NumberStyles.Float,
-                        System.Globalization.CultureInfo.InvariantCulture, out var widthPt))
+                if (!TryParseLineWidthEmu(value, out var widthEmu))
                     return false;
-                outline.Width = (int)(widthPt * EmuConverter.EmuPerPoint);
+                outline.Width = widthEmu;
                 return true;
             }
             case "dash":
@@ -3403,7 +3960,7 @@ internal static partial class ChartHelper
             "longdash" or "lgdash" => Drawing.PresetLineDashValues.LargeDash,
             "longdashdot" or "lgdashdot" => Drawing.PresetLineDashValues.LargeDashDot,
             "longdashdotdot" or "lgdashdotdot" => Drawing.PresetLineDashValues.LargeDashDotDot,
-            _ => Drawing.PresetLineDashValues.Solid
+            _ => throw new ArgumentException($"Unknown lineDash value '{dash}'. Valid: solid, dot/sysDot, dash/sysDash, dashDot/sysDashDot, dashDotDot/sysDashDotDot, longDash/lgDash, longDashDot/lgDashDot, longDashDotDot/lgDashDotDot.")
         };
     }
 
@@ -3480,8 +4037,8 @@ internal static partial class ChartHelper
         series.RemoveAllChildren<C.Marker>();
         var marker = new C.Marker();
         marker.AppendChild(new C.Symbol { Val = style });
-        if (parts.Length > 1 && byte.TryParse(parts[1], out var size))
-            marker.AppendChild(new C.Size { Val = size });
+        if (parts.Length > 1 && !string.IsNullOrWhiteSpace(parts[1]))
+            marker.AppendChild(new C.Size { Val = ParseHelpers.ParseMarkerSize(parts[1], "marker size") });
         else if (existingSize != null)
             marker.AppendChild(existingSize);
         if (parts.Length > 2)
@@ -3504,7 +4061,7 @@ internal static partial class ChartHelper
         // after datalabels= appended after them and produced an invalid
         // CT_LineSer. The helper's marker arm already lists the full
         // schema-after set: [dPt, dLbls, trendline, errBars, cat, val,
-        // xVal, yVal, bubbleSize, smooth, extLst]. Per CLAUDE.md
+        // xVal, yVal, bubbleSize, smooth, extLst]. Per the project conventions
         // "Consistency > Robustness" — the hand-rolled list was the lone
         // outlier; every other series-child writer already routes through
         // InsertSeriesChildInOrder.
@@ -3589,7 +4146,7 @@ internal static partial class ChartHelper
         gradFill.AppendChild(gsLst);
         gradFill.AppendChild(new Drawing.LinearGradientFill
         {
-            Angle = anglePart * 60000, // degrees to 60000ths
+            Angle = ParseHelpers.GradientAngleToOoxmlUnits(anglePart), // degrees to 60000ths, normalized mod 360 (overflow-proof)
             Scaled = scaledFlag
         });
 
@@ -3652,6 +4209,17 @@ internal static partial class ChartHelper
             }
         }
         return result;
+    }
+
+    /// <summary>
+    /// True when an axis is hidden via &lt;c:delete val="1"/&gt;. Chart-level tick
+    /// mark / tick-label-position setters skip these so a combo chart's
+    /// intentionally hidden secondary category axis doesn't reappear on replay.
+    /// </summary>
+    private static bool IsDeletedAxis(OpenXmlCompositeElement axis)
+    {
+        var del = axis.GetFirstChild<C.Delete>();
+        return del != null && (del.Val?.Value ?? false);
     }
 
     internal static void ApplySecondaryAxis(C.PlotArea plotArea, HashSet<int> secondarySeriesIndices)
@@ -4021,45 +4589,78 @@ internal static partial class ChartHelper
         return dataLabels.Count > 0;
     }
 
-    // CT_DLbls fixes a strict child order. The per-flag setters
-    // (datalabels.showvalue / showcatname / …) used RemoveAllChildren<T>() +
-    // AppendChild(T), which drops the element at the END — so toggling showVal
-    // on a dLbls that already carried showCatName/showSerName/showPercent
-    // produced <showCatName/><showSerName/><showPercent/><showVal/>, and the
-    // validator rejected the out-of-order showVal ("unexpected child element
-    // showVal"). Replace those with this helper, which removes the existing
-    // element of the same type and re-inserts it at its canonical position.
+    // CT_DLbls fixes a strict child order (ECMA-376 §21.2.2.49): dLbl*, delete,
+    // numFmt, spPr, txPr, dLblPos, showLegendKey, showVal, showCatName,
+    // showSerName, showPercent, showBubbleSize, separator, showLeaderLines,
+    // leaderLines, extLst.
+    //
+    // A writer that reaches for PrependChild/AppendChild places its child by
+    // CALL order rather than by schema, so the emitted element order depended
+    // on the order in which the caller happened to pass the properties.
+    // `dataLabels=value` + `dataLabels.numFmt=#,##0` + `labelFont.size=9pt`
+    // emitted <c:dLbls><c:txPr/><c:numFmt/>…</c:dLbls> — numFmt must precede
+    // txPr — and officecli's own `validate` then rejected the file `add` had
+    // just reported as successful. The show-flag setters had the same defect
+    // in the other direction: RemoveAllChildren<T>() + AppendChild(T) dropped
+    // the flag at the END, so toggling showVal on a dLbls that already carried
+    // showCatName/showSerName/showPercent produced <showCatName/>…<showVal/>
+    // ("unexpected child element showVal").
+    //
+    // Every writer below now goes through these ranks, so the position of a
+    // dLbls child depends only on its type — never on the order of the calls
+    // that produced it (CLI argument order, `dump` emission order and `batch`
+    // key order all end up identical).
     private static readonly Dictionary<Type, int> DLblsChildOrder = new()
     {
-        [typeof(C.Delete)] = 0,
-        [typeof(C.NumberingFormat)] = 1,
-        [typeof(C.ChartShapeProperties)] = 2,
-        [typeof(C.TextProperties)] = 3,
-        [typeof(C.DataLabelPosition)] = 4,
-        [typeof(C.ShowLegendKey)] = 5,
-        [typeof(C.ShowValue)] = 6,
-        [typeof(C.ShowCategoryName)] = 7,
-        [typeof(C.ShowSeriesName)] = 8,
-        [typeof(C.ShowPercent)] = 9,
-        [typeof(C.ShowBubbleSize)] = 10,
-        [typeof(C.Separator)] = 11,
-        [typeof(C.ShowLeaderLines)] = 12,
-        [typeof(C.LeaderLines)] = 13,
+        [typeof(C.DataLabel)] = 0,
+        [typeof(C.Delete)] = 1,
+        [typeof(C.NumberingFormat)] = 2,
+        [typeof(C.ChartShapeProperties)] = 3,
+        [typeof(C.TextProperties)] = 4,
+        [typeof(C.DataLabelPosition)] = 5,
+        [typeof(C.ShowLegendKey)] = 6,
+        [typeof(C.ShowValue)] = 7,
+        [typeof(C.ShowCategoryName)] = 8,
+        [typeof(C.ShowSeriesName)] = 9,
+        [typeof(C.ShowPercent)] = 10,
+        [typeof(C.ShowBubbleSize)] = 11,
+        [typeof(C.Separator)] = 12,
+        [typeof(C.ShowLeaderLines)] = 13,
+        [typeof(C.LeaderLines)] = 14,
+        [typeof(C.ExtensionList)] = 15,
     };
 
     private static int DLblsOrd(DocumentFormat.OpenXml.OpenXmlElement e)
         => DLblsChildOrder.TryGetValue(e.GetType(), out var o) ? o : 99;
 
-    private static void SetDLblsShowFlag(C.DataLabels dl, DocumentFormat.OpenXml.OpenXmlElement child)
+    /// <summary>
+    /// Insert <paramref name="child"/> at its canonical CT_DLbls position,
+    /// immediately before the first child that must follow it, leaving every
+    /// sibling alone. Use for the children CT_DLbls permits to repeat
+    /// (<c>dLbl</c>, one per data point) — for a single-valued child prefer
+    /// <see cref="SetDLblsChild"/>.
+    /// </summary>
+    internal static void InsertDLblsChildInOrder(C.DataLabels dl, DocumentFormat.OpenXml.OpenXmlElement child)
+    {
+        var rank = DLblsOrd(child);
+        var anchor = dl.ChildElements.FirstOrDefault(c => DLblsOrd(c) > rank);
+        if (anchor != null) dl.InsertBefore(child, anchor);
+        else dl.AppendChild(child);
+    }
+
+    /// <summary>
+    /// Replace any existing child of the same type with <paramref name="child"/>,
+    /// at that type's canonical CT_DLbls position. CT_DLbls allows at most one
+    /// of numFmt, spPr, txPr, dLblPos, each show* flag, separator — route every
+    /// write of those through here instead of PrependChild/AppendChild.
+    /// </summary>
+    internal static void SetDLblsChild(C.DataLabels dl, DocumentFormat.OpenXml.OpenXmlElement child)
     {
         // Drop any existing element of the same type, then insert before the
         // first child whose canonical rank is higher (i.e. must come after).
         foreach (var existing in dl.ChildElements.Where(c => c.GetType() == child.GetType()).ToList())
             existing.Remove();
-        var rank = DLblsOrd(child);
-        var anchor = dl.ChildElements.FirstOrDefault(c => DLblsOrd(c) > rank);
-        if (anchor != null) dl.InsertBefore(child, anchor);
-        else dl.AppendChild(child);
+        InsertDLblsChildInOrder(dl, child);
     }
 
     // Apply a chart-level `labelPos=...` request to a combo chart by writing
@@ -4084,18 +4685,7 @@ internal static partial class ChartHelper
             bool allowed = (isBarLike && barOk) || (isLineLike && lineOk);
             if (!allowed) continue;
 
-            var pos = lc switch
-            {
-                "center" or "ctr" => C.DataLabelPositionValues.Center,
-                "outsideend" or "outend" => C.DataLabelPositionValues.OutsideEnd,
-                "insideend" or "inend" => C.DataLabelPositionValues.InsideEnd,
-                "insidebase" or "inbase" or "base" => C.DataLabelPositionValues.InsideBase,
-                "top" or "t" => C.DataLabelPositionValues.Top,
-                "bottom" or "b" => C.DataLabelPositionValues.Bottom,
-                "left" or "l" => C.DataLabelPositionValues.Left,
-                "right" or "r" => C.DataLabelPositionValues.Right,
-                _ => C.DataLabelPositionValues.OutsideEnd,
-            };
+            var pos = ParseDataLabelPosition(lc);
 
             var dl = grp.GetFirstChild<C.DataLabels>();
             if (dl == null)
@@ -4110,7 +4700,7 @@ internal static partial class ChartHelper
                 InsertChartGroupDLbls(grp, dl);
             }
             dl.RemoveAllChildren<C.DataLabelPosition>();
-            dl.PrependChild(new C.DataLabelPosition { Val = pos });
+            SetDLblsChild(dl, new C.DataLabelPosition { Val = pos });
         }
     }
 }

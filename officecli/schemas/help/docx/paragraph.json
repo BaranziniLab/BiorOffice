@@ -2,7 +2,9 @@
   "$schema": "../_schema.json",
   "format": "docx",
   "element": "paragraph",
-  "elementAliases": ["p"],
+  "elementAliases": [
+    "p"
+  ],
   "operations": {
     "add": true,
     "set": true,
@@ -31,12 +33,20 @@
     "lineRule": {
       "type": "enum",
       "description": "line spacing rule paired with lineSpacing (Word-only: w:spacing@w:lineRule). 'auto' = multiplier (default for 1.5x/150%), 'exact' = exact fixed height (default for Npt), 'atLeast' = minimum height (Npt floor; lines may grow to fit tall content).",
-      "values": ["auto", "exact", "atLeast"],
-      "aliases": ["linerule"],
+      "values": [
+        "auto",
+        "exact",
+        "atLeast"
+      ],
+      "aliases": [
+        "linerule"
+      ],
       "add": true,
       "set": true,
       "get": true,
-      "examples": ["--prop lineSpacing=14pt --prop lineRule=atLeast"],
+      "examples": [
+        "--prop lineSpacing=14pt --prop lineRule=atLeast"
+      ],
       "readback": "auto | exact | atLeast",
       "enforcement": "report"
     },
@@ -111,6 +121,36 @@
       "readback": "unit-qualified, e.g. \"6pt\"",
       "enforcement": "strict"
     },
+    "spaceBeforeAuto": {
+      "type": "boolean",
+      "aliases": [
+        "beforeAutospacing"
+      ],
+      "add": true,
+      "set": true,
+      "get": true,
+      "description": "w:spacing @beforeAutospacing — Word's 'automatic spacing between paragraphs of the same style' toggle for the space BEFORE the paragraph. Surfaced on get only when present.",
+      "examples": [
+        "--prop spaceBeforeAuto=true"
+      ],
+      "readback": "true|false",
+      "enforcement": "report"
+    },
+    "spaceAfterAuto": {
+      "type": "boolean",
+      "aliases": [
+        "afterAutospacing"
+      ],
+      "add": true,
+      "set": true,
+      "get": true,
+      "description": "w:spacing @afterAutospacing — automatic spacing toggle for the space AFTER the paragraph. See spaceBeforeAuto.",
+      "examples": [
+        "--prop spaceAfterAuto=true"
+      ],
+      "readback": "true|false",
+      "enforcement": "report"
+    },
     "listStyle": {
       "type": "enum",
       "values": [
@@ -118,7 +158,7 @@
         "ordered",
         "none"
       ],
-      "description": "high-level list type. 'bullet' (aliases: unordered, ul) creates a bulleted list; 'ordered' (or any other non-bullet value, e.g. 'decimal') creates a numbered list; 'none'/'remove'/'clear' strips list formatting. Preferred over raw numId. Continues a preceding list of the same type automatically unless 'start' is also given.",
+      "description": "high-level list type. 'bullet' (aliases: unordered, ul) creates a bulleted list; 'ordered' (or any other non-bullet value, e.g. 'decimal') creates a numbered list; 'none'/'remove'/'clear' strips list formatting. Preferred over raw numId. Continues the IMMEDIATELY preceding list of the same type automatically; an intervening non-list paragraph (or a list of the other type) starts a fresh list at 1. To continue numbering across such an interruption, pass an explicit 'numId' referencing the earlier list's instance; pass 'start' to force a restart.",
       "aliases": [
         "liststyle"
       ],
@@ -172,7 +212,7 @@
     },
     "start": {
       "type": "int",
-      "description": "starting number for an ordered list (w:start on level 0 of the numbering definition). Only meaningful together with liststyle=ordered or an existing numid. Readback not implemented — w:start lives in the separate numbering part and cross-part traversal is fragile; query the numbering directly if you need it.",
+      "description": "starting number for an ordered list (w:start / w:startOverride on level 0 of the numbering definition). Only meaningful together with liststyle=ordered or an existing numid. NOTE: this applies to the whole numbering instance shared by the paragraph, so setting it on one item of a multi-item list renumbers the entire list (every paragraph that shares the numId), not just that item onward. To restart numbering for a sub-range mid-list, give those paragraphs a fresh numId instead. Readback not implemented — w:start lives in the separate numbering part and cross-part traversal is fragile; query the numbering directly if you need it.",
       "add": true,
       "set": true,
       "get": false,
@@ -963,31 +1003,50 @@
       "readback": "numbering format token",
       "enforcement": "report"
     },
+    "fill": {
+      "type": "color",
+      "description": "paragraph background shading (w:shd @fill). A solid background reads back as this canonical key (matching table cells and runs). Accepts a solid color — hex ('FF0000'), '#'-prefixed hex ('#FF0000'), named color ('red'), or rgb(...) notation. For a true pattern shading (pct*/stripe/cross) or a foreground pattern color, pass the legacy `shd`/`shading` triplet form 'PATTERN;FILL[;COLOR]' instead; those read back via the shading.* detail keys.",
+      "aliases": [
+        "shd",
+        "shading"
+      ],
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop fill=FFFF00",
+        "--prop fill=#FF0000",
+        "--prop fill=red",
+        "--prop shd=\"pct25;FF0000;0000FF\""
+      ],
+      "readback": "#RRGGBB uppercase",
+      "enforcement": "report"
+    },
     "shading.val": {
       "type": "string",
-      "description": "shading pattern value (decomposed from `shd`). Add/Set use `shd`.",
+      "description": "shading pattern value (decomposed from `shd`). Emitted on get only for a true pattern shading (pct*/stripe/cross); a solid background reads back as the canonical `fill` key. Add/Set use `fill`/`shd`/`shading`.",
       "add": false,
       "set": true,
       "get": true,
-      "readback": "shading pattern token",
+      "readback": "shading pattern token (pattern shading only)",
       "enforcement": "report"
     },
     "shading.fill": {
       "type": "string",
-      "description": "shading fill color hex (decomposed from `shd`).",
+      "description": "shading fill color hex (decomposed from `shd`). Emitted on get only for a true pattern shading; a solid background reads back as the canonical `fill` key.",
       "add": false,
       "set": true,
       "get": true,
-      "readback": "#RRGGBB",
+      "readback": "#RRGGBB (pattern shading only)",
       "enforcement": "report"
     },
     "shading.color": {
       "type": "string",
-      "description": "shading foreground color hex.",
+      "description": "shading foreground (pattern) color hex. Pattern shading only.",
       "add": false,
       "set": true,
       "get": true,
-      "readback": "#RRGGBB",
+      "readback": "#RRGGBB (pattern shading only)",
       "enforcement": "report"
     },
     "paraId": {
@@ -1035,56 +1094,74 @@
     "pbdr.top": {
       "type": "string",
       "description": "paragraph border edge descriptor. Emitted only when present.",
-      "add": false,
-      "set": false,
-      "get": false,
+      "add": true,
+      "set": true,
+      "get": true,
       "readback": "n/a (handler does not surface paragraph borders today)",
-      "enforcement": "report"
+      "enforcement": "report",
+      "examples": [
+        "--prop pbdr.top=\"single;4;#FF0000\""
+      ]
     },
     "pbdr.bottom": {
       "type": "string",
       "description": "paragraph border edge descriptor. Emitted only when present.",
-      "add": false,
-      "set": false,
-      "get": false,
+      "add": true,
+      "set": true,
+      "get": true,
       "readback": "n/a (handler does not surface paragraph borders today)",
-      "enforcement": "report"
+      "enforcement": "report",
+      "examples": [
+        "--prop pbdr.bottom=\"single;4;#FF0000\""
+      ]
     },
     "pbdr.left": {
       "type": "string",
       "description": "paragraph border edge descriptor. Emitted only when present.",
-      "add": false,
-      "set": false,
-      "get": false,
+      "add": true,
+      "set": true,
+      "get": true,
       "readback": "n/a (handler does not surface paragraph borders today)",
-      "enforcement": "report"
+      "enforcement": "report",
+      "examples": [
+        "--prop pbdr.left=\"single;4;#FF0000\""
+      ]
     },
     "pbdr.right": {
       "type": "string",
       "description": "paragraph border edge descriptor. Emitted only when present.",
-      "add": false,
-      "set": false,
-      "get": false,
+      "add": true,
+      "set": true,
+      "get": true,
       "readback": "n/a (handler does not surface paragraph borders today)",
-      "enforcement": "report"
+      "enforcement": "report",
+      "examples": [
+        "--prop pbdr.right=\"single;4;#FF0000\""
+      ]
     },
     "pbdr.between": {
       "type": "string",
       "description": "paragraph border edge descriptor. Emitted only when present.",
-      "add": false,
-      "set": false,
-      "get": false,
+      "add": true,
+      "set": true,
+      "get": true,
       "readback": "n/a (handler does not surface paragraph borders today)",
-      "enforcement": "report"
+      "enforcement": "report",
+      "examples": [
+        "--prop pbdr.between=\"single;4;#FF0000\""
+      ]
     },
     "pbdr.bar": {
       "type": "string",
       "description": "paragraph border edge descriptor. Emitted only when present.",
-      "add": false,
-      "set": false,
-      "get": false,
+      "add": true,
+      "set": true,
+      "get": true,
       "readback": "n/a (handler does not surface paragraph borders today)",
-      "enforcement": "report"
+      "enforcement": "report",
+      "examples": [
+        "--prop pbdr.bar=\"single;4;#FF0000\""
+      ]
     },
     "firstLineChars": {
       "type": "number",
@@ -1129,6 +1206,23 @@
       "set": true,
       "get": true,
       "readback": "true|false",
+      "enforcement": "report"
+    },
+    "markRPr.rtl": {
+      "type": "bool",
+      "description": "paragraph-mark run right-to-left flag (w:pPr/w:rPr/w:rtl).",
+      "add": true,
+      "set": true,
+      "get": true,
+      "readback": "true|false",
+      "enforcement": "report"
+    },
+    "markRPr.rStyle": {
+      "type": "string",
+      "description": "paragraph-mark run character style (w:pPr/w:rPr/w:rStyle). Emitted on Get when the style binds the mark only; bare rStyle covers the mark+implicit-run shape.",
+      "add": true,
+      "set": true,
+      "get": true,
       "enforcement": "report"
     },
     "markRPr.underline": {
@@ -1201,6 +1295,38 @@
       "set": true,
       "get": true,
       "readback": "eastAsia / cs / default",
+      "enforcement": "report"
+    },
+    "markRPr.font.asciiTheme": {
+      "type": "string",
+      "description": "paragraph-mark run theme font binding (w:pPr/w:rPr/w:rFonts/@w:asciiTheme), e.g. minorHAnsi.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "enforcement": "report"
+    },
+    "markRPr.font.hAnsiTheme": {
+      "type": "string",
+      "description": "paragraph-mark run theme font binding (w:pPr/w:rPr/w:rFonts/@w:hAnsiTheme), e.g. minorHAnsi.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "enforcement": "report"
+    },
+    "markRPr.font.eaTheme": {
+      "type": "string",
+      "description": "paragraph-mark run theme font binding (w:pPr/w:rPr/w:rFonts/@w:eastAsiaTheme), e.g. minorHAnsi.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "enforcement": "report"
+    },
+    "markRPr.font.csTheme": {
+      "type": "string",
+      "description": "paragraph-mark run theme font binding (w:pPr/w:rPr/w:rFonts/@w:csTheme), e.g. minorHAnsi.",
+      "add": true,
+      "set": true,
+      "get": true,
       "enforcement": "report"
     },
     "markRPr.charSpacing": {
@@ -1300,6 +1426,204 @@
       "set": false,
       "get": true,
       "readback": "integer half-points",
+      "enforcement": "report"
+    },
+    "adjustRightInd": {
+      "type": "boolean",
+      "description": "Adjust the right indent to fit the document grid.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop adjustRightInd=false"
+      ],
+      "enforcement": "report"
+    },
+    "autoSpaceDE": {
+      "type": "boolean",
+      "description": "Auto-add spacing between East-Asian and Latin text.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop autoSpaceDE=false"
+      ],
+      "enforcement": "report"
+    },
+    "autoSpaceDN": {
+      "type": "boolean",
+      "description": "Auto-add spacing between East-Asian text and numbers.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop autoSpaceDN=false"
+      ],
+      "enforcement": "report"
+    },
+    "kinsoku": {
+      "type": "boolean",
+      "description": "Apply East-Asian line-breaking (kinsoku) rules.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop kinsoku=false"
+      ],
+      "enforcement": "report"
+    },
+    "leftChars": {
+      "type": "number",
+      "description": "Left indent in character units (w:leftChars, 1/100 char).",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop leftChars=200"
+      ],
+      "enforcement": "report"
+    },
+    "lineSpacing": {
+      "type": "string",
+      "description": "Line spacing: multiplier (1.5x) or fixed (18pt). Pairs with lineRule.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop lineSpacing=1.5x"
+      ],
+      "enforcement": "report"
+    },
+    "mirrorIndents": {
+      "type": "boolean",
+      "description": "Swap left/right indents on facing (mirrored) pages.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop mirrorIndents=true"
+      ],
+      "enforcement": "report"
+    },
+    "overflowPunct": {
+      "type": "boolean",
+      "description": "Allow punctuation to hang past the right margin.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop overflowPunct=false"
+      ],
+      "enforcement": "report"
+    },
+    "rightChars": {
+      "type": "number",
+      "description": "Right indent in character units (w:rightChars, 1/100 char).",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop rightChars=100"
+      ],
+      "enforcement": "report"
+    },
+    "snapToGrid": {
+      "type": "boolean",
+      "description": "Snap the paragraph lines to the document grid.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop snapToGrid=false"
+      ],
+      "enforcement": "report"
+    },
+    "spaceAfterLines": {
+      "type": "number",
+      "description": "Space after the paragraph in 1/100 of a line.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop spaceAfterLines=100"
+      ],
+      "enforcement": "report"
+    },
+    "spaceBeforeLines": {
+      "type": "number",
+      "description": "Space before the paragraph in 1/100 of a line.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop spaceBeforeLines=100"
+      ],
+      "enforcement": "report"
+    },
+    "suppressAutoHyphens": {
+      "type": "boolean",
+      "description": "Suppress automatic hyphenation for this paragraph.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop suppressAutoHyphens=true"
+      ],
+      "enforcement": "report"
+    },
+    "suppressLineNumbers": {
+      "type": "boolean",
+      "description": "Suppress line numbers for this paragraph.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop suppressLineNumbers=true"
+      ],
+      "enforcement": "report"
+    },
+    "suppressOverlap": {
+      "type": "boolean",
+      "description": "Prevent this framed paragraph from overlapping others.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop suppressOverlap=true"
+      ],
+      "enforcement": "report"
+    },
+    "textAlignment": {
+      "type": "string",
+      "description": "Vertical alignment of text on the line: auto/baseline/top/center/bottom.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop textAlignment=center"
+      ],
+      "enforcement": "report"
+    },
+    "textboxTightWrap": {
+      "type": "string",
+      "description": "Tight-wrap lines in a text box: none/allLines/firstAndLastLine/firstLineOnly/lastLineOnly.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop textboxTightWrap=allLines"
+      ],
+      "enforcement": "report"
+    },
+    "topLinePunct": {
+      "type": "boolean",
+      "description": "Compress punctuation at the start of a line.",
+      "add": true,
+      "set": true,
+      "get": true,
+      "examples": [
+        "--prop topLinePunct=true"
+      ],
       "enforcement": "report"
     }
   }

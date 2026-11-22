@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using DocumentFormat.OpenXml;
@@ -21,15 +21,53 @@ internal static partial class ChartHelper
         var (kind, is3D, stacked, percentStacked) = ParseChartType(chartType);
 
         var chartSpace = new C.ChartSpace();
+        // Always write an explicit <c:date1904> (first CT_ChartSpace child).
+        // When absent, real PowerPoint may fall back to 1904-epoch date
+        // interpretation — date-axis serials render four years off.
+        chartSpace.AppendChild(new C.Date1904
+        {
+            Val = properties.TryGetValue("date1904", out var d1904)
+                  && OfficeCli.Core.ParseHelpers.IsTruthy(d1904)
+        });
         var chart = new C.Chart();
 
-        if (!string.IsNullOrEmpty(title))
+        // BUG-001: `title=none` (case-insensitive) or empty string means "no
+        // title" — do not render the literal text "none". Mirrors the Setter's
+        // `title` handling in ChartHelper.Setter.cs.
+        if (!string.IsNullOrEmpty(title) && !title.Equals("none", StringComparison.OrdinalIgnoreCase))
         {
             // R53 tester-2: forward an explicit title.lang (defaults to en-US
             // inside BuildChartTitle when absent) so dump→replay preserves the
             // source locale on the chart-title run.
             properties.TryGetValue("title.lang", out var titleLangBuild);
+            OfficeCli.Core.ParseHelpers.ValidateXmlText(title, "title");
             chart.AppendChild(BuildChartTitle(title, titleLangBuild));
+        }
+        else if (properties.TryGetValue("autoTitle", out var autoTitleVal)
+                 && OfficeCli.Core.ParseHelpers.IsTruthy(autoTitleVal))
+        {
+            // Empty <c:title/> + autoTitleDeleted=0 → real PowerPoint renders
+            // its localized "Chart Title" placeholder (multi-series source
+            // charts authored with an automatic title). The captured
+            // title.pPr (font size/color) rides in c:title/c:txPr so the
+            // placeholder keeps the authored styling.
+            var autoTitleEl = new C.Title();
+            if (properties.TryGetValue("title.pPr", out var autoTitlePPr)
+                && !string.IsNullOrWhiteSpace(autoTitlePPr))
+            {
+                try
+                {
+                    var autoTitlePara = new Drawing.Paragraph();
+                    autoTitlePara.AppendChild(new Drawing.ParagraphProperties(autoTitlePPr));
+                    var autoTitleTxPr = new C.TextProperties(
+                        new Drawing.BodyProperties(), new Drawing.ListStyle());
+                    autoTitleTxPr.AppendChild(autoTitlePara);
+                    autoTitleEl.AppendChild(autoTitleTxPr);
+                }
+                catch { /* malformed captured pPr — placeholder stays unstyled */ }
+            }
+            chart.AppendChild(autoTitleEl);
+            chart.AppendChild(new C.AutoTitleDeleted { Val = false });
         }
 
         var originalCategories = categories;
@@ -86,6 +124,9 @@ internal static partial class ChartHelper
         bool needsSerAxis = false;
 
         var colors = ParseSeriesColors(properties);
+        // BUG-DUMP-R36-3: series whose dump carried per-point dPt styling but no
+        // series-level fill — suppress the default accent1 spPr for them.
+        var noFillSeries = SeriesWithNoCapturedFill(properties);
         // CONSISTENCY(chart-series-color): for single-series chart kinds
         // (pie/doughnut/stock), the merged `colors[]` is consumed as per-point
         // dPt overrides. A user typing `series1.color=#FF0000` expects the
@@ -130,11 +171,11 @@ internal static partial class ChartHelper
             }
             case "bar":
                 chartElement = BuildBarChart(C.BarDirectionValues.Bar, stacked, percentStacked,
-                    categories, seriesData, catAxisId, valAxisId, colors);
+                    categories, seriesData, catAxisId, valAxisId, colors, noFillSeries);
                 break;
             case "column":
                 chartElement = BuildBarChart(C.BarDirectionValues.Column, stacked, percentStacked,
-                    categories, seriesData, catAxisId, valAxisId, colors);
+                    categories, seriesData, catAxisId, valAxisId, colors, noFillSeries);
                 break;
             case "line" when is3D:
             {
@@ -147,7 +188,7 @@ internal static partial class ChartHelper
                 );
                 for (int i = 0; i < seriesData.Count; i++)
                 {
-                    var color = colors != null && i < colors.Length ? colors[i] : DefaultSeriesColors[i % DefaultSeriesColors.Length];
+                    var color = ResolveSeriesColor(colors, i, noFillSeries);
                     line3d.AppendChild(BuildLineSeries((uint)i, seriesData[i].name,
                         categories, seriesData[i].values, color));
                 }
@@ -160,7 +201,7 @@ internal static partial class ChartHelper
             }
             case "line":
                 chartElement = BuildLineChart(stacked, percentStacked,
-                    categories, seriesData, catAxisId, valAxisId, colors);
+                    categories, seriesData, catAxisId, valAxisId, colors, noFillSeries);
                 break;
             case "area" when is3D:
             {
@@ -173,7 +214,7 @@ internal static partial class ChartHelper
                 );
                 for (int i = 0; i < seriesData.Count; i++)
                 {
-                    var color = colors != null && i < colors.Length ? colors[i] : DefaultSeriesColors[i % DefaultSeriesColors.Length];
+                    var color = ResolveSeriesColor(colors, i, noFillSeries);
                     area3d.AppendChild(BuildAreaSeries((uint)i, seriesData[i].name,
                         categories, seriesData[i].values, color));
                 }
@@ -186,7 +227,7 @@ internal static partial class ChartHelper
             }
             case "area":
                 chartElement = BuildAreaChart(stacked, percentStacked,
-                    categories, seriesData, catAxisId, valAxisId, colors);
+                    categories, seriesData, catAxisId, valAxisId, colors, noFillSeries);
                 break;
             case "pie" when is3D:
             {
@@ -233,7 +274,7 @@ internal static partial class ChartHelper
                 chartElement = BuildScatterChart(categories, seriesData, catAxisId, valAxisId, scatterStyle, colors);
                 break;
             case "bubble":
-                chartElement = BuildBubbleChart(categories, seriesData, catAxisId, valAxisId, colors);
+                chartElement = BuildBubbleChart(categories, seriesData, catAxisId, valAxisId, colors, properties);
                 break;
             case "radar":
             {
@@ -274,6 +315,18 @@ internal static partial class ChartHelper
                 var totColor = properties.GetValueOrDefault("totalColor");
                 var wfChartSpace = BuildWaterfallChart(title, wfCategories, wfValues,
                     incColor, decColor, totColor, properties);
+                // BuildWaterfallChart builds its own chart with a default
+                // legend and never consumed the `legend` prop, so legend= was
+                // reported unsupported on a waterfall Add (every other type
+                // accepts it). Drop the default legend and re-apply from the
+                // prop (position, or none) — remove-first avoids a duplicate
+                // <c:legend> that would make Excel refuse the file.
+                var wfChart = wfChartSpace.GetFirstChild<C.Chart>();
+                if (wfChart != null)
+                {
+                    wfChart.RemoveAllChildren<C.Legend>();
+                    ApplyLegendFromProps(wfChart, properties);
+                }
                 return wfChartSpace;
             }
             case "combo":
@@ -287,11 +340,17 @@ internal static partial class ChartHelper
                 string[]? comboTypes = null;
                 if (properties.TryGetValue("comboTypes", out var ctList))
                     comboTypes = ctList.Split(',').Select(t => t.Trim().ToLowerInvariant()).ToArray();
+                // Probe combosplit unconditionally: it is a legitimately
+                // accepted prop (dump emits it alongside comboTypes), and the
+                // TrackingPropertyDictionary reports any never-read key as
+                // unsupported_property — reading it only inside the fallback
+                // branch produced a false warning on every combo-chart replay.
+                var hasComboSplit = properties.TryGetValue("combosplit", out var splitStr);
                 if (comboTypes == null || comboTypes.Length == 0)
                 {
                     int splitAt = 1;
-                    if (properties.TryGetValue("combosplit", out var splitStr))
-                        splitAt = ParseHelpers.SafeParseInt(splitStr, "combosplit");
+                    if (hasComboSplit)
+                        splitAt = ParseHelpers.SafeParseInt(splitStr!, "combosplit");
                     splitAt = Math.Min(splitAt, seriesData.Count);
                     comboTypes = new string[seriesData.Count];
                     for (int i = 0; i < seriesData.Count; i++)
@@ -313,7 +372,7 @@ internal static partial class ChartHelper
                         gj++;
                     BuildComboGroup(t, plotArea, seriesData, categories,
                         startIdx: gi, endIdxExclusive: gj,
-                        catAxisId, valAxisId, colors);
+                        catAxisId, valAxisId, colors, noFillSeries);
                     gi = gj;
                 }
                 chartElement = null;
@@ -346,37 +405,60 @@ internal static partial class ChartHelper
 
         chart.AppendChild(plotArea);
 
-        var showLegend = properties.GetValueOrDefault("legend", "true");
-        // CONSISTENCY(legend-hide-alias / R34-1): accept hide=true / hidden=true
-        // as aliases for legend=none so users with a "hide it" mental model
-        // don't reach for legend=hidden (which is now rejected).
-        if ((properties.TryGetValue("hide", out var hideVal) && ParseHelpers.IsTruthy(hideVal)) ||
-            (properties.TryGetValue("hidden", out var hiddenVal) && ParseHelpers.IsTruthy(hiddenVal)))
-        {
-            showLegend = "none";
-        }
-        // Bare "true" keeps the documented default of bottom.
-        if (showLegend.Equals("true", StringComparison.OrdinalIgnoreCase))
-            showLegend = "bottom";
-        if (!showLegend.Equals("false", StringComparison.OrdinalIgnoreCase) &&
-            !showLegend.Equals("none", StringComparison.OrdinalIgnoreCase))
-        {
-            // CONSISTENCY(strict-enums / R34-1): shared helper rejects
-            // unknown positions with the documented valid set.
-            var legendPos = ParseLegendPosition(showLegend);
-            chart.AppendChild(new C.Legend(
-                new C.LegendPosition { Val = legendPos },
-                new C.Overlay { Val = false }
-            ));
-        }
+        ApplyLegendFromProps(chart, properties);
 
         chart.AppendChild(new C.PlotVisibleOnly { Val = true });
         chart.AppendChild(new C.DisplayBlanksAs { Val = C.DisplayBlanksAsValues.Gap });
 
+        // Chart style number — <c:style> precedes <c:chart> in CT_ChartSpace.
+        // Drives gridline tint / effect defaults in real PowerPoint; without
+        // it a round-tripped chart falls back to the app default style.
+        if (properties.TryGetValue("chartStyle", out var chartStyleStr)
+            && byte.TryParse(chartStyleStr, out var chartStyleVal)
+            && chartStyleVal >= 1 && chartStyleVal <= 48)
+        {
+            chartSpace.AppendChild(new C.Style { Val = chartStyleVal });
+        }
+
         chartSpace.AppendChild(chart);
 
+        // chartSpace-level default text properties (captured verbatim by the
+        // Reader as chartTxPrRaw) — <c:txPr> follows <c:chart> (and c:spPr)
+        // in CT_ChartSpace. Sets the base font for every chart element.
+        if (properties.TryGetValue("chartTxPrRaw", out var chartTxPrRaw)
+            && !string.IsNullOrWhiteSpace(chartTxPrRaw))
+        {
+            try { chartSpace.AppendChild(new C.TextProperties(chartTxPrRaw)); }
+            catch { /* malformed captured XML — keep the chart without it */ }
+        }
+
         // Apply cell references for dotted syntax (series1.values=Sheet1!B2:B13)
+        ApplySeriesLiteralXValues(plotArea, properties);
         ApplySeriesReferences(plotArea, properties);
+
+        // Restore source c:idx / c:order (series{N}.seriesIdx / .seriesOrder).
+        // PowerPoint keys the theme accent cycle and stack order off these —
+        // a combo dump reorders series by chart-group, so the positional idx
+        // the builders assign recolors every series.
+        {
+            var allSerForIdx = plotArea.Descendants<OpenXmlCompositeElement>()
+                .Where(e => e.LocalName == "ser").ToList();
+            for (int i = 0; i < allSerForIdx.Count; i++)
+            {
+                if (properties.TryGetValue($"series{i + 1}.seriesIdx", out var sIdxStr)
+                    && uint.TryParse(sIdxStr, out var sIdxVal))
+                {
+                    var idxEl = allSerForIdx[i].Elements<C.Index>().FirstOrDefault();
+                    if (idxEl != null) idxEl.Val = sIdxVal;
+                }
+                if (properties.TryGetValue($"series{i + 1}.seriesOrder", out var sOrdStr)
+                    && uint.TryParse(sOrdStr, out var sOrdVal))
+                {
+                    var ordEl = allSerForIdx[i].Elements<C.Order>().FirstOrDefault();
+                    if (ordEl != null) ordEl.Val = sOrdVal;
+                }
+            }
+        }
 
         // Defensive invariant (R26): a built chart must never declare an axis
         // that no chart group references. Orphaned axes (e.g. a secondary
@@ -391,6 +473,46 @@ internal static partial class ChartHelper
     /// Replace literal Values/CategoryAxisData with NumberReference/StringReference
     /// when dotted syntax cell references are used.
     /// </summary>
+    /// <summary>
+    /// Scatter / bubble: a series' own literal <c>series{N}.categories=2.7,5.9</c>
+    /// becomes that series' X values (<c>c:xVal</c>). It used to be read and
+    /// dropped (only the cell-range form was honoured), so every series took the
+    /// chart-level categories — or 1, 2, … — as X and a scatter with one series
+    /// per group of points could not be built through props (#501). The range
+    /// form is still handled by <see cref="ApplySeriesReferences"/>.
+    /// </summary>
+    private static void ApplySeriesLiteralXValues(C.PlotArea plotArea, Dictionary<string, string> properties)
+    {
+        var allSer = plotArea.Descendants<OpenXmlCompositeElement>()
+            .Where(e => e.LocalName == "ser").ToList();
+        for (int i = 1; i <= allSer.Count; i++)
+        {
+            if (!properties.TryGetValue($"series{i}.categories", out var cats)
+                || string.IsNullOrWhiteSpace(cats) || IsRangeReference(cats)) continue;
+            if (allSer[i - 1] is not (C.ScatterChartSeries or C.BubbleChartSeries)) continue;
+            var xs = ParseSeriesValues(cats, $"series{i}.categories");
+            var lit = new C.NumberLiteral(new C.FormatCode("General"),
+                new C.PointCount { Val = (uint)xs.Length });
+            for (int k = 0; k < xs.Length; k++)
+                lit.AppendChild(new C.NumericPoint(new C.NumericValue(
+                    xs[k].ToString("R", System.Globalization.CultureInfo.InvariantCulture))) { Index = (uint)k });
+            var xVal = allSer[i - 1].GetFirstChild<C.XValues>();
+            if (xVal != null)
+            {
+                xVal.RemoveAllChildren();
+                xVal.AppendChild(lit);
+            }
+            else
+            {
+                // CT_ScatterSer / CT_BubbleSer: xVal precedes yVal.
+                var yVal = allSer[i - 1].GetFirstChild<C.YValues>();
+                var newX = new C.XValues(lit);
+                if (yVal != null) yVal.InsertBeforeSelf(newX);
+                else allSer[i - 1].AppendChild(newX);
+            }
+        }
+    }
+
     private static void ApplySeriesReferences(C.PlotArea plotArea, Dictionary<string, string> properties)
     {
         var extSeries = ParseSeriesDataExtended(properties);
@@ -475,6 +597,15 @@ internal static partial class ChartHelper
                 {
                     var numCache = BuildNumberingCacheFromLiteral(
                         valEl.GetFirstChild<C.NumberLiteral>(), blanks);
+                    // Source cache formatCode (series{N}.valuesNumFmt, e.g.
+                    // #,##0) — sourceLinked data labels render this format.
+                    if (numCache != null
+                        && properties.TryGetValue($"series{i + 1}.valuesNumFmt", out var vnf)
+                        && !string.IsNullOrWhiteSpace(vnf))
+                    {
+                        var fcEl = numCache.GetFirstChild<C.FormatCode>();
+                        if (fcEl != null) fcEl.Text = vnf;
+                    }
                     valEl.RemoveAllChildren();
                     var numRef = new C.NumberReference(new C.Formula(info.ValuesRef));
                     if (numCache != null)
@@ -515,12 +646,47 @@ internal static partial class ChartHelper
                     var catEl = ser.GetFirstChild<C.CategoryAxisData>();
                     if (catEl != null)
                     {
-                        var strCache = BuildStringCacheFromLiteral(catEl.GetFirstChild<C.StringLiteral>());
-                        catEl.RemoveAllChildren();
-                        var strRef = new C.StringReference(new C.Formula(catRef));
-                        if (strCache != null)
-                            strRef.AppendChild(strCache);
-                        catEl.AppendChild(strRef);
+                        // A date axis needs NUMERIC categories: rewriting to a
+                        // strRef/strCache degrades the dateAx to a text axis in
+                        // real PowerPoint (raw serials, no date scaling, no
+                        // min/max windowing). When catAxisType=date and every
+                        // literal label parses as a number, build numRef +
+                        // numCache instead.
+                        var catStrLit = catEl.GetFirstChild<C.StringLiteral>();
+                        bool dateCats = properties.TryGetValue("catAxisType", out var catTypeStr)
+                            && string.Equals(catTypeStr?.Trim(), "date", StringComparison.OrdinalIgnoreCase);
+                        if (dateCats && catStrLit != null
+                            && catStrLit.Elements<C.StringPoint>().Any()
+                            && catStrLit.Elements<C.StringPoint>().All(p =>
+                                double.TryParse(p.GetFirstChild<C.NumericValue>()?.Text,
+                                    System.Globalization.NumberStyles.Float,
+                                    System.Globalization.CultureInfo.InvariantCulture, out _)))
+                        {
+                            var catNumCache = new C.NumberingCache();
+                            catNumCache.AppendChild(new C.FormatCode("General"));
+                            var catPtCount = catStrLit.GetFirstChild<C.PointCount>();
+                            if (catPtCount != null)
+                                catNumCache.AppendChild(new C.PointCount { Val = catPtCount.Val });
+                            foreach (var sp in catStrLit.Elements<C.StringPoint>())
+                            {
+                                var np = new C.NumericPoint { Index = sp.Index };
+                                np.AppendChild(new C.NumericValue(sp.GetFirstChild<C.NumericValue>()?.Text ?? ""));
+                                catNumCache.AppendChild(np);
+                            }
+                            catEl.RemoveAllChildren();
+                            var catNumRef = new C.NumberReference(new C.Formula(catRef));
+                            catNumRef.AppendChild(catNumCache);
+                            catEl.AppendChild(catNumRef);
+                        }
+                        else
+                        {
+                            var strCache = BuildStringCacheFromLiteral(catStrLit);
+                            catEl.RemoveAllChildren();
+                            var strRef = new C.StringReference(new C.Formula(catRef));
+                            if (strCache != null)
+                                strRef.AppendChild(strCache);
+                            catEl.AppendChild(strRef);
+                        }
                     }
                     else
                     {
@@ -586,6 +752,7 @@ internal static partial class ChartHelper
         "combotypes", "combo.types",
         "preset", "style.preset", "theme",
         "view3d", "camera", "perspective",
+        "floorraw", "sidewallraw", "backwallraw",
         "holesize", "firstsliceangle", "sliceangle",
         "axisvisible", "axis.visible", "axis.delete",
         "cataxisvisible", "valaxisvisible",
@@ -598,6 +765,20 @@ internal static partial class ChartHelper
         "plotarea.border", "plotborder", "chartarea.border", "chartborder",
         "gapwidth", "gap", "overlap",
         "axisline", "axis.line", "cataxisline", "valaxisline",
+        // BUG-DUMP-R34-1: verbatim axis-line / plot-area spPr fragments,
+        // injected post-build by SetChartProperties at the schema-correct
+        // position inside CT_ValAx / CT_CatAx / CT_PlotArea. (plotarea.sppr
+        // also matches the "plotarea." deferred prefix; listed for symmetry.)
+        "valax.sppr", "catax.sppr", "plotarea.sppr", "chartarea.sppr",
+        // verbatim gridline outline spPr (tx1+lumMod tint, cap/cmpd/join) that
+        // the granular gridlineColor/Width/Dash keys cannot represent.
+        "gridline.sppr", "minorgridline.sppr",
+        // BUG-DUMP-R35-1: verbatim per-axis text properties + title paragraph
+        // properties, injected post-build at the schema-correct position inside
+        // CT_CatAx / CT_ValAx (txPr after spPr, before crossAx) and the title's
+        // c:tx/c:rich paragraph (a:pPr). (title.ppr also matches the "title."
+        // deferred prefix; listed for symmetry.)
+        "valax.txpr", "catax.txpr", "title.ppr",
         // R24 — dotted subkeys mirroring Reader emit.
         "valaxisline.color", "valaxisline.width", "valaxisline.dash",
         "cataxisline.color", "cataxisline.width", "cataxisline.dash",
@@ -665,14 +846,54 @@ internal static partial class ChartHelper
     private static readonly string[] DeferredPrefixes =
     [
         "title.", "plotarea.", "legend.", "datalabel",
+        // legendEntry{N}.delete hides a specific legend entry; the Setter's
+        // TryParseLegendEntryKey applies it post-build, so it must defer (the
+        // "legend." prefix above does not match "legendentry...").
+        "legendentry",
         "datatable.", "displayunitslabel.", "trendlinelabel.",
         "labelfont.",
+        // axisTitle.pPr / catTitle.pPr — restore the source axis-title paragraph
+        // styling post-build (the axis title element must exist first).
+        "axistitle.", "cattitle.",
     ];
 
     /// <summary>
     /// Check if a property key should be deferred from BuildChartSpace to SetChartProperties.
     /// Matches exact keys in <see cref="DeferredAddKeys"/> plus dynamic prefix patterns.
     /// </summary>
+    /// <summary>
+    /// Apply the `legend` prop (position, or none via legend=none/false or
+    /// hide/hidden) to a chart, inserting the &lt;c:legend&gt; at the correct
+    /// CT_Chart position (after plotArea, before plotVisibleOnly/dispBlanksAs).
+    /// Shared by the generic build path and the waterfall path (which builds
+    /// its own chart and otherwise never consumed `legend`, so legend= was
+    /// reported unsupported on waterfall Add).
+    /// </summary>
+    internal static void ApplyLegendFromProps(C.Chart chart, Dictionary<string, string> properties)
+    {
+        var showLegend = properties.GetValueOrDefault("legend", "true");
+        // CONSISTENCY(legend-hide-alias / R34-1): hide/hidden == legend=none.
+        if ((properties.TryGetValue("hide", out var hideVal) && ParseHelpers.IsTruthy(hideVal)) ||
+            (properties.TryGetValue("hidden", out var hiddenVal) && ParseHelpers.IsTruthy(hiddenVal)))
+            showLegend = "none";
+        if (showLegend.Equals("true", StringComparison.OrdinalIgnoreCase))
+            showLegend = "bottom";
+        if (showLegend.Equals("false", StringComparison.OrdinalIgnoreCase)
+            || showLegend.Equals("none", StringComparison.OrdinalIgnoreCase))
+            return;
+        var legendPos = ParseLegendPosition(showLegend);
+        var legend = new C.Legend(
+            new C.LegendPosition { Val = legendPos },
+            new C.Overlay { Val = false });
+        // Schema order: legend precedes plotVisibleOnly/dispBlanksAs. On the
+        // generic path those don't exist yet (append == correct); on a
+        // pre-built chart (waterfall) insert before them.
+        var anchor = (OpenXmlElement?)chart.GetFirstChild<C.PlotVisibleOnly>()
+            ?? chart.GetFirstChild<C.DisplayBlanksAs>();
+        if (anchor != null) chart.InsertBefore(legend, anchor);
+        else chart.AppendChild(legend);
+    }
+
     internal static bool IsDeferredKey(string key)
     {
         if (DeferredAddKeys.Contains(key)) return true;
@@ -705,6 +926,10 @@ internal static partial class ChartHelper
     private static readonly HashSet<string> DeferredSeriesSubkeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "gradient", "gradientfill",
+        // BUG-DUMP-R33-1: verbatim styling fragments captured by the Reader
+        // (series <c:spPr>, the per-data-point <c:dPt> list, and the rich
+        // <c:dLbls>) are injected post-build by HandleSeriesDottedProperty.
+        "sppr", "dpt", "dlbls",
         "smooth", "trendline", "marker", "markersize", "markercolor",
         "invertifneg", "invertifnegative",
         "errbars", "errorbars",
@@ -736,33 +961,53 @@ internal static partial class ChartHelper
         string[]? categories,
         int startIdx, int endIdxExclusive,
         uint catAxisId, uint valAxisId,
-        string[]? colors)
+        string[]? colors,
+        HashSet<int>? noFillSeries = null)
     {
+        // Grouping-qualified tokens (columnstacked / areapercentstacked …)
+        // from the Reader's comboTypes emit — parse the suffix so a stacked
+        // combo group doesn't rebuild as clustered/standard.
+        string grpSuffix = "";
+        if (typeLabel.EndsWith("percentstacked", StringComparison.Ordinal))
+        { grpSuffix = "percentstacked"; typeLabel = typeLabel[..^14]; }
+        else if (typeLabel.EndsWith("stacked", StringComparison.Ordinal))
+        { grpSuffix = "stacked"; typeLabel = typeLabel[..^7]; }
+        var barGrp = grpSuffix switch
+        {
+            "percentstacked" => C.BarGroupingValues.PercentStacked,
+            "stacked" => C.BarGroupingValues.Stacked,
+            _ => C.BarGroupingValues.Clustered,
+        };
+        var stdGrp = grpSuffix switch
+        {
+            "percentstacked" => C.GroupingValues.PercentStacked,
+            "stacked" => C.GroupingValues.Stacked,
+            _ => C.GroupingValues.Standard,
+        };
         OpenXmlCompositeElement container = typeLabel switch
         {
             "bar" => new C.BarChart(
                 new C.BarDirection { Val = C.BarDirectionValues.Bar },
-                new C.BarGrouping { Val = C.BarGroupingValues.Clustered },
+                new C.BarGrouping { Val = barGrp },
                 new C.VaryColors { Val = false }),
             "column" => new C.BarChart(
                 new C.BarDirection { Val = C.BarDirectionValues.Column },
-                new C.BarGrouping { Val = C.BarGroupingValues.Clustered },
+                new C.BarGrouping { Val = barGrp },
                 new C.VaryColors { Val = false }),
             "area" => new C.AreaChart(
-                new C.Grouping { Val = C.GroupingValues.Standard },
+                new C.Grouping { Val = stdGrp },
                 new C.VaryColors { Val = false }),
             "line" => new C.LineChart(
-                new C.Grouping { Val = C.GroupingValues.Standard },
+                new C.Grouping { Val = stdGrp },
                 new C.VaryColors { Val = false }),
             _ => new C.LineChart(
-                new C.Grouping { Val = C.GroupingValues.Standard },
+                new C.Grouping { Val = stdGrp },
                 new C.VaryColors { Val = false }),
         };
 
         for (int i = startIdx; i < endIdxExclusive; i++)
         {
-            var clr = colors != null && i < colors.Length ? colors[i]
-                : DefaultSeriesColors[i % DefaultSeriesColors.Length];
+            var clr = ResolveSeriesColor(colors, i, noFillSeries);
             OpenXmlCompositeElement ser = typeLabel switch
             {
                 "bar" or "column" => BuildBarSeries((uint)i, seriesData[i].name,
@@ -786,7 +1031,8 @@ internal static partial class ChartHelper
     internal static C.BarChart BuildBarChart(
         C.BarDirectionValues direction, bool stacked, bool percentStacked,
         string[]? categories, List<(string name, double[] values)> seriesData,
-        uint catAxisId, uint valAxisId, string[]? colors = null)
+        uint catAxisId, uint valAxisId, string[]? colors = null,
+        HashSet<int>? noFillSeries = null)
     {
         var grouping = percentStacked ? C.BarGroupingValues.PercentStacked
             : stacked ? C.BarGroupingValues.Stacked
@@ -800,7 +1046,7 @@ internal static partial class ChartHelper
 
         for (int i = 0; i < seriesData.Count; i++)
         {
-            var color = colors != null && i < colors.Length ? colors[i] : DefaultSeriesColors[i % DefaultSeriesColors.Length];
+            var color = ResolveSeriesColor(colors, i, noFillSeries);
             barChart.AppendChild(BuildBarSeries((uint)i, seriesData[i].name,
                 categories, seriesData[i].values, color));
         }
@@ -816,7 +1062,8 @@ internal static partial class ChartHelper
     internal static C.LineChart BuildLineChart(
         bool stacked, bool percentStacked,
         string[]? categories, List<(string name, double[] values)> seriesData,
-        uint catAxisId, uint valAxisId, string[]? colors = null)
+        uint catAxisId, uint valAxisId, string[]? colors = null,
+        HashSet<int>? noFillSeries = null)
     {
         var grouping = percentStacked ? C.GroupingValues.PercentStacked
             : stacked ? C.GroupingValues.Stacked
@@ -829,7 +1076,7 @@ internal static partial class ChartHelper
 
         for (int i = 0; i < seriesData.Count; i++)
         {
-            var color = colors != null && i < colors.Length ? colors[i] : DefaultSeriesColors[i % DefaultSeriesColors.Length];
+            var color = ResolveSeriesColor(colors, i, noFillSeries);
             lineChart.AppendChild(BuildLineSeries((uint)i, seriesData[i].name,
                 categories, seriesData[i].values, color));
         }
@@ -845,7 +1092,8 @@ internal static partial class ChartHelper
     internal static C.AreaChart BuildAreaChart(
         bool stacked, bool percentStacked,
         string[]? categories, List<(string name, double[] values)> seriesData,
-        uint catAxisId, uint valAxisId, string[]? colors = null)
+        uint catAxisId, uint valAxisId, string[]? colors = null,
+        HashSet<int>? noFillSeries = null)
     {
         var grouping = percentStacked ? C.GroupingValues.PercentStacked
             : stacked ? C.GroupingValues.Stacked
@@ -858,7 +1106,7 @@ internal static partial class ChartHelper
 
         for (int i = 0; i < seriesData.Count; i++)
         {
-            var color = colors != null && i < colors.Length ? colors[i] : DefaultSeriesColors[i % DefaultSeriesColors.Length];
+            var color = ResolveSeriesColor(colors, i, noFillSeries);
             areaChart.AppendChild(BuildAreaSeries((uint)i, seriesData[i].name,
                 categories, seriesData[i].values, color));
         }
@@ -918,11 +1166,16 @@ internal static partial class ChartHelper
         string[]? colors = null)
     {
         var chart = new C.DoughnutChart(new C.VaryColors { Val = true });
-        if (seriesData.Count > 0)
+        // Unlike pie, a doughnut legitimately supports multiple series —
+        // PowerPoint renders one concentric ring per series. Emit one
+        // <c:ser> per series (was previously hardcoded to seriesData[0],
+        // silently dropping inner rings). Per-data-point colors apply to
+        // each series' slices (PowerPoint colors every ring by category).
+        for (int s = 0; s < seriesData.Count; s++)
         {
-            var series = BuildPieSeries(0, seriesData[0].name,
-                categories, seriesData[0].values);
-            ApplyDataPointColors(series, seriesData[0].values.Length, colors);
+            var series = BuildPieSeries((uint)s, seriesData[s].name,
+                categories, seriesData[s].values);
+            ApplyDataPointColors(series, seriesData[s].values.Length, colors);
             chart.AppendChild(series);
         }
         chart.AppendChild(new C.HoleSize { Val = 50 });
@@ -1000,9 +1253,16 @@ internal static partial class ChartHelper
 
     internal static C.BubbleChart BuildBubbleChart(
         string[]? categories, List<(string name, double[] values)> seriesData,
-        uint catAxisId, uint valAxisId, string[]? colors = null)
+        uint catAxisId, uint valAxisId, string[]? colors = null,
+        Dictionary<string, string>? properties = null)
     {
         var bubbleChart = new C.BubbleChart(new C.VaryColors { Val = false });
+
+        // R16-7: per-series literal bubble sizes (series{N}.bubbleSize=...). The
+        // default path below seeds size = y-values; consume the user-supplied
+        // literal sizes here so they're written verbatim, mirroring how the
+        // ref form (series{N}.bubbleSizeRef) is applied in PostProcessSeriesRefs.
+        var extSeries = properties != null ? ParseSeriesDataExtended(properties) : null;
 
         double[]? xValues = null;
         if (categories != null)
@@ -1065,7 +1325,7 @@ internal static partial class ChartHelper
             var series = new C.BubbleChartSeries(
                 new C.Index { Val = (uint)i },
                 new C.Order { Val = (uint)i },
-                new C.SeriesText(new C.NumericValue(name))
+                BuildSeriesText(name)
             );
             ApplySeriesColor(series, color);
 
@@ -1082,10 +1342,14 @@ internal static partial class ChartHelper
                 yLit.AppendChild(new C.NumericPoint(new C.NumericValue(values[j].ToString("G"))) { Index = (uint)j });
             series.AppendChild(new C.YValues(yLit));
 
-            // Bubble sizes — use the values as sizes by default, or a third series if provided
-            var sizeLit = new C.NumberLiteral(new C.PointCount { Val = (uint)values.Length });
-            for (int j = 0; j < values.Length; j++)
-                sizeLit.AppendChild(new C.NumericPoint(new C.NumericValue(values[j].ToString("G"))) { Index = (uint)j });
+            // Bubble sizes — user-supplied literal sizes (R16-7) when present,
+            // otherwise default to the y-values.
+            var sizes = (extSeries != null && i < extSeries.Count && extSeries[i].BubbleSizeValues != null)
+                ? extSeries[i].BubbleSizeValues!
+                : values;
+            var sizeLit = new C.NumberLiteral(new C.PointCount { Val = (uint)sizes.Length });
+            for (int j = 0; j < sizes.Length; j++)
+                sizeLit.AppendChild(new C.NumericPoint(new C.NumericValue(sizes[j].ToString("G"))) { Index = (uint)j });
             series.AppendChild(new C.BubbleSize(sizeLit));
 
             bubbleChart.AppendChild(series);
@@ -1121,7 +1385,7 @@ internal static partial class ChartHelper
             var series = new C.RadarChartSeries(
                 new C.Index { Val = (uint)i },
                 new C.Order { Val = (uint)i },
-                new C.SeriesText(new C.NumericValue(seriesData[i].name))
+                BuildSeriesText(seriesData[i].name)
             );
             ApplySeriesColor(series, color);
             if (categories != null) series.AppendChild(BuildCategoryData(categories));
@@ -1157,7 +1421,7 @@ internal static partial class ChartHelper
             var series = new C.LineChartSeries(
                 new C.Index { Val = (uint)i },
                 new C.Order { Val = (uint)i },
-                new C.SeriesText(new C.NumericValue(seriesData[i].name))
+                BuildSeriesText(seriesData[i].name)
             );
 
             // Hide individual series lines — stock chart visuals come from
@@ -1209,6 +1473,21 @@ internal static partial class ChartHelper
     internal static readonly string[] DefaultSeriesColors =
         OfficeDefaultThemeColors.DefaultChartSeriesPalette;
 
+    // BUG-DUMP-R36-3: resolve the fill color for series i. An explicit color
+    // (positional `colors=` or `series{N}.color`) wins. Otherwise the default
+    // accent palette is used — EXCEPT for series the dump flagged as carrying
+    // per-point dPt styling with no series-level fill, which return null so
+    // BuildBarSeries/BuildLineSeries/... emit no series <c:spPr> (preserving the
+    // source's "no series fill, rely on dPt + varyColors" shape).
+    private static string? ResolveSeriesColor(string[]? colors, int i, HashSet<int>? noFillSeries)
+    {
+        if (colors != null && i < colors.Length && !string.IsNullOrEmpty(colors[i]))
+            return colors[i];
+        if (noFillSeries != null && noFillSeries.Contains(i))
+            return null;
+        return DefaultSeriesColors[i % DefaultSeriesColors.Length];
+    }
+
     // ==================== Series Color ====================
 
     /// <summary>
@@ -1228,8 +1507,23 @@ internal static partial class ChartHelper
 
     internal static void ApplySeriesColor(OpenXmlCompositeElement series, string color)
     {
+        // #500: a markers-only scatter series (its line seeded as noFill by
+        // BuildScatterChart, or the group's scatterStyle=marker) must stay
+        // line-less. Writing the colour as a 2pt line stroke here made
+        // PowerPoint and other renderers — which draw by the series line and
+        // ignore scatterStyle — connect the points. Colour the markers instead.
+        bool markerOnly = IsMarkerOnlyScatterSeries(series);
         series.RemoveAllChildren<C.ChartShapeProperties>();
         var spPr = new C.ChartShapeProperties();
+        if (markerOnly && !color.Equals("none", StringComparison.OrdinalIgnoreCase))
+        {
+            spPr.AppendChild(new Drawing.Outline(new Drawing.NoFill()));
+            var serTextM = series.GetFirstChild<C.SeriesText>();
+            if (serTextM != null) serTextM.InsertAfterSelf(spPr);
+            else series.PrependChild(spPr);
+            ColorScatterMarker(series, color);
+            return;
+        }
         if (color.Equals("none", StringComparison.OrdinalIgnoreCase))
         {
             spPr.AppendChild(new Drawing.NoFill());
@@ -1238,13 +1532,18 @@ internal static partial class ChartHelper
             else series.PrependChild(spPr);
             return;
         }
-        var solidFill = new Drawing.SolidFill();
-        solidFill.AppendChild(BuildChartColorElement(color));
-        spPr.AppendChild(solidFill);
+        // Line-based series (line/scatter/radar) carry their color on the
+        // line stroke (<a:ln><a:solidFill>); real PowerPoint IGNORES a bare
+        // <a:solidFill> for the stroke and falls back to the theme color.
+        // Area-based series (bar/column/pie/area/doughnut) use the bare
+        // <a:solidFill> as an area fill. All series share LocalName "ser", so
+        // detect by the strongly-typed element class (works pre-append when
+        // Parent is still null) and fall back to the parent chart type for
+        // loosely-typed elements obtained from an already-parsed tree.
+        bool isLineBased = series is C.LineChartSeries or C.ScatterChartSeries or C.RadarChartSeries
+            || series.Parent?.LocalName is "lineChart" or "scatterChart" or "radarChart";
 
-        // For line/scatter series, also set a:ln so Excel uses the correct stroke color
-        var parentName = series.Parent?.LocalName;
-        if (parentName is "lineChart" or "scatterChart" or "radarChart")
+        if (isLineBased)
         {
             const int defaultStrokeWidthEmu = 25400; // 2pt × 12700 EMU/pt
             var outline = new Drawing.Outline { Width = defaultStrokeWidthEmu };
@@ -1252,6 +1551,12 @@ internal static partial class ChartHelper
             lnFill.AppendChild(BuildChartColorElement(color));
             outline.AppendChild(lnFill);
             spPr.AppendChild(outline);
+        }
+        else
+        {
+            var solidFill = new Drawing.SolidFill();
+            solidFill.AppendChild(BuildChartColorElement(color));
+            spPr.AppendChild(solidFill);
         }
 
         var serText = series.GetFirstChild<C.SeriesText>();
@@ -1262,10 +1567,47 @@ internal static partial class ChartHelper
     }
 
     /// <summary>
+    /// A scatter series that draws markers only: its line is explicitly noFill,
+    /// or its scatterChart's scatterStyle is marker.
+    /// </summary>
+    internal static bool IsMarkerOnlyScatterSeries(OpenXmlCompositeElement series)
+    {
+        bool isScatter = series is C.ScatterChartSeries || series.Parent?.LocalName == "scatterChart";
+        if (!isScatter) return false;
+        var ln = series.GetFirstChild<C.ChartShapeProperties>()?.GetFirstChild<Drawing.Outline>();
+        if (ln?.GetFirstChild<Drawing.NoFill>() != null) return true;
+        var style = (series.Parent as C.ScatterChart)?.GetFirstChild<C.ScatterStyle>()?.Val;
+        return style?.HasValue == true && style.Value == C.ScatterStyleValues.Marker;
+    }
+
+    /// <summary>
+    /// Put <paramref name="color"/> on a scatter series' markers — fill AND
+    /// outline (an outline left unset falls back to the theme accent in
+    /// PowerPoint, tinting a blue marker purple). Keeps the marker's symbol and
+    /// size; a series without a marker gets a circle.
+    /// </summary>
+    internal static void ColorScatterMarker(OpenXmlCompositeElement series, string color)
+    {
+        var marker = series.GetFirstChild<C.Marker>();
+        if (marker == null)
+        {
+            marker = new C.Marker(new C.Symbol { Val = C.MarkerStyleValues.Circle });
+            InsertSeriesChildInOrder(series, marker);
+        }
+        marker.RemoveAllChildren<C.ChartShapeProperties>();
+        var fill = new Drawing.SolidFill(); fill.AppendChild(BuildChartColorElement(color));
+        var lnFill = new Drawing.SolidFill(); lnFill.AppendChild(BuildChartColorElement(color));
+        // CT_Marker: symbol?, size?, spPr? — spPr is last.
+        marker.AppendChild(new C.ChartShapeProperties(fill, new Drawing.Outline(lnFill)));
+    }
+
+    /// <summary>
     /// Build a fill element: solid if single color, gradient if contains '-'.
     /// Gradient format: "color1-color2[:angle]" or "color1-color2-color3[:angle]"
+    /// Internal so the cx (ExtendedChart) builder can share the exact same fill
+    /// vocabulary (solid / gradient / pattern / none) as regular cCharts.
     /// </summary>
-    private static OpenXmlElement BuildFillElement(string value)
+    internal static OpenXmlElement BuildFillElement(string value)
     {
         if (value.Equals("none", StringComparison.OrdinalIgnoreCase))
             return new Drawing.NoFill();
@@ -1321,7 +1663,7 @@ internal static partial class ChartHelper
                 gsLst.AppendChild(gs);
             }
             gradFill.AppendChild(gsLst);
-            gradFill.AppendChild(new Drawing.LinearGradientFill { Angle = anglePart * 60000, Scaled = scaledFlag });
+            gradFill.AppendChild(new Drawing.LinearGradientFill { Angle = ParseHelpers.GradientAngleToOoxmlUnits(anglePart), Scaled = scaledFlag });
             return gradFill;
         }
 
@@ -1454,7 +1796,7 @@ internal static partial class ChartHelper
         // CONSISTENCY(pt-suffix): accept the unit-qualified form (`18pt`,
         // `10.5pt`) on input — without this, `int.TryParse("18pt")` failed
         // and silently defaulted to 1000 (10pt), so `axisFont=18pt:…` ignored
-        // the size. Mirrors the root CLAUDE.md "Font size input is lenient:
+        // the size. Mirrors the project conventions "Font size input is lenient:
         // accepts `14`, `14pt`, `10.5pt`" rule.
         var sizeStr = parts.Length > 0
             ? (parts[0].EndsWith("pt", System.StringComparison.OrdinalIgnoreCase) ? parts[0][..^2] : parts[0])
@@ -1681,9 +2023,13 @@ internal static partial class ChartHelper
         var series = new C.BarChartSeries(
             new C.Index { Val = idx },
             new C.Order { Val = idx },
-            new C.SeriesText(new C.NumericValue(name))
+            BuildSeriesText(name)
         );
         if (color != null) ApplySeriesColor(series, color);
+        // Real PowerPoint renders a MISSING invertIfNegative as true —
+        // negative bars come out white with an outline. Write the explicit
+        // spec default so negatives keep the series fill.
+        series.AppendChild(new C.InvertIfNegative { Val = false });
         if (categories != null) series.AppendChild(BuildCategoryData(categories));
         series.AppendChild(BuildValues(values));
         return series;
@@ -1695,7 +2041,7 @@ internal static partial class ChartHelper
         var series = new C.LineChartSeries(
             new C.Index { Val = idx },
             new C.Order { Val = idx },
-            new C.SeriesText(new C.NumericValue(name))
+            BuildSeriesText(name)
         );
         if (color != null) ApplySeriesColor(series, color);
         if (categories != null) series.AppendChild(BuildCategoryData(categories));
@@ -1709,7 +2055,7 @@ internal static partial class ChartHelper
         var series = new C.AreaChartSeries(
             new C.Index { Val = idx },
             new C.Order { Val = idx },
-            new C.SeriesText(new C.NumericValue(name))
+            BuildSeriesText(name)
         );
         if (color != null) ApplySeriesColor(series, color);
         if (categories != null) series.AppendChild(BuildCategoryData(categories));
@@ -1723,7 +2069,7 @@ internal static partial class ChartHelper
         var series = new C.PieChartSeries(
             new C.Index { Val = idx },
             new C.Order { Val = idx },
-            new C.SeriesText(new C.NumericValue(name))
+            BuildSeriesText(name)
         );
         if (color != null) ApplySeriesColor(series, color);
         if (categories != null) series.AppendChild(BuildCategoryData(categories));
@@ -1737,7 +2083,7 @@ internal static partial class ChartHelper
         var series = new C.ScatterChartSeries(
             new C.Index { Val = idx },
             new C.Order { Val = idx },
-            new C.SeriesText(new C.NumericValue(name))
+            BuildSeriesText(name)
         );
 
         if (xValues != null)
@@ -1924,6 +2270,16 @@ internal static partial class ChartHelper
         );
     }
 
+    // Shared helper for chart series text: validate XML-illegal chars up-front
+    // so callers don't have to remember (every `BuildSeriesText(name)`
+    // call site was previously a leak point — R32). Returns the SeriesText
+    // wrapping a NumericValue, ready to AppendChild.
+    internal static C.SeriesText BuildSeriesText(string name)
+    {
+        OfficeCli.Core.ParseHelpers.ValidateXmlText(name, "series name");
+        return new C.SeriesText(new C.NumericValue(name));
+    }
+
     // ==================== Title Builder ====================
 
     internal static C.Title BuildChartTitle(string titleText, string? titleLang = null)
@@ -1932,9 +2288,14 @@ internal static partial class ChartHelper
         // reference (e.g. "Sheet1!A1"), emit <c:tx><c:strRef> so Excel resolves
         // the cell on open. Same fix family as R17-B1 (series name strRef).
         // Applies to chart title and cat/val axis titles (R18-B1/B2).
-        if (IsCellReference(titleText))
+        // Accept the natural Excel spelling with a leading '=' (=Sheet1!A1);
+        // without the strip it fell through to the literal-text branch and
+        // the chart displayed the formula string verbatim.
+        var titleRef = titleText.TrimStart();
+        if (titleRef.StartsWith('=')) titleRef = titleRef[1..];
+        if (IsCellReference(titleRef))
         {
-            var formula = NormalizeCellReference(titleText);
+            var formula = NormalizeCellReference(titleRef);
             return new C.Title(
                 new C.ChartText(
                     new C.StringReference(new C.Formula(formula))

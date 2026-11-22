@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text;
@@ -359,6 +359,16 @@ public partial class WordHandler
         "effective.underline", "effective.underline.src",
     };
 
+    // BUG-DUMP-R46-FFSIZE: typography keys a FORM-FIELD begin fieldChar keeps
+    // (instead of shedding as noise) so the field-run face/size round-trips into
+    // `add formfield` and a <w:sizeAuto/> checkbox renders at its source size.
+    // Mirrors the keys AddFormField's field-run formatting honors.
+    private static readonly HashSet<string> FieldRunFormatKeepKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "size", "bold", "italic", "color", "underline", "strike",
+        "font.ascii", "font.hAnsi", "font.eastAsia", "font.cs",
+    };
+
     // CONSISTENCY(run-special-content): canonical parsers for the run-internal
     // structural types (ptab / fldChar / break) shared by Add and Set.
     // Lowercase XML attribute values are the canonical input; legacy
@@ -472,11 +482,50 @@ public partial class WordHandler
     }
 
     /// <summary>
+    /// Return the paragraph-mark run properties, creating them IN CT_PPr SCHEMA
+    /// ORDER when absent. The strongly-typed <see cref="ParagraphProperties.ParagraphMarkRunProperties"/>
+    /// setter inserts the element at its schema position — crucially BEFORE any
+    /// <c>&lt;w:sectPr&gt;</c> (rPr precedes sectPr in CT_PPr). Plain
+    /// <c>AppendChild(new ParagraphMarkRunProperties())</c> appends at the end,
+    /// which lands the rPr AFTER an already-present sectPr and fails schema
+    /// validation — exactly the section-break-paragraph case (BUG-DUMP-R37-1),
+    /// where the rebuilt section paragraph already holds its sectPr when Set
+    /// re-applies the paragraph-mark formatting.
+    /// </summary>
+    private static ParagraphMarkRunProperties EnsureMarkRunProperties(ParagraphProperties pProps)
+    {
+        return pProps.ParagraphMarkRunProperties
+            ??= new ParagraphMarkRunProperties();
+    }
+
+    /// <summary>
     /// Parse a w:shd value string ("fill", "val;fill", "val;fill;color") into a Shading element.
     /// Shared by paragraph-level, run-level, and pmrp shading handlers.
     /// </summary>
+    // OOXML ST_Shd enum values. Kept as a static set so ParseShadingValue can
+    // reject anything else before the SDK's opaque EnumValue ctor leaks at
+    // save time.
+    private static readonly HashSet<string> s_knownShadingPatternValues = new(StringComparer.Ordinal)
+    {
+        "clear", "solid", "nil",
+        "pct5", "pct10", "pct12", "pct15", "pct20", "pct25", "pct30", "pct35",
+        "pct37", "pct40", "pct45", "pct50", "pct55", "pct60", "pct62", "pct65",
+        "pct70", "pct75", "pct80", "pct85", "pct87", "pct90", "pct95",
+        "diagStripe", "reverseDiagStripe", "thinDiagStripe", "thinReverseDiagStripe",
+        "horzStripe", "vertStripe", "thinHorzStripe", "thinVertStripe",
+        "diagCross", "thinDiagCross", "horzCross", "thinHorzCross",
+    };
+    private static bool IsKnownShadingPatternValue(string v) => s_knownShadingPatternValues.Contains(v);
+
     private static Shading ParseShadingValue(string value)
     {
+        // BUG-DUMP-R41-4: peel off any theme key=val tail
+        // (themeFill=…/themeFillShade=…/themeFillTint=… and
+        // themeColor/themeShade/themeTint) before positional VAL;FILL;COLOR
+        // parsing, then re-stamp the theme attrs via ApplyShadingTheme. A
+        // non-themed shading string contains no '=' and is parsed verbatim.
+        var (posValue, shdTheme) = ExtractThemeTail(value);
+        value = posValue;
         var shdParts = value.Split(';');
         var shd = new Shading();
         if (shdParts.Length == 1)
@@ -495,11 +544,21 @@ public partial class WordHandler
             else
             {
                 WarnIfShadingOrderWrong(shdParts[0]);
+                // OOXML ST_Shd enum: clear/solid/nil + many pct*/stripe/cross
+                // variants. SDK's `new ShadingPatternValues(raw)` happily
+                // accepts any string and throws an opaque internal exception
+                // at serialize time. Validate up-front so callers see a
+                // friendly ArgumentException.
+                if (!IsKnownShadingPatternValue(shdParts[0]))
+                    throw new ArgumentException(
+                        $"Invalid 'shading' pattern value: '{shdParts[0]}'. Valid ST_Shd values: clear, solid, nil, pct5/10/12/15/20/25/30/35/37/40/45/50/55/60/62/65/70/75/80/85/87/90/95, diagStripe, reverseDiagStripe, thinDiagStripe, thinReverseDiagStripe, horzStripe, vertStripe, thinHorzStripe, thinVertStripe, diagCross, thinDiagCross, horzCross, thinHorzCross.");
                 shd.Val = new ShadingPatternValues(shdParts[0]);
                 shd.Fill = SanitizeHex(shdParts[1]);
-                if (shdParts.Length >= 3) shd.Color = SanitizeHex(shdParts[2]);
+                if (shdParts.Length >= 3 && !string.IsNullOrEmpty(shdParts[2])) shd.Color = SanitizeHex(shdParts[2]);
             }
         }
+        // BUG-DUMP-R41-4: stamp the theme-linkage attrs harvested above.
+        ApplyShadingTheme(shd, shdTheme);
         return shd;
     }
 
@@ -752,6 +811,12 @@ public partial class WordHandler
                 // ThemeColor attribute instead of Val; Val is left at "auto"
                 // per ECMA-376 §17.3.2.6 (Excel rejects Val=accent1).
                 {
+                    // BUG-DUMP-R44-1: split the ';themeColor=…' tail first so a
+                    // direct run color carrying both an explicit hex and a theme
+                    // linkage (e.g. "FFFFFF;themeColor=background1") keeps the hex
+                    // as w:val AND stamps the theme attrs — instead of collapsing
+                    // to val="auto" (invisible). Mirrors the style-color path.
+                    var (posValue, colorTheme) = ExtractThemeTail(value);
                     Color colorEl;
                     // Bare "auto" is a legal Color val per ECMA-376 §17.3.2.6 —
                     // it tells Word to use the document's automatic text color.
@@ -759,22 +824,31 @@ public partial class WordHandler
                     // input lenience pass, but new ThemeColorValues("auto")
                     // throws (no such enum). Short-circuit before the scheme
                     // branch so dump-emitted color=auto round-trips correctly.
-                    if (string.Equals(value, "auto", StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(posValue, "auto", StringComparison.OrdinalIgnoreCase))
                     {
+                        colorEl = new Color { Val = "auto" };
+                    }
+                    else if (posValue.Length == 0 && colorTheme.Count > 0)
+                    {
+                        // Theme-only linkage with no positional hex — Val=auto.
                         colorEl = new Color { Val = "auto" };
                     }
                     else
                     {
-                        var schemeName = OfficeCli.Core.ParseHelpers.NormalizeSchemeColorName(value);
+                        var schemeName = OfficeCli.Core.ParseHelpers.NormalizeSchemeColorName(posValue);
                         if (schemeName != null)
                         {
                             colorEl = new Color { Val = "auto", ThemeColor = new EnumValue<ThemeColorValues>(new ThemeColorValues(schemeName)) };
                         }
                         else
                         {
-                            colorEl = new Color { Val = SanitizeHex(value) };
+                            colorEl = new Color { Val = SanitizeHex(posValue) };
                         }
                     }
+                    // Stamp themeColor/themeShade/themeTint from the tail (no-op
+                    // when the value carried none). When a scheme name already
+                    // set ThemeColor above, an explicit tail themeColor wins.
+                    ApplyColorTheme(colorEl, colorTheme);
                     InsertRunPropInSchemaOrder(props, colorEl);
                 }
                 return true;
@@ -817,13 +891,18 @@ public partial class WordHandler
                 // accepts dotted form plus camelCase aliases. The OOXML
                 // shape is <w:u w:val="…" w:color="RRGGBB"/> — color is an
                 // attribute on the existing Underline element, not a child
-                // element. Preserve any existing val (default single when
-                // user is setting color without prior underline).
+                // element. Preserve any existing val — including its absence:
+                // <w:u w:color="…"/> with no w:val is a legal source shape
+                // that renders NO underline, and defaulting it to single here
+                // underlined entire documents on dump→batch replay. Callers
+                // that want a visible underline pass `underline=` alongside.
                 var existingUl = props.GetFirstChild<Underline>();
-                var ulVal = existingUl?.Val?.Value ?? UnderlineValues.Single;
+                var ulVal = existingUl?.Val;
                 props.RemoveAllChildren<Underline>();
                 var hex = OfficeCli.Core.ParseHelpers.SanitizeColorForOoxml(value).Rgb;
-                InsertRunPropInSchemaOrder(props, new Underline { Val = ulVal, Color = hex });
+                var ulEl = new Underline { Color = hex };
+                if (ulVal != null) ulEl.Val = ulVal;
+                InsertRunPropInSchemaOrder(props, ulEl);
                 return true;
             }
             case "strike" or "strikethrough" or "font.strike" or "font.strikethrough":
@@ -886,27 +965,49 @@ public partial class WordHandler
                 {
                     InsertRunPropInSchemaOrder(props, new RightToLeftText());
                 }
-                else if (isLegacyRtlKey)
+                else
                 {
-                    // Legacy 'rtl=false' is an explicit override of inherited
-                    // docDefaults / style rtl=true — emit <w:rtl w:val="0"/>
-                    // so the override actually takes effect at render time.
+                    // Both legacy 'rtl=false' and canonical 'direction=ltr'
+                    // emit <w:rtl w:val="0"/> as an explicit override of an
+                    // inherited RTL paragraph / style / docDefaults — without
+                    // it the LTR override has no render-time effect.
                     InsertRunPropInSchemaOrder(props, new RightToLeftText { Val = DocumentFormat.OpenXml.OnOffValue.FromBoolean(false) });
                 }
-                // 'direction=ltr' is the canonical clear: no element written
-                // (LTR is the schema default; cascade is broken by clearing
-                // the docDefaults / style level, not by polluting every run).
                 return true;
             case "charspacing" or "letterspacing" or "spacing":
-                var csPt = value.EndsWith("pt", StringComparison.OrdinalIgnoreCase)
-                    ? ParseHelpers.SafeParseDouble(value[..^2], "charspacing")
-                    : ParseHelpers.SafeParseDouble(value, "charspacing");
+                // w:spacing native unit is twips. With `pt` suffix convert to
+                // twips; bare number is taken as twips so dump→batch round-trips
+                // and `Get`'s "<n>pt" readback (twips/20) stays consistent.
+                int csTwips = value.EndsWith("pt", StringComparison.OrdinalIgnoreCase)
+                    ? (int)Math.Round(ParseHelpers.SafeParseDouble(value[..^2], "charspacing") * 20, MidpointRounding.AwayFromZero)
+                    : (int)Math.Round(ParseHelpers.SafeParseDouble(value, "charspacing"), MidpointRounding.AwayFromZero);
                 props.RemoveAllChildren<Spacing>();
-                InsertRunPropInSchemaOrder(props, new Spacing { Val = (int)Math.Round(csPt * 20, MidpointRounding.AwayFromZero) });
+                InsertRunPropInSchemaOrder(props, new Spacing { Val = csTwips });
                 return true;
-            case "shading" or "shd":
+            case "shading" or "shd" or "fill":
+                // CONSISTENCY(shd-canonical-fill): `fill` is the canonical key
+                // Get emits for a solid run <w:shd>; accept it as a Set/Add alias
+                // alongside the legacy shading/shd so the dump→batch round-trip
+                // (which now carries `fill`) replays. ParseShadingValue treats a
+                // bare #RRGGBB as <w:shd w:val="clear" w:fill="…"/>.
                 props.RemoveAllChildren<Shading>();
                 InsertRunPropInSchemaOrder(props, ParseShadingValue(value));
+                return true;
+            case "rstyle":
+                // <w:rStyle w:val="…"/> — character style binding. Needed by
+                // the markRPr.* dispatch (markRPr.rStyle) and generic callers;
+                // run/hyperlink Adds keep their own explicit handling.
+                props.RemoveAllChildren<RunStyle>();
+                if (!string.IsNullOrEmpty(value))
+                    InsertRunPropInSchemaOrder(props, new RunStyle { Val = value });
+                return true;
+            case "w" or "charscale":
+                // <w:w w:val="…"/> — horizontal character scale percentage.
+                props.RemoveAllChildren<CharacterScale>();
+                InsertRunPropInSchemaOrder(props, new CharacterScale
+                {
+                    Val = (int)Math.Round(ParseHelpers.SafeParseDouble(value.TrimEnd('%'), "charscale"), MidpointRounding.AwayFromZero),
+                });
                 return true;
             case "superscript":
                 props.RemoveAllChildren<VerticalTextAlignment>();
@@ -917,6 +1018,23 @@ public partial class WordHandler
                 props.RemoveAllChildren<VerticalTextAlignment>();
                 if (IsTruthy(value))
                     InsertRunPropInSchemaOrder(props, new VerticalTextAlignment { Val = VerticalPositionValues.Subscript });
+                return true;
+            case "vertalign":
+                // Canonical run-level vertAlign Set. Without this case the
+                // generic TypedAttributeFallback silently accepted invalid
+                // values (banana → SDK EnumValue null → Word silently treats
+                // as baseline). Mirror AddRun's vocabulary.
+                props.RemoveAllChildren<VerticalTextAlignment>();
+                InsertRunPropInSchemaOrder(props, new VerticalTextAlignment
+                {
+                    Val = value.ToLowerInvariant() switch
+                    {
+                        "superscript" or "super" => VerticalPositionValues.Superscript,
+                        "subscript" or "sub" => VerticalPositionValues.Subscript,
+                        "baseline" => VerticalPositionValues.Baseline,
+                        _ => throw new ArgumentException($"Invalid 'vertAlign' value: '{value}'. Valid values: superscript, subscript, baseline."),
+                    }
+                });
                 return true;
             case "caps":
             case "allcaps":
@@ -937,6 +1055,14 @@ public partial class WordHandler
                     InsertRunPropInSchemaOrder(props, new Vanish { Val = OnOffValue.FromBoolean(false) });
                 else if (IsTruthy(value)) InsertRunPropInSchemaOrder(props, new Vanish());
                 return true;
+            case "specvanish":
+                // <w:specVanish/> — Word's style-separator marker (e.g. the
+                // hidden ¶ that lets a heading share a line with body text).
+                props.RemoveAllChildren<SpecVanish>();
+                if (IsExplicitFalseAddOverride(value))
+                    InsertRunPropInSchemaOrder(props, new SpecVanish { Val = OnOffValue.FromBoolean(false) });
+                else if (IsTruthy(value)) InsertRunPropInSchemaOrder(props, new SpecVanish());
+                return true;
             case "bdr":
                 // BUG-R7-06: character border <w:bdr/> — round-trip captured
                 // it from real docs but Add/Set rejected it as UNSUPPORTED.
@@ -951,6 +1077,12 @@ public partial class WordHandler
                     var bdr = new Border { Val = bStyle, Size = bSize };
                     if (bSpace.HasValue) bdr.Space = bSpace.Value;
                     if (bColor != null) bdr.Color = bColor;
+                    // BUG-DUMP-R36-1: round-trip w:shadow / w:frame (segments 5/6
+                    // of STYLE;SIZE;COLOR;SPACE;SHADOW;FRAME); stamp only when the
+                    // source carried them so a plain border stays plain.
+                    var (bShadow, bFrame) = ParseBorderShadowFrame(value);
+                    if (bShadow.HasValue) bdr.Shadow = bShadow.Value;
+                    if (bFrame.HasValue) bdr.Frame = bFrame.Value;
                     InsertRunPropInSchemaOrder(props, bdr);
                 }
                 return true;
@@ -969,6 +1101,10 @@ public partial class WordHandler
                 if (!uint.TryParse(value, out var kernVal))
                     throw new ArgumentException(
                         $"Invalid kern value '{value}'. Pass an integer in half-points (e.g. 28 = 14pt threshold); 'pt' suffix is not accepted on docx kern.");
+                // OOXML ST_HpsMeasure MaxInclusive=3277 half-points (~164pt).
+                if (kernVal > 3277)
+                    throw new ArgumentException(
+                        $"Invalid kern value '{value}'. Must be 0-3277 (OOXML ST_HpsMeasure MaxInclusive=3277 half-points = ~164pt).");
                 InsertRunPropInSchemaOrder(props, new Kern { Val = kernVal });
                 return true;
             case "position":
@@ -982,9 +1118,13 @@ public partial class WordHandler
                 // (see WordHandler.Navigation.cs); Add/Set previously
                 // routed to tab-stop SetElementTabStop only.
                 props.RemoveAllChildren<Position>();
-                if (!string.IsNullOrEmpty(value)
-                    && int.TryParse(value, out var posVal))
+                if (!string.IsNullOrEmpty(value))
+                {
+                    int posVal = value.EndsWith("pt", StringComparison.OrdinalIgnoreCase)
+                        ? (int)Math.Round(ParseHelpers.SafeParseDouble(value[..^2], "position") * 2, MidpointRounding.AwayFromZero)
+                        : (int)Math.Round(ParseHelpers.SafeParseDouble(value, "position"), MidpointRounding.AwayFromZero);
                     InsertRunPropInSchemaOrder(props, new Position { Val = posVal.ToString(System.Globalization.CultureInfo.InvariantCulture) });
+                }
                 return true;
             case "lang" or "lang.latin" or "lang.val":
             case "lang.ea" or "lang.eastasia" or "lang.eastasian":
@@ -1038,6 +1178,46 @@ public partial class WordHandler
                     lang.Remove();
                 return true;
             }
+            case "snaptogrid":
+                // <w:snapToGrid> run/¶-mark toggle (CT_OnOff). On a doc with a
+                // <w:docGrid>, snapToGrid="0" tells Word NOT to snap this run (or
+                // the paragraph mark) to the line grid — which changes the line's
+                // height. The OFF form is the meaningful one to round-trip: a
+                // ¶-mark <w:rPr><w:snapToGrid w:val="0"/> set the terminating
+                // line's height, and dropping it re-snapped the line to the grid,
+                // shifting metrics and reflowing the page. The run-level toggle
+                // already round-trips via the generic CT_OnOff reader + this case;
+                // it's also reachable through the markRPr.* dispatch (Add.Text.cs)
+                // which previously fell to `default: return false` and dropped it.
+                props.RemoveAllChildren<SnapToGrid>();
+                if (IsTruthy(value))
+                    InsertRunPropInSchemaOrder(props, new SnapToGrid());
+                else
+                    InsertRunPropInSchemaOrder(props, new SnapToGrid { Val = OnOffValue.FromBoolean(false) });
+                return true;
+            // BUG-DUMP-RPR-CONTAINER: <w:em> (East-Asian emphasis mark — the dots/
+            // circles painted above/below CJK glyphs). Previously had NO curated
+            // case, so it only round-tripped on the plain-run path via AddRun's
+            // generic schema-reflection fallback; runs in a hyperlink / field-result /
+            // footnote (which apply rPr through this curated applier) silently lost it.
+            case "em":
+            case "emphasismark":
+            case "emphasis":
+            {
+                props.RemoveAllChildren<Emphasis>();
+                EmphasisMarkValues? emv = value?.Trim().ToLowerInvariant() switch
+                {
+                    "dot" => EmphasisMarkValues.Dot,
+                    "comma" => EmphasisMarkValues.Comma,
+                    "circle" => EmphasisMarkValues.Circle,
+                    "underdot" or "under-dot" => EmphasisMarkValues.UnderDot,
+                    "none" or "" or null => EmphasisMarkValues.None,
+                    _ => null
+                };
+                if (emv.HasValue)
+                    InsertRunPropInSchemaOrder(props, new Emphasis { Val = emv.Value });
+                return true;
+            }
             default:
                 return false;
         }
@@ -1051,6 +1231,25 @@ public partial class WordHandler
     /// (kern, w, position, …) to "append at end", producing out-of-order rPr
     /// that strict validators reject.
     /// </summary>
+    // BUG-DUMP-R71-RPR-ORDER: re-seat every standard (non-w14) child of a
+    // run-property container (CT_RPr / CT_ParaRPr) into its schema slot. The
+    // rPr is built across mixed paths — SDK typed setters, ApplyRunFormatting
+    // (schema-ordered), but also raw AppendChild (e.g. AddRun's rFonts/sz) and
+    // TypedAttributeFallback (appends at the tail) — so a child can land out of
+    // CT_RPr order (sz after u, ins after rStyle). Running each standard child
+    // back through InsertRunPropInSchemaOrder once at the end converges on the
+    // correct order regardless of how it got there; its Place + w14 hoist also
+    // keep the w14 extension block last. Content-preserving (only reorders).
+    private static void NormalizeRunPropsSchemaOrder(OpenXmlCompositeElement? props)
+    {
+        if (props == null) return;
+        foreach (var child in props.ChildElements.Where(c => c.NamespaceUri != W14Ns).ToList())
+        {
+            child.Remove();
+            InsertRunPropInSchemaOrder(props, child);
+        }
+    }
+
     private static void InsertRunPropInSchemaOrder(OpenXmlCompositeElement props, OpenXmlElement elem)
     {
         props.AppendChild(elem);

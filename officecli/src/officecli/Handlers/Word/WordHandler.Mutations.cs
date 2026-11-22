@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text.RegularExpressions;
@@ -16,8 +16,10 @@ namespace OfficeCli.Handlers;
 public partial class WordHandler
 {
     public string? Remove(string path, Dictionary<string, string>? properties = null)
+        => MarkModified(() => RemoveCore(path, properties));
+
+    private string? RemoveCore(string path, Dictionary<string, string>? properties)
     {
-        Modified = true;
         using var _bodyCacheGuard = new BodyCacheGuard(this); // invalidate caches on return (AFTER the mutation)
 
         // Phase 4: remove + trackChange.* → produce w:del wrapper(s) instead
@@ -107,6 +109,7 @@ public partial class WordHandler
             if (target == null) return null; // soft success on missing
             target.Remove();
             stylesPart!.Save();
+            InvalidateStyleIndex(); // removed StyleId must drop out of FindStyleById
             return null;
         }
 
@@ -353,6 +356,19 @@ public partial class WordHandler
         var element = NavigateToElement(parts, out var ctx)
             ?? throw new ArgumentException($"Path not found: {path}" + (ctx != null ? $". {ctx}" : ""));
 
+        // A /body/group[N] path navigates to the inner <wpg:wgp>; removing just
+        // that element leaves an empty <w:drawing>/<wp:anchor> husk behind (a
+        // dangling floating anchor). Redirect the removal to the whole enclosing
+        // <w:drawing> so the group vanishes cleanly (mirrors the pptx group
+        // remove). The empty-wrapper-paragraph cleanup below then drops the
+        // now-empty carrier paragraph the diagram was emitted into.
+        if (element.LocalName == "wgp"
+            && element.NamespaceUri == "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup")
+        {
+            var enclosingDrawing = element.Ancestors<Drawing>().FirstOrDefault();
+            if (enclosingDrawing != null) element = enclosingDrawing;
+        }
+
         // Clean up ImageParts referenced by any inline/anchor pictures in the element
         var mainPart2 = _doc.MainDocumentPart;
         if (mainPart2 != null)
@@ -412,6 +428,35 @@ public partial class WordHandler
                     {
                         try { hostPart.DeletePart(oleRid); } catch { }
                     }
+                }
+            }
+
+            // R40: clean up ChartParts referenced by chart drawings nested
+            // inside the removed element. The /chart[N] path above already
+            // handles this for explicit chart removals; mirror the same
+            // reference-counted DeletePart here so removing a wrapping
+            // paragraph / run also drops the backing word/charts/chartN.xml.
+            foreach (var chartRef in element.Descendants<C.ChartReference>())
+            {
+                var chartRid = chartRef.Id?.Value;
+                if (string.IsNullOrEmpty(chartRid)) continue;
+                OpenXmlPart chartHost = mainPart2;
+                if (chartRef.Ancestors<DocumentFormat.OpenXml.Wordprocessing.Header>().FirstOrDefault() is { } chHdr)
+                    chartHost = (OpenXmlPart?)mainPart2.HeaderParts.FirstOrDefault(p => p.Header == chHdr) ?? mainPart2;
+                else if (chartRef.Ancestors<DocumentFormat.OpenXml.Wordprocessing.Footer>().FirstOrDefault() is { } chFtr)
+                    chartHost = (OpenXmlPart?)mainPart2.FooterParts.FirstOrDefault(p => p.Footer == chFtr) ?? mainPart2;
+                // Reference-count across body + headers + footers so a chart
+                // referenced by multiple drawings (unusual but legal) isn't
+                // dropped while a sibling drawing still points at it.
+                int chartRefCount = mainPart2.Document!.Descendants<C.ChartReference>()
+                    .Count(cr => cr.Id?.Value == chartRid);
+                foreach (var hp in mainPart2.HeaderParts)
+                    chartRefCount += hp.Header?.Descendants<C.ChartReference>().Count(cr => cr.Id?.Value == chartRid) ?? 0;
+                foreach (var fp in mainPart2.FooterParts)
+                    chartRefCount += fp.Footer?.Descendants<C.ChartReference>().Count(cr => cr.Id?.Value == chartRid) ?? 0;
+                if (chartRefCount <= 1)
+                {
+                    try { chartHost.DeletePart(chartRid); } catch { }
                 }
             }
 
@@ -507,7 +552,7 @@ public partial class WordHandler
                     {
                         var orphan = commentsRoot.Elements<Comment>()
                             .FirstOrDefault(c => c.Id?.Value == cid);
-                        orphan?.Remove();
+                        if (orphan != null) { RemoveCommentSidecars(orphan); orphan.Remove(); }
                     }
                 }
                 commentsRoot.Save();
@@ -517,6 +562,7 @@ public partial class WordHandler
         // If removing a Comment, also clean up dangling references in the body
         if (element is Comment comment && comment.Id?.Value is string commentId)
         {
+            RemoveCommentSidecars(comment);
             var body2 = _doc.MainDocumentPart?.Document?.Body;
             if (body2 != null)
             {
@@ -568,6 +614,20 @@ public partial class WordHandler
         var wrapperPara = (element is M.Paragraph && element.Parent is Paragraph wp
             && wp.ChildElements.All(c => c == element || c is ParagraphProperties))
             ? wp : null;
+
+        // A floating diagram group is emitted into a dedicated <w:p><w:r><w:drawing/>.
+        // Once the drawing is removed, that run and paragraph hold nothing else —
+        // drop the wrapper paragraph too so no zombie empty paragraph is left
+        // where the diagram was. Only when the run and paragraph carry no other
+        // content (a diagram sharing a paragraph with text keeps the paragraph).
+        if (wrapperPara == null && element is Drawing wrapDraw
+            && wrapDraw.Parent is Run wrapRun
+            && wrapRun.Parent is Paragraph wrapPara
+            && wrapRun.ChildElements.All(c => c == wrapDraw || c is RunProperties)
+            && wrapPara.ChildElements.All(c => c == wrapRun || c is ParagraphProperties))
+        {
+            wrapperPara = wrapPara;
+        }
 
         // Refresh textId on parent paragraph if removing a child element (e.g. run)
         var parentPara = element.Ancestors<Paragraph>().FirstOrDefault();
@@ -896,8 +956,13 @@ public partial class WordHandler
 
             // ¶ mark del — pPr/rPr/<w:del/>
             var pPr = paraEl.ParagraphProperties ?? paraEl.PrependChild(new ParagraphProperties());
-            var pPrRpr = pPr.ParagraphMarkRunProperties
-                       ?? pPr.AppendChild(new ParagraphMarkRunProperties());
+            var pPrRpr = pPr.ParagraphMarkRunProperties;
+            if (pPrRpr == null)
+            {
+                // CT_PPr keeps rPr before sectPr/pPrChange — place, don't append.
+                pPrRpr = pPr.AppendChild(new ParagraphMarkRunProperties());
+                OfficeCli.Core.SchemaOrder.Place(pPr, pPrRpr);
+            }
             // Schema: paragraph-mark deletion marker is a bare <w:del>
             // (no inner properties), child of w:rPr inside w:pPr.
             var paraDel = new Deleted
@@ -906,7 +971,13 @@ public partial class WordHandler
                 Date = tcDate,
                 Id = !string.IsNullOrEmpty(tcExplicitId) ? tcExplicitId : GenerateRevisionId(),
             };
+            // CT_ParaRPr puts ins/del/moveFrom/moveTo FIRST, before rStyle/
+            // rFonts/…; appending after the mark's existing formatting wrote a
+            // schema-invalid rPr whenever the ¶ mark already carried run
+            // properties (most Word-authored paragraphs). The resident path
+            // only came out right because a later save pass reordered it (#450).
             pPrRpr.AppendChild(paraDel);
+            OfficeCli.Core.SchemaOrder.Place(pPrRpr, paraDel);
 
             // Wrap every existing Run child in its own w:del with w:t → w:delText.
             // Each run wrapper gets its own unique id (still distinct from the
@@ -978,7 +1049,11 @@ public partial class WordHandler
         var tables = body.Elements<Table>().ToList();
         if (tableIdx < 1 || tableIdx > tables.Count)
             throw new ArgumentException($"Table index {tableIdx} out of range");
-        var table = tables[tableIdx - 1];
+        var table = tables[PathIndex.ToArrayIndex(tableIdx)];
+
+        // Same ordinal-vs-grid-slot hazard as the physical column ops: a
+        // preceding gridSpan would mark the wrong cell with <w:cellDel>.
+        GuardNoMergesInColumn(table, colIdx, "remove");
 
         properties.TryGetValue("revision.author", out var aRaw);
         properties.TryGetValue("revision.date", out var dRaw);
@@ -990,7 +1065,7 @@ public partial class WordHandler
         {
             var cells = row.Elements<TableCell>().ToList();
             if (colIdx < 1 || colIdx > cells.Count) continue; // skip short rows
-            var cell = cells[colIdx - 1];
+            var cell = cells[PathIndex.ToArrayIndex(colIdx)];
             var tcPr = cell.GetFirstChild<TableCellProperties>()
                       ?? cell.PrependChild(new TableCellProperties());
             tcPr.AppendChild(new CellDeletion
@@ -1147,6 +1222,9 @@ public partial class WordHandler
     }
 
     public string Move(string sourcePath, string? targetParentPath, InsertPosition? position, Dictionary<string, string>? properties = null)
+        => MarkModified(() => MoveCore(sourcePath, targetParentPath, position, properties));
+
+    private string MoveCore(string sourcePath, string? targetParentPath, InsertPosition? position, Dictionary<string, string>? properties)
     {
         using var _bodyCacheGuard = new BodyCacheGuard(this); // invalidate caches on return (AFTER the mutation)
         // Detect track-change branch: any trackChange.author/date/id signals
@@ -1169,6 +1247,46 @@ public partial class WordHandler
         var srcParts = ParsePath(sourcePath);
         var element = NavigateToElement(srcParts)
             ?? throw new ArgumentException($"Source not found: {sourcePath}");
+
+        // A display equation lives as <w:p><m:oMathPara/></w:p>. The path
+        // `/body/oMathPara[N]` navigates to the INNER oMathPara, whose only
+        // sibling is the paragraph's pPr — so reordering it within its sole
+        // wrapper is a silent no-op (it re-appends to the same <w:p> and still
+        // reports "Moved"). Redirect the move to the wrapping paragraph so a
+        // body-level reorder actually repositions the equation. Skipped when the
+        // wrapper also carries other content (inline math among text), where
+        // moving just the oMathPara is the intended operation.
+        if (element is DocumentFormat.OpenXml.Math.Paragraph
+            && element.Parent is Paragraph mathWrapPara
+            && mathWrapPara.ChildElements.All(c =>
+                c is DocumentFormat.OpenXml.Math.Paragraph || c is ParagraphProperties))
+        {
+            element = mathWrapPara;
+        }
+
+        // A diagram group (<wpg:wgp>) lives in <w:drawing> inside a run inside a
+        // paragraph. Moving the bare wgp relocates it as a direct <w:body> child
+        // — schema-invalid. The diagram is emitted into its own paragraph, so
+        // redirect the move to that wrapping paragraph (same shape as the
+        // oMathPara redirect above). If the paragraph also carries other content,
+        // reject rather than move the neighbours with it.
+        if (element.LocalName == "wgp"
+            && element.NamespaceUri == "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup")
+        {
+            var wgpPara = element.Ancestors<Drawing>().FirstOrDefault()
+                ?.Ancestors<Paragraph>().FirstOrDefault();
+            if (wgpPara != null && wgpPara.ChildElements.All(c =>
+                    c is ParagraphProperties
+                    || (c is Run r && r.ChildElements.All(rc => rc is Drawing || rc is RunProperties))))
+            {
+                element = wgpPara;
+            }
+            else
+            {
+                throw new ArgumentException(
+                    $"Cannot move '{sourcePath}': a diagram group lives inside a paragraph; move the containing paragraph (e.g. /body/p[N]) instead.");
+            }
+        }
 
         // Infer --to from --after/--before full path if not specified
         var anchorFullPath = position?.After ?? position?.Before;
@@ -1197,6 +1315,20 @@ public partial class WordHandler
             beforeAnchor = NavigateToElement(ParsePath(anchorPath))
                 ?? throw new ArgumentException($"Before anchor not found: {position.Before}");
         }
+
+        // Symmetric to the source-wrapper redirect above: a `/body/oMathPara[N]`
+        // anchor resolves to the INNER m:oMathPara, but its body-level sibling is
+        // the wrapping <w:p>. Insert relative to the wrapper — otherwise
+        // InsertBefore/AfterSelf nests the moved paragraph INSIDE the anchor's
+        // <w:p> (schema-invalid <w:p><w:p>…) and the sibling equations are lost.
+        static OpenXmlElement RedirectToMathWrapper(OpenXmlElement a) =>
+            a is DocumentFormat.OpenXml.Math.Paragraph
+                && a.Parent is Paragraph awp
+                && awp.ChildElements.All(c =>
+                    c is DocumentFormat.OpenXml.Math.Paragraph || c is ParagraphProperties)
+                ? awp : a;
+        if (afterAnchor != null) afterAnchor = RedirectToMathWrapper(afterAnchor);
+        if (beforeAnchor != null) beforeAnchor = RedirectToMathWrapper(beforeAnchor);
 
         // Determine target parent
         string effectiveParentPath;
@@ -1274,13 +1406,44 @@ public partial class WordHandler
         }
         else
         {
-            targetParent.AppendChild(element);
+            // AppendToParent (not raw AppendChild): a body-level append must land
+            // BEFORE the trailing w:sectPr, which must remain the last child of
+            // w:body. `move … --to /body` with no anchor/index otherwise placed
+            // the element after sectPr → schema-invalid ("unexpected child").
+            AppendToParent(targetParent, element);
         }
 
         SaveDoc();
 
+        // A moved display-equation wrapper <w:p> is addressed as
+        // /parent/oMathPara[N] (the resolver flattens these wrappers to
+        // oMathPara), not /parent/p[N] which would not resolve. Mirror
+        // AddEquation's ordinal counting (bare m:oMathPara + wrapper w:p's).
+        if (element is Paragraph movedWrap && IsOMathParaWrapperParagraph(movedWrap))
+        {
+            // Body/SdtBlock flatten oMathPara-wrapper w:p's to /parent/oMathPara[N]
+            // (matching AddEquation + the resolver). Every OTHER container
+            // (footnote/endnote/header/footer/textbox/comment/sdtContent) keeps the
+            // wrapper addressable as /parent/p[@paraId=X]/oMathPara[1]; emitting the
+            // flattened form there produced an unresolvable path.
+            if (targetParent is Body or SdtBlock)
+            {
+                var ord = 0;
+                foreach (var el in targetParent.ChildElements)
+                {
+                    if (el is DocumentFormat.OpenXml.Math.Paragraph) ord++;
+                    else if (el is Paragraph wpp && IsOMathParaWrapperParagraph(wpp)) ord++;
+                    if (ReferenceEquals(el, element)) break;
+                }
+                return $"{effectiveParentPath}/oMathPara[{ord}]";
+            }
+            var pPos = targetParent.Elements<Paragraph>().ToList()
+                .FindIndex(p => ReferenceEquals(p, movedWrap)) + 1;
+            return $"{effectiveParentPath}/{BuildParaPathSegment(movedWrap, pPos)}/oMathPara[1]";
+        }
+
         var siblings = targetParent.ChildElements.Where(e => e.LocalName == element.LocalName).ToList();
-        var newIdx = siblings.IndexOf(element) + 1;
+        var newIdx = PathIndex.FromArrayIndex(siblings.IndexOf(element));
         return $"{effectiveParentPath}/{element.LocalName}[{newIdx}]";
     }
 
@@ -1469,11 +1632,14 @@ public partial class WordHandler
         // descends into MoveToRun (Descendants<Run>()), so the run keeps a
         // stable r[N] index in the target paragraph's run list.
         var allRunsInTarget = targetParent.Descendants<Run>().ToList();
-        var rIdx = allRunsInTarget.IndexOf(destRun) + 1;
+        var rIdx = PathIndex.FromArrayIndex(allRunsInTarget.IndexOf(destRun));
         return $"{targetParentPath.TrimEnd('/')}/r[{rIdx}]";
     }
 
     public (string NewPath1, string NewPath2) Swap(string path1, string path2)
+        => MarkModified(() => SwapCore(path1, path2));
+
+    private (string NewPath1, string NewPath2) SwapCore(string path1, string path2)
     {
         using var _bodyCacheGuard = new BodyCacheGuard(this); // invalidate caches on return (AFTER the mutation)
         var parts1 = ParsePath(path1);
@@ -1495,13 +1661,58 @@ public partial class WordHandler
         var parentPath = lastSlash > 0 ? path1[..lastSlash] : "/body";
 
         var siblings1 = parent.ChildElements.Where(e => e.LocalName == elem1.LocalName).ToList();
-        var newIdx1 = siblings1.IndexOf(elem1) + 1;
+        var newIdx1 = PathIndex.FromArrayIndex(siblings1.IndexOf(elem1));
         var siblings2 = parent.ChildElements.Where(e => e.LocalName == elem2.LocalName).ToList();
-        var newIdx2 = siblings2.IndexOf(elem2) + 1;
+        var newIdx2 = PathIndex.FromArrayIndex(siblings2.IndexOf(elem2));
         return ($"{parentPath}/{elem1.LocalName}[{newIdx1}]", $"{parentPath}/{elem2.LocalName}[{newIdx2}]");
     }
 
+    // Re-point every relationship-backed reference (r:embed / r:id / r:link) in
+    // a freshly cloned element from the source part's relationship ids to
+    // equivalents on the target part. Part-based targets (images, media,
+    // charts, OLE) are shared via a fresh relationship to the same part;
+    // hyperlink / external targets get an equivalent external relationship.
+    // No-op when the two parts are the same (the id already resolves there).
+    private static void RehomeCrossPartRelationships(
+        OpenXmlElement clone, OpenXmlPart sourcePart, OpenXmlPart targetPart)
+    {
+        if (ReferenceEquals(sourcePart, targetPart)) return;
+        const string rNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        foreach (var el in clone.Descendants().Prepend(clone).ToList())
+        {
+            foreach (var attr in el.GetAttributes().ToList())
+            {
+                if (attr.NamespaceUri != rNs || string.IsNullOrEmpty(attr.Value)) continue;
+                var oldRid = attr.Value;
+                string? newRid = null;
+
+                OpenXmlPart? refPart = null;
+                try { refPart = sourcePart.GetPartById(oldRid); } catch { }
+                if (refPart != null)
+                {
+                    try { newRid = targetPart.GetIdOfPart(refPart); }
+                    catch (ArgumentException) { newRid = targetPart.CreateRelationshipToPart(refPart); }
+                }
+                else if (sourcePart.HyperlinkRelationships.FirstOrDefault(r => r.Id == oldRid) is { } hl)
+                {
+                    newRid = targetPart.AddHyperlinkRelationship(hl.Uri, hl.IsExternal).Id;
+                }
+                else if (sourcePart.ExternalRelationships.FirstOrDefault(r => r.Id == oldRid) is { } ext)
+                {
+                    newRid = targetPart.AddExternalRelationship(ext.RelationshipType, ext.Uri).Id;
+                }
+
+                if (newRid != null && newRid != oldRid)
+                    el.SetAttribute(new DocumentFormat.OpenXml.OpenXmlAttribute(
+                        attr.Prefix, attr.LocalName, attr.NamespaceUri, newRid));
+            }
+        }
+    }
+
     public string CopyFrom(string sourcePath, string targetParentPath, InsertPosition? position)
+        => MarkModified(() => CopyFromCore(sourcePath, targetParentPath, position));
+
+    private string CopyFromCore(string sourcePath, string targetParentPath, InsertPosition? position)
     {
         using var _bodyCacheGuard = new BodyCacheGuard(this); // invalidate caches on return (AFTER the mutation)
         // Virtual table column clone — same-table only.
@@ -1563,6 +1774,18 @@ public partial class WordHandler
             throw new ArgumentException(
                 $"Cannot clone '{sourcePath}': equation content lives inside a paragraph; clone /body/p[N] instead.");
         }
+        // A wpg group (a `diagram`) lives inside <w:drawing>/<wp:anchor> in a
+        // run, not as a direct <w:body> child. Cloning the bare <wpg:wgp> drops
+        // a schema-invalid group straight under the body (Word repairs/rejects
+        // the file). Direct the user to clone the containing paragraph, which
+        // duplicates the whole drawing with fresh docPr/paraId ids correctly.
+        // Mirrors the oMathPara / oMath rejection above.
+        if (element.LocalName == "wgp"
+            && element.NamespaceUri == "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup")
+        {
+            throw new ArgumentException(
+                $"Cannot clone '{sourcePath}': a diagram group lives inside a paragraph; clone the containing paragraph (e.g. /body/p[N]) instead.");
+        }
 
         OpenXmlElement targetParent;
         if (targetParentPath is "/" or "" or "/body")
@@ -1613,6 +1836,20 @@ public partial class WordHandler
             p.TextId = GenerateParaId();
         }
 
+        // Regenerate sdt ids on cloned content controls. CloneNode copies the
+        // source <w:sdtPr><w:id> verbatim, and Ensure*Ids does not run after a
+        // typed mutation, so without this an `add --from` of an sdt (or content
+        // containing one) lands a duplicate sdt id on disk. Mirrors the paraId /
+        // bookmark regen below. NextSdtId scans the whole doc for max+1 (the
+        // clone is not inserted yet), then we increment for each nested sdt.
+        var sdtIdsInClone = clone.Descendants<SdtId>().ToArray();
+        if (sdtIdsInClone.Length > 0)
+        {
+            var nextSdtId = NextSdtId();
+            foreach (var sid in sdtIdsInClone)
+                sid.Val = nextSdtId++;
+        }
+
         // Regenerate bookmark ids/names so a cloned paragraph containing
         // <w:bookmarkStart>/<w:bookmarkEnd> doesn't introduce duplicate
         // numeric ids or duplicate names (the latter silently breaks
@@ -1620,12 +1857,18 @@ public partial class WordHandler
         var docBody = _doc.MainDocumentPart?.Document?.Body;
         if (docBody != null)
         {
-            var existingIds = docBody.Descendants<BookmarkStart>()
+            // Scan bookmarks across every part (body + headers + footers +
+            // footnotes + endnotes + comments), not just body, so a clone copied
+            // into a header/note can't collide with a bookmark elsewhere.
+            var mainForCopy = _doc.MainDocumentPart!;
+            var allOtherStarts = EnumerateContentRoots(mainForCopy)
+                .SelectMany(r => r.Descendants<BookmarkStart>())
                 .Where(b => !ReferenceEquals(b, clone) && !b.Ancestors().Contains(clone))
+                .ToList();
+            var existingIds = allOtherStarts
                 .Select(b => int.TryParse(b.Id?.Value, out var id) ? id : 0);
             var existingNames = new HashSet<string>(
-                docBody.Descendants<BookmarkStart>()
-                    .Where(b => !ReferenceEquals(b, clone) && !b.Ancestors().Contains(clone))
+                allOtherStarts
                     .Select(b => b.Name?.Value ?? "")
                     .Where(n => n.Length > 0));
             var nextId = existingIds.Any() ? existingIds.Max() + 1 : 1;
@@ -1743,6 +1986,15 @@ public partial class WordHandler
             }
         }
 
+        // #265-class fix: a clone copied into a DIFFERENT package part
+        // (header/footer has its own .rels) still carries the SOURCE part's
+        // relationship ids on its r:embed / r:id / r:link references — a
+        // picture, hyperlink, chart or OLE cloned from the body into a header
+        // would dangle, which `validate` cannot see and Word offers to repair.
+        // Re-home the references onto the target part. No-op for the common
+        // body->body clone, where source and target share a part.
+        RehomeCrossPartRelationships(clone, ResolveHostPart(element), ResolveHostPart(targetParent));
+
         // Handle find: anchor sentinel up front — Add() uses AddAtFindPosition
         // to split the paragraph at a text-match point, but CopyFrom has no
         // analogous split-based insertion path. The common case (e.g. cloning
@@ -1774,7 +2026,7 @@ public partial class WordHandler
 
                 SaveDoc();
                 var fSiblings = targetParent.ChildElements.Where(e => e.LocalName == clone.LocalName).ToList();
-                var fNewIdx = fSiblings.IndexOf(clone) + 1;
+                var fNewIdx = PathIndex.FromArrayIndex(fSiblings.IndexOf(clone));
                 return $"{targetParentPath}/{clone.LocalName}[{fNewIdx}]";
             }
         }
@@ -1784,12 +2036,32 @@ public partial class WordHandler
         // anchor-based positions and always appended.
         var index = ResolveAnchorPosition(targetParent, targetParentPath, position);
 
-        InsertAtPosition(targetParent, clone, index);
+        // CONSISTENCY(table-row-anchor): for a row anchor inside a <w:tbl>,
+        // ResolveAnchorPosition returns a ROW-ONLY index (the AddRow contract),
+        // not an offset into ChildElements. InsertAtPosition indexes
+        // ChildElements, where tblPr / tblGrid precede the rows, so the clone
+        // landed two rows early (`--from tr[4] --after tr[4]` produced tr[3])
+        // and the reported path matched the wrong spot, with no error. Insert a
+        // cloned row in row space instead.
+        if (targetParent is Table rowTable && clone is TableRow && index.HasValue)
+        {
+            var rows = rowTable.Elements<TableRow>().ToList();
+            if (index.Value >= 0 && index.Value < rows.Count)
+                rows[index.Value].InsertBeforeSelf(clone);
+            else if (rows.Count > 0)
+                rows[^1].InsertAfterSelf(clone);
+            else
+                AppendToParent(rowTable, clone);
+        }
+        else
+        {
+            InsertAtPosition(targetParent, clone, index);
+        }
 
         SaveDoc();
 
         var siblings = targetParent.ChildElements.Where(e => e.LocalName == clone.LocalName).ToList();
-        var newIdx = siblings.IndexOf(clone) + 1;
+        var newIdx = PathIndex.FromArrayIndex(siblings.IndexOf(clone));
         return $"{targetParentPath}/{clone.LocalName}[{newIdx}]";
     }
 
@@ -2303,7 +2575,7 @@ public partial class WordHandler
         var tables = body.Elements<Table>().ToList();
         if (tableIdx < 1 || tableIdx > tables.Count)
             throw new ArgumentException($"Table {tableIdx} not found at /body (total: {tables.Count})");
-        var table = tables[tableIdx - 1];
+        var table = tables[PathIndex.ToArrayIndex(tableIdx)];
         var grid = table.GetFirstChild<TableGrid>()
             ?? throw new InvalidOperationException("Table has no <w:tblGrid>");
         return (table, grid);
@@ -2324,24 +2596,54 @@ public partial class WordHandler
         return null;
     }
 
-    private static void GuardNoMergesInColumn(Table table, int colIdx, string action)
+    // BUG-COLOP-GRIDIDX: column add/remove/move/copy address cells by their
+    // ORDINAL position in the row (cells[PathIndex.ToArrayIndex(colIdx)]). That equals the grid slot
+    // ONLY when no preceding cell in the row horizontally spans (gridSpan). A
+    // gridSpan before the target column shifts the ordinal, so the op silently
+    // targets the WRONG cell — removing/marking/cloning a different column's
+    // data (data corruption). A gridSpan/vMerge AT the target slot likewise
+    // can't be column-addressed. Detect both per row and reject (the callers'
+    // contract is already "unmerge before column-level operations"), turning
+    // silent corruption into a safe, actionable error. Same class as the
+    // tcW-from-grid derivation fix (cell ordinal ≠ grid column index).
+    private static void GuardColumnSlotAddressable(Table table, int slot, string action)
     {
-        // gridSpan/vMerge in the affected column slot would silently break.
+        int human = slot + 1;
         foreach (var row in table.Elements<TableRow>())
         {
-            var cells = row.Elements<TableCell>().ToList();
-            if (colIdx - 1 < cells.Count)
+            var tcs = row.Elements<TableCell>().ToList();
+            if (tcs.Count == 0) continue;
+            int acc = 0;
+            bool found = false;
+            for (int ord = 0; ord < tcs.Count; ord++)
             {
-                var tc = cells[colIdx - 1];
-                var tcPr = tc.GetFirstChild<TableCellProperties>();
-                var span = tcPr?.GetFirstChild<GridSpan>()?.Val?.Value ?? 1;
-                if (span > 1 || tcPr?.GetFirstChild<VerticalMerge>() != null)
-                    throw new ArgumentException(
-                        $"Cannot {action} column {colIdx}: a row contains a merged cell (gridSpan/vMerge) " +
-                        "spanning that column. Unmerge before performing column-level operations.");
+                var tcPr = tcs[ord].GetFirstChild<TableCellProperties>();
+                int span = tcPr?.GetFirstChild<GridSpan>()?.Val?.Value ?? 1;
+                if (slot >= acc && slot < acc + span)
+                {
+                    found = true;
+                    if (span > 1 || tcPr?.GetFirstChild<VerticalMerge>() != null)
+                        throw new ArgumentException(
+                            $"Cannot {action} column {human}: a row contains a merged cell (gridSpan/vMerge) " +
+                            "spanning that column. Unmerge before performing column-level operations.");
+                    if (ord != slot)
+                        throw new ArgumentException(
+                            $"Cannot {action} column {human}: a row contains a horizontally merged cell before " +
+                            "that column, so the column cannot be addressed by position. Unmerge before " +
+                            "performing column-level operations.");
+                    break;
+                }
+                acc += span;
             }
+            if (!found)
+                throw new ArgumentException(
+                    $"Cannot {action} column {human}: a row does not cleanly span that column (merged cells " +
+                    "present). Unmerge before performing column-level operations.");
         }
     }
+
+    private static void GuardNoMergesInColumn(Table table, int colIdx, string action)
+        => GuardColumnSlotAddressable(table, colIdx - 1, action);
 
     private void RemoveTableColumn(Match colMatch)
     {
@@ -2354,12 +2656,12 @@ public partial class WordHandler
 
         GuardNoMergesInColumn(table, colIdx, "remove");
 
-        gridCols[colIdx - 1].Remove();
+        gridCols[PathIndex.ToArrayIndex(colIdx)].Remove();
         foreach (var row in table.Elements<TableRow>())
         {
             var cells = row.Elements<TableCell>().ToList();
             if (colIdx - 1 < cells.Count)
-                cells[colIdx - 1].Remove();
+                cells[PathIndex.ToArrayIndex(colIdx)].Remove();
         }
     }
 
@@ -2404,7 +2706,7 @@ public partial class WordHandler
         if (targetIdx == -1)
             return $"/body/tbl[{tableIdx}]/col[{colIdx}]";
 
-        var movingGridCol = gridCols[colIdx - 1];
+        var movingGridCol = gridCols[PathIndex.ToArrayIndex(colIdx)];
         movingGridCol.Remove();
         var movingCells = new List<TableCell>();
         foreach (var row in table.Elements<TableRow>())
@@ -2412,8 +2714,8 @@ public partial class WordHandler
             var cells = row.Elements<TableCell>().ToList();
             if (colIdx - 1 < cells.Count)
             {
-                movingCells.Add(cells[colIdx - 1]);
-                cells[colIdx - 1].Remove();
+                movingCells.Add(cells[PathIndex.ToArrayIndex(colIdx)]);
+                cells[PathIndex.ToArrayIndex(colIdx)].Remove();
             }
             else
             {
@@ -2440,7 +2742,7 @@ public partial class WordHandler
 
         SaveDoc();
         var newGridCols = grid.Elements<GridColumn>().ToList();
-        var newColIdx = newGridCols.IndexOf(movingGridCol) + 1;
+        var newColIdx = PathIndex.FromArrayIndex(newGridCols.IndexOf(movingGridCol));
         return $"/body/tbl[{tableIdx}]/col[{newColIdx}]";
     }
 
@@ -2466,13 +2768,13 @@ public partial class WordHandler
 
         var targetIdx = ResolveSameTableColumnAnchor(position, tableIdx, sourceColIdx: null);
 
-        var clonedGridCol = (GridColumn)gridCols[colIdx - 1].CloneNode(true);
+        var clonedGridCol = (GridColumn)gridCols[PathIndex.ToArrayIndex(colIdx)].CloneNode(true);
         var clonedCells = new List<TableCell>();
         foreach (var row in table.Elements<TableRow>())
         {
             var cells = row.Elements<TableCell>().ToList();
             clonedCells.Add(colIdx - 1 < cells.Count
-                ? (TableCell)cells[colIdx - 1].CloneNode(true)
+                ? (TableCell)cells[PathIndex.ToArrayIndex(colIdx)].CloneNode(true)
                 : new TableCell(new Paragraph()));
         }
 
@@ -2500,7 +2802,7 @@ public partial class WordHandler
 
         SaveDoc();
         var newGridCols = grid.Elements<GridColumn>().ToList();
-        var newColIdx = newGridCols.IndexOf(clonedGridCol) + 1;
+        var newColIdx = PathIndex.FromArrayIndex(newGridCols.IndexOf(clonedGridCol));
         return $"/body/tbl[{tableIdx}]/col[{newColIdx}]";
     }
 }

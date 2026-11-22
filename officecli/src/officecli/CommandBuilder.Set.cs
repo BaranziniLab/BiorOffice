@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.CommandLine;
@@ -31,9 +31,23 @@ static partial class CommandBuilder
 
         setCommand.SetAction(result => { var json = result.GetValue(jsonOption); return SafeRun(() =>
         {
+            // JSON mode: collect Core-layer advisory warnings (sites too deep
+            // to reach this command's local warning lists, e.g. the number-
+            // format check in ExcelStyleManager) so WrapEnvelope* folds them
+            // into warnings[]. CONSISTENCY(numfmt-warning): resident-routed
+            // commands get the same via ResidentServer.BuildWarnings.
+            if (json) OfficeCli.Core.WarningContext.Begin();
             var file = result.GetValue(setFileArg)!;
-            var path = result.GetValue(setPathArg)!;
+            var path = MsysPathHint.Restore(result.GetValue(setPathArg)!)!;
             var props = result.GetValue(propsOpt);
+            // TreatUnmatchedTokensAsErrors=false lets a bare key=value be
+            // reported as a missing --prop; anything else that is unmatched is
+            // an unknown option and must not vanish with exit 0 (add already
+            // does both — set did neither).
+            var setUnmatchedKv = DetectUnmatchedKeyValues(result);
+            foreach (var kv in setUnmatchedKv)
+                Console.Error.WriteLine($"WARNING: Bare property '{kv}' ignored. Did you mean: --prop {kv}");
+            RejectUnknownOptionTokens(result, setUnmatchedKv);
             var findFlag = result.GetValue(findOpt);
             var replaceFlag = result.GetValue(replaceOpt);
             var force = result.GetValue(forceOption);
@@ -210,186 +224,11 @@ static partial class CommandBuilder
             var properties = ParsePropsArray(props);
 
             using var handler = DocumentHandlerFactory.Open(file.FullName, editable: true);
+            using var deferredOut = OfficeCli.Core.DeferredStdout.Begin(handler); // #493: print only after the save lands
 
-            var unsupported = handler.Set(path, properties);
-
-            // Scope the unsupported-prop fuzzy-suggestion pool by handler type
-            // so e.g. Excel pivot errors don't suggest PPTX-only keys like
-            // 'rotation' for an unknown 'location' prop (R2-4).
-            string? suggestionScope = handler switch
-            {
-                OfficeCli.Handlers.ExcelHandler => "excel",
-                OfficeCli.Handlers.WordHandler => "word",
-                OfficeCli.Handlers.PowerPointHandler => "pptx",
-                _ => null,
-            };
-
-            // Auto-correct: attempt to fix unsupported properties with Levenshtein distance == 1
-            var autoCorrected = new List<(string Original, string Corrected, string Value)>();
-            var stillUnsupported = new List<string>();
-            foreach (var u in unsupported)
-            {
-                var rawKey = u.Contains(' ') ? u[..u.IndexOf(' ')] : u;
-                if (properties.TryGetValue(rawKey, out var val))
-                {
-                    var (suggestion, dist, isUnique) = SuggestPropertyWithDistance(rawKey, suggestionScope);
-                    if (suggestion != null && dist == 1 && isUnique)
-                    {
-                        // Auto-correct: re-apply with corrected key
-                        var correctedProps = new Dictionary<string, string> { [suggestion] = val };
-                        var retryUnsupported = handler.Set(path, correctedProps);
-                        if (retryUnsupported.Count == 0)
-                        {
-                            autoCorrected.Add((rawKey, suggestion, val));
-                            continue;
-                        }
-                    }
-                }
-                stillUnsupported.Add(u);
-            }
-
-            // unsupported entries may contain help text like "key (valid props: ...)"
-            // or "key=value (reason)" (e.g. geometry=invalid_preset). Trim trailing
-            // help text on the first space, then split on '=' so the membership
-            // test matches the raw property key in `properties`.
-            var unsupportedKeys = stillUnsupported.Select(u =>
-            {
-                var head = u.Contains(' ') ? u[..u.IndexOf(' ')] : u;
-                var eq = head.IndexOf('=');
-                return eq >= 0 ? head[..eq] : head;
-            }).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var autoCorrectedKeys = autoCorrected.Select(ac => ac.Original).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var applied = properties.Where(kv => !unsupportedKeys.Contains(kv.Key) && !autoCorrectedKeys.Contains(kv.Key)).ToList();
-            // Include auto-corrected props in applied list with the corrected key name
-            foreach (var ac in autoCorrected)
-                applied.Add(new KeyValuePair<string, string>(ac.Corrected, ac.Value));
-
-            // Get find match count if applicable.
-            // CONSISTENCY(find-match-count): mirrored in ResidentServer.ExecuteSet.
-            // The resident path is hit whenever a resident process is open
-            // (which `create` does by default), so both sites must surface
-            // findMatchCount + zero_matches warning identically.
-            int? findMatchCount = null;
-            if (properties.ContainsKey("find"))
-            {
-                findMatchCount = handler switch
-                {
-                    OfficeCli.Handlers.WordHandler wh => wh.LastFindMatchCount,
-                    OfficeCli.Handlers.PowerPointHandler ph => ph.LastFindMatchCount,
-                    OfficeCli.Handlers.ExcelHandler eh => eh.LastFindMatchCount,
-                    _ => null
-                };
-            }
-
-            // CONSISTENCY(selector-set): echo how many elements a multi-match
-            // selector set touched so a Sheet1!row[工资>5000]-style change shows
-            // its scope. Single-target paths (count 1) stay quiet.
-            int? selectorCount = !isSelectorSet ? null : handler switch
-            {
-                OfficeCli.Handlers.WordHandler wh => wh.LastSelectorSetCount,
-                OfficeCli.Handlers.PowerPointHandler ph => ph.LastSelectorSetCount,
-                OfficeCli.Handlers.ExcelHandler eh => eh.LastSelectorSetCount,
-                _ => null
-            };
-
-            var message = applied.Count > 0
-                ? $"Updated {path}: {string.Join(", ", applied.Select(kv => $"{kv.Key}={kv.Value}"))}"
-                  + (findMatchCount.HasValue ? $" ({findMatchCount.Value} matched)" : "")
-                  + (selectorCount > 1 ? $" ({selectorCount} elements matched)" : "")
-                : $"Error: No properties applied to {path}";
-
-            // Check if position-related props were changed → show coordinates + overlap warning
-            var positionChanged = applied.Any(kv => PositionKeys.Contains(kv.Key));
-            string? setSpatialLine = null;
-            var setOverlaps = new List<string>();
-            if (positionChanged)
-            {
-                setSpatialLine = GetPptSpatialLine(handler, path);
-                if (setSpatialLine != null) setOverlaps = CheckPositionOverlap(handler, path);
-            }
-
-            if (json)
-            {
-                var allWarnings = new List<OfficeCli.Core.CliWarning>();
-                if (findMatchCount is 0)
-                {
-                    allWarnings.Add(new OfficeCli.Core.CliWarning
-                    {
-                        Message = $"find pattern matched 0 occurrences at {path} — original text may have been edited or the path is wrong",
-                        Code = "zero_matches",
-                        Suggestion = "verify the path still resolves and the find text is current"
-                    });
-                }
-                foreach (var ac in autoCorrected)
-                {
-                    allWarnings.Add(new OfficeCli.Core.CliWarning
-                    {
-                        Message = $"Auto-corrected '{ac.Original}' to '{ac.Corrected}'",
-                        Code = "auto_corrected",
-                        Suggestion = ac.Corrected
-                    });
-                }
-                foreach (var p in stillUnsupported)
-                {
-                    var suggestion = SuggestPropertyScoped(p, suggestionScope);
-                    allWarnings.Add(new OfficeCli.Core.CliWarning
-                    {
-                        Message = suggestion != null ? $"Unsupported property: {p} (did you mean: {suggestion}?)" : $"Unsupported property: {p}",
-                        Code = "unsupported_property",
-                        Suggestion = suggestion
-                    });
-                }
-                if (setOverlaps.Count > 0)
-                {
-                    allWarnings.Add(new OfficeCli.Core.CliWarning
-                    {
-                        Message = $"Same position as {string.Join(", ", setOverlaps)}",
-                        Code = "position_overlap",
-                        Suggestion = "Use different x/y values to avoid overlap"
-                    });
-                }
-                var setOverflow = CheckTextOverflow(handler, path);
-                if (setOverflow != null)
-                {
-                    allWarnings.Add(new OfficeCli.Core.CliWarning
-                    {
-                        Message = setOverflow,
-                        Code = "text_overflow",
-                        Suggestion = "Increase shape height/width, reduce font size, or shorten text"
-                    });
-                }
-                if (handler is OfficeCli.Handlers.WordHandler setWhWarn)
-                {
-                    foreach (var w in setWhWarn.LastSetWarnings)
-                        allWarnings.Add(new OfficeCli.Core.CliWarning { Message = w, Code = "advisory" });
-                }
-                var outputMsg = setSpatialLine != null ? $"{message}\n  {setSpatialLine}" : message;
-                bool allFailed = applied.Count == 0 && (stillUnsupported.Count > 0 || unsupported.Count > 0);
-                Console.WriteLine(allFailed
-                    ? OutputFormatter.WrapEnvelopeError(outputMsg, allWarnings.Count > 0 ? allWarnings : null)
-                    : OutputFormatter.WrapEnvelopeText(outputMsg, allWarnings.Count > 0 ? allWarnings : null, findMatchCount));
-            }
-            else
-            {
-                foreach (var ac in autoCorrected)
-                    Console.Error.WriteLine($"WARNING: Auto-corrected '{ac.Original}' to '{ac.Corrected}'");
-                Console.WriteLine(message);
-                if (findMatchCount is 0)
-                    Console.Error.WriteLine($"WARNING: find pattern matched 0 occurrences at {path}");
-                if (setSpatialLine != null) Console.WriteLine($"  {setSpatialLine}");
-                if (setOverlaps.Count > 0)
-                    Console.Error.WriteLine($"  WARNING: Same position as {string.Join(", ", setOverlaps)}");
-                var setOverflowPlain = CheckTextOverflow(handler, path);
-                if (setOverflowPlain != null)
-                    Console.Error.WriteLine($"  WARNING: {setOverflowPlain}");
-                if (stillUnsupported.Count > 0)
-                    Console.Error.WriteLine(FormatUnsupported(stillUnsupported, suggestionScope));
-                if (handler is OfficeCli.Handlers.WordHandler setWhWarnPlain)
-                {
-                    foreach (var w in setWhWarnPlain.LastSetWarnings)
-                        Console.Error.WriteLine($"  WARNING: {w}");
-                }
-            }
+            var outcome = RunSet(handler, file.FullName, path, properties, json, isSelectorSet);
+            var stillUnsupported = outcome.Unsupported;
+            var suggestionScope = outcome.SuggestionScope;
             NotifyWatch(handler, file.FullName, path);
 
             // BUG-BT-R5-01: apply the same prop set to the remaining selected
@@ -416,8 +255,7 @@ static partial class CommandBuilder
                 if (extraStillUnsupported && stillUnsupported.Count == 0) return 2;
             }
 
-            if (stillUnsupported.Count > 0) return 2;
-            return 0;
+            return outcome.ExitCode;
         }, json); });
 
         return setCommand;

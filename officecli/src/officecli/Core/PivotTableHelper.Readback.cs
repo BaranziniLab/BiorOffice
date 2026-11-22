@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text;
@@ -72,7 +72,7 @@ internal static partial class PivotTableHelper
             if (names.Count > 0)
                 // R4-1: canonical key matches input ('rows=' on Add/Set).
                 // Legacy 'rowFields' output key removed in favor of single
-                // canonical key per CLAUDE.md "Canonical DocumentNode.Format Rules".
+                // canonical key per the project conventions "Canonical DocumentNode.Format Rules".
                 node.Format["rows"] = string.Join(",", names);
         }
 
@@ -94,7 +94,7 @@ internal static partial class PivotTableHelper
             if (names.Count > 0)
                 // R2-3: canonical key matches input ('filters=' on Add/Set).
                 // Legacy 'filterFields' output key removed in favor of single
-                // canonical key per CLAUDE.md "Canonical DocumentNode.Format Rules".
+                // canonical key per the project conventions "Canonical DocumentNode.Format Rules".
                 node.Format["filters"] = string.Join(",", names);
         }
 
@@ -110,7 +110,13 @@ internal static partial class PivotTableHelper
                 var dfName = df.Name?.Value ?? "";
                 var dfFunc = df.Subtotal?.InnerText ?? "sum";
                 var dfField = df.Field?.Value ?? 0;
+                // dataField{N} keeps its documented name:func:fieldIdx shape
+                // (Set values= and existing Get consumers depend on it). But
+                // also expose the RESOLVED source field name so the dump batch
+                // emitter can build a replayable values= — a bare index breaks
+                // replay when field positions differ in the rebuilt cache.
                 node.Format[$"dataField{i + 1}"] = $"{dfName}:{dfFunc}:{dfField}";
+                node.Format[$"dataField{i + 1}.srcField"] = ResolveFieldName((uint)dfField);
                 // CONSISTENCY(canonical-format-key): showDataAs round-trips
                 // through its own structured Format key rather than being
                 // packed into the dataField{N} colon string. Existing
@@ -192,6 +198,28 @@ internal static partial class PivotTableHelper
                     if (repeatLabels) break;
                 }
             }
+            // Fallback: AddTable writes the per-field x14:pivotField
+            // fillDownLabels="1" ext on outer row fields (not the
+            // definition-level fillDownLabelsDefault that Set writes), so a
+            // pivot created with repeatLabels=true would otherwise read back
+            // as absent — a round-trip gap. Surface it from either place.
+            if (!repeatLabels && pivotDef.PivotFields != null)
+            {
+                foreach (var pf in pivotDef.PivotFields.Elements<PivotField>())
+                {
+                    var pfExtLst = pf.GetFirstChild<PivotFieldExtensionList>();
+                    if (pfExtLst == null) continue;
+                    foreach (var ext in pfExtLst.Elements<PivotFieldExtension>())
+                        foreach (var child in ext.ChildElements)
+                        {
+                            if (child.LocalName != "pivotField") continue;
+                            var a = child.GetAttributes()
+                                .FirstOrDefault(x => x.LocalName == "fillDownLabels");
+                            if (a.Value == "1") { repeatLabels = true; break; }
+                        }
+                    if (repeatLabels) break;
+                }
+            }
             if (repeatLabels)
                 node.Format["repeatLabels"] = "true";
         }
@@ -219,7 +247,7 @@ internal static partial class PivotTableHelper
         // R11-3: Grand totals readback. Both attributes default to true in
         // OOXML, so emit "true" when absent (default) and reflect explicit
         // false. Canonical key matches Add/Set input ('rowGrandTotals' /
-        // 'colGrandTotals') per CLAUDE.md canonical Format rules.
+        // 'colGrandTotals') per the project conventions canonical Format rules.
         node.Format["rowGrandTotals"] = (pivotDef.RowGrandTotals?.Value ?? true) ? "true" : "false";
         node.Format["colGrandTotals"] = (pivotDef.ColumnGrandTotals?.Value ?? true) ? "true" : "false";
 

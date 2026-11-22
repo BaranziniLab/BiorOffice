@@ -15,6 +15,9 @@ capabilities:
 Every document is verified by reading content back (computed formula values,
 outlines) and running OpenXML validation. Exits non-zero on any failure.
 
+OfficeCLI 1.0.163's single MCP tool takes one argument, `command`: an officecli
+command line, here always sent as a pre-split argv array.
+
 Usage:  python3 scripts/functional_test.py <extension-dir> [output-dir]
 """
 
@@ -62,7 +65,8 @@ class MCP:
             if msg.get("id") == self._id:
                 return msg
 
-    def call(self, **arguments):
+    def cli(self, *argv):
+        arguments = {"command": [str(a) for a in argv]}
         msg = self._rpc("tools/call", {"name": "officecli", "arguments": arguments})
         if "error" in msg:
             raise RuntimeError(f"RPC error: {msg['error']}")
@@ -72,8 +76,19 @@ class MCP:
             raise RuntimeError(f"tool error for {arguments}: {text}")
         return text
 
+    def tools(self):
+        return self._rpc("tools/list", {})["result"]["tools"]
+
     def close(self):
         self.p.terminate()
+
+
+def P(*pairs):
+    """--prop key=value pairs as argv."""
+    out = []
+    for pair in pairs:
+        out += ["--prop", pair]
+    return out
 
 
 def check(label, condition, detail=""):
@@ -86,31 +101,28 @@ def check(label, condition, detail=""):
 def test_powerpoint(mcp):
     print("\n=== PowerPoint ===")
     f = str(OUT_DIR / "quarterly-review.pptx")
-    mcp.call(command="create", file=f)
-    mcp.call(command="add", file=f, parent="/", type="slide",
-             props=["title=Q4 2026 Business Review", "background=1A1A2E"])
-    mcp.call(command="add", file=f, parent="/slide[1]", type="shape",
-             props=["text=Prepared by BiorOffice", "x=2cm", "y=10cm", "w=20cm", "h=2cm",
-                    "size=18", "color=AAAAEE", "align=center"])
-    mcp.call(command="add", file=f, parent="/", type="slide",
-             props=["title=Revenue Highlights", "background=1A1A2E"])
-    mcp.call(command="add", file=f, parent="/slide[2]", type="shape",
-             props=["text=Revenue grew 25% year-over-year\\nGross margin improved to 62%",
-                    "x=2cm", "y=4cm", "w=21cm", "h=5cm", "size=22", "color=FFFFFF"])
-    mcp.call(command="add", file=f, parent="/slide[2]", type="table",
-             props=["rows=3", "cols=3", "x=2cm", "y=10cm", "w=20cm"])
-    mcp.call(command="add", file=f, parent="/", type="slide", props=["title=Outlook"])
-    mcp.call(command="add", file=f, parent="/slide[3]", type="notes",
-             props=["text=Close with the 2027 expansion plan."])
+    mcp.cli("create", f)
+    mcp.cli("add", f, "/", "--type", "slide", *P("title=Q4 2026 Business Review", "background=1A1A2E"))
+    mcp.cli("add", f, "/slide[1]", "--type", "shape",
+            *P("text=Prepared by BiorOffice", "x=2cm", "y=10cm", "w=20cm", "h=2cm",
+               "size=18", "color=AAAAEE", "align=center"))
+    mcp.cli("add", f, "/", "--type", "slide", *P("title=Revenue Highlights", "background=1A1A2E"))
+    mcp.cli("add", f, "/slide[2]", "--type", "shape",
+            *P("text=Revenue grew 25% year-over-year\\nGross margin improved to 62%",
+               "x=2cm", "y=4cm", "w=21cm", "h=5cm", "size=22", "color=FFFFFF"))
+    mcp.cli("add", f, "/slide[2]", "--type", "table", *P("rows=3", "cols=3", "x=2cm", "y=10cm", "w=20cm"))
+    mcp.cli("add", f, "/", "--type", "slide", *P("title=Outlook"))
+    mcp.cli("add", f, "/slide[3]", "--type", "notes", *P("text=Close with the 2027 expansion plan."))
+    mcp.cli("save", f)
 
-    outline = mcp.call(command="view", file=f, mode="outline")
+    outline = mcp.cli("view", f, "outline")
     check("3 slides present", "Slide 3" in outline, outline[:200])
     check("title on slide 1", "Q4 2026 Business Review" in outline, outline[:200])
-    slide_text = mcp.call(command="view", file=f, mode="text")
+    slide_text = mcp.cli("view", f, "text")
     check("content text on slide 2", "Revenue grew 25%" in slide_text, slide_text[:300])
-    shapes = mcp.call(command="get", file=f, path="/slide[2]", depth=1)
+    shapes = mcp.cli("get", f, "/slide[2]", "--depth", "1")
     check("table added to slide 2", "table" in shapes.lower(), shapes[:300])
-    validation = mcp.call(command="validate", file=f)
+    validation = mcp.cli("validate", f)
     check("pptx OpenXML valid", "invalid" not in validation.lower(), validation[:200])
     check("pptx file exists on disk", Path(f).stat().st_size > 5000)
 
@@ -118,42 +130,36 @@ def test_powerpoint(mcp):
 def test_word(mcp):
     print("\n=== Word ===")
     f = str(OUT_DIR / "annual-report.docx")
-    mcp.call(command="create", file=f)
-    mcp.call(command="add", file=f, parent="/body", type="paragraph",
-             props=["text=Annual Report 2026", "style=Title"])
-    mcp.call(command="add", file=f, parent="/body", type="paragraph",
-             props=["text=Executive Summary", "style=Heading1"])
-    mcp.call(command="add", file=f, parent="/body", type="paragraph",
-             props=["text=Revenue increased by 25% year-over-year, driven by strong product adoption."])
+    mcp.cli("create", f)
+    mcp.cli("add", f, "/body", "--type", "paragraph", *P("text=Annual Report 2026", "style=Title"))
+    mcp.cli("add", f, "/body", "--type", "paragraph", *P("text=Executive Summary", "style=Heading1"))
+    mcp.cli("add", f, "/body", "--type", "paragraph",
+            *P("text=Revenue increased by 25% year-over-year, driven by strong product adoption."))
     # Rich run formatting: bold + color the matched text
-    mcp.call(command="set", file=f, path="/body/p[3]",
-             props=["find=25%", "bold=true", "color=C00000"])
-    mcp.call(command="add", file=f, parent="/body", type="paragraph",
-             props=["text=Financial Results", "style=Heading1"])
-    mcp.call(command="add", file=f, parent="/body", type="table",
-             props=["rows=3", "cols=3", "style=TableGrid"])
-    mcp.call(command="set", file=f, path="/body/tbl[1]/tr[1]/tc[1]",
-             props=["text=Metric", "bold=true"])
-    mcp.call(command="set", file=f, path="/body/tbl[1]/tr[1]/tc[2]",
-             props=["text=2025", "bold=true"])
-    mcp.call(command="set", file=f, path="/body/tbl[1]/tr[2]/tc[1]", props=["text=Revenue ($M)"])
-    mcp.call(command="set", file=f, path="/body/tbl[1]/tr[2]/tc[2]", props=["text=128.4"])
-    mcp.call(command="add", file=f, parent="/", type="header", props=["text=BiorOffice Inc. — Confidential"])
-    mcp.call(command="add", file=f, parent="/", type="footer", props=["text=Annual Report 2026"])
-    mcp.call(command="add", file=f, parent="/body", type="paragraph",
-             props=["text=For more information visit "])
-    mcp.call(command="add", file=f, parent="/body/p[5]", type="hyperlink",
-             props=["text=our investor site", "url=https://example.com/investors"])
+    mcp.cli("set", f, "/body/p[3]", *P("find=25%", "bold=true", "color=C00000"))
+    mcp.cli("add", f, "/body", "--type", "paragraph", *P("text=Financial Results", "style=Heading1"))
+    mcp.cli("add", f, "/body", "--type", "table", *P("rows=3", "cols=3", "style=TableGrid"))
+    mcp.cli("set", f, "/body/tbl[1]/tr[1]/tc[1]", *P("text=Metric", "bold=true"))
+    mcp.cli("set", f, "/body/tbl[1]/tr[1]/tc[2]", *P("text=2025", "bold=true"))
+    mcp.cli("set", f, "/body/tbl[1]/tr[2]/tc[1]", *P("text=Revenue ($M)"))
+    mcp.cli("set", f, "/body/tbl[1]/tr[2]/tc[2]", *P("text=128.4"))
+    mcp.cli("add", f, "/", "--type", "header", *P("text=BiorOffice Inc. — Confidential"))
+    mcp.cli("add", f, "/", "--type", "footer", *P("text=Annual Report 2026"))
+    mcp.cli("add", f, "/body", "--type", "paragraph", *P("text=For more information visit "))
+    mcp.cli("add", f, "/body/p[5]", "--type", "hyperlink",
+            *P("text=our investor site", "url=https://example.com/investors"))
+    mcp.cli("save", f)
 
-    text = mcp.call(command="view", file=f, mode="text")
+    text = mcp.cli("view", f, "text")
     check("title text present", "Annual Report 2026" in text, text[:200])
     check("body paragraph present", "25% year-over-year" in text, text[:300])
-    cell = mcp.call(command="get", file=f, path="/body/tbl[1]/tr[2]/tc[1]")
+    cell = mcp.cli("get", f, "/body/tbl[1]/tr[2]/tc[1]")
     check("table cell content present", "Revenue ($M)" in cell, cell[:300])
-    annotated = mcp.call(command="view", file=f, mode="annotated")
-    check("heading style applied", "Heading1" in annotated, annotated[:400])
+    annotated = mcp.cli("view", f, "annotated")
+    heading = mcp.cli("get", f, "/body/p[2]")
+    check("heading style applied", "styleId=Heading1" in heading, heading[:400])
     check("bold find-format applied", "bold" in annotated.lower(), annotated[:400])
-    validation = mcp.call(command="validate", file=f)
+    validation = mcp.cli("validate", f)
     check("docx OpenXML valid", "invalid" not in validation.lower(), validation[:200])
     check("docx file exists on disk", Path(f).stat().st_size > 3000)
 
@@ -161,14 +167,14 @@ def test_word(mcp):
 def test_excel(mcp):
     print("\n=== Excel ===")
     f = str(OUT_DIR / "sales-model.xlsx")
-    mcp.call(command="create", file=f)
+    mcp.cli("create", f)
     # Lookup sheet
-    mcp.call(command="add", file=f, parent="/", type="sheet", props=["name=Rates"])
-    mcp.call(command="set", file=f, path="/Rates/A1", props=["value=Region"])
-    mcp.call(command="set", file=f, path="/Rates/B1", props=["value=Commission"])
+    mcp.cli("add", f, "/", "--type", "sheet", *P("name=Rates"))
+    mcp.cli("set", f, "/Rates/A1", *P("value=Region"))
+    mcp.cli("set", f, "/Rates/B1", *P("value=Commission"))
     for i, (region, rate) in enumerate([("North", 0.08), ("South", 0.10), ("East", 0.07), ("West", 0.12)], start=2):
-        mcp.call(command="set", file=f, path=f"/Rates/A{i}", props=[f"value={region}"])
-        mcp.call(command="set", file=f, path=f"/Rates/B{i}", props=[f"value={rate}"])
+        mcp.cli("set", f, f"/Rates/A{i}", *P(f"value={region}"))
+        mcp.cli("set", f, f"/Rates/B{i}", *P(f"value={rate}"))
     # Data sheet via batch (one save cycle)
     header = [
         {"command": "set", "path": "/Sheet1/A1", "props": {"value": "Region", "bold": "true", "fill": "1A1A2E", "color": "FFFFFF"}},
@@ -202,18 +208,17 @@ def test_excel(mcp):
         {"command": "set", "path": "/Sheet1/K1", "props": {"value": "WeightedPrice", "bold": "true"}},
         {"command": "set", "path": "/Sheet1/K2", "props": {"formula": "=SUMPRODUCT(B2:B6,C2:C6)/SUM(B2:B6)", "format": "0.00"}},
     ]
-    mcp.call(command="batch", file=f, commands=json.dumps(header + data + summary))
+    mcp.cli("batch", f, "--commands", json.dumps(header + data + summary))
     # Named range, conditional formatting, chart
-    mcp.call(command="add", file=f, parent="/", type="namedrange",
-             props=["name=TotalRevenue", "refersTo=Sheet1!$H$2"])
-    mcp.call(command="add", file=f, parent="/Sheet1", type="cf",
-             props=["range=D2:D6", "type=colorscale"])
-    mcp.call(command="add", file=f, parent="/Sheet1", type="chart",
-             props=["type=bar", "dataRange=Sheet1!A1:B6", "title=Units by Region", "anchor=H4:P20"])
+    mcp.cli("add", f, "/", "--type", "namedrange", *P("name=TotalRevenue", "refersTo=Sheet1!$H$2"))
+    mcp.cli("add", f, "/Sheet1", "--type", "cf", *P("range=D2:D6", "type=colorscale"))
+    mcp.cli("add", f, "/Sheet1", "--type", "chart",
+            *P("type=bar", "dataRange=Sheet1!A1:B6", "title=Units by Region", "anchor=H4:P20"))
+    mcp.cli("save", f)
 
     # Verify computed formula values
     def cell_value(path):
-        return mcp.call(command="get", file=f, path=path)
+        return mcp.cli("get", f, path)
 
     d2 = cell_value("/Sheet1/D2")            # 120*49.5 = 5940
     check("Revenue formula computed (D2=5940)", "5940" in d2, d2)
@@ -225,31 +230,50 @@ def test_excel(mcp):
     check("SUM total computed (H2=33308)", "33308" in h2, h2)
     i2 = cell_value("/Sheet1/I2")            # north 5940+2970 = 8910
     check("SUMIFS computed (I2=8910)", "8910" in i2, i2)
-    chart = mcp.call(command="get", file=f, path="/Sheet1", depth=1)
+    chart = mcp.cli("get", f, "/Sheet1", "--depth", "1")
     check("chart present on Sheet1", "chart" in chart.lower(), chart[:300])
-    validation = mcp.call(command="validate", file=f)
+    validation = mcp.cli("validate", f)
     check("xlsx OpenXML valid", "invalid" not in validation.lower(), validation[:200])
     check("xlsx file exists on disk", Path(f).stat().st_size > 5000)
 
 
 def test_dynamic_skills(mcp):
     print("\n=== Dynamic skill loading (load_skill) ===")
-    for name, marker in [("pptx", "pptx"), ("word", "word"), ("excel", "excel")]:
-        body = mcp.call(command="load_skill", name=name)
-        check(f"load_skill {name} returns guidance", len(body) > 500, f"{len(body)} chars")
+    catalog = mcp.cli("load_skill")
+    for name, marker in [("pptx", "slide"), ("word", "docx"), ("excel", "xlsx")]:
+        body = mcp.cli("load_skill", name)
+        check(f"load_skill {name} returns its own guidance",
+              len(body) > 2000 and body != catalog and marker in body.lower(), f"{len(body)} chars")
+
+
+def test_tool_surface(mcp):
+    print("\n=== Tool surface ===")
+    tools = mcp.tools()
+    check("exactly one tool, officecli", [t["name"] for t in tools] == ["officecli"], str([t["name"] for t in tools]))
+    schema = tools[0]["inputSchema"] if tools else {}
+    check("officecli takes a command line (string or argv array)",
+          schema.get("required") == ["command"] and "anyOf" in schema.get("properties", {}).get("command", {}),
+          json.dumps(schema)[:300])
 
 
 def main():
     print(f"Extension dir: {EXT_DIR}")
     print(f"Output dir:    {OUT_DIR}")
+    # The launcher must stop OfficeCLI's self-update and its rewrite of skill
+    # files installed for other agents under the home folder.
+    officecli_home = Path.home() / ".officecli"
+    home_state_before = officecli_home.exists()
     mcp = MCP(EXT_DIR)
     try:
+        test_tool_surface(mcp)
         test_dynamic_skills(mcp)
         test_powerpoint(mcp)
         test_word(mcp)
         test_excel(mcp)
     finally:
         mcp.close()
+    if not home_state_before:
+        check("engine wrote no ~/.officecli state", not officecli_home.exists(), str(officecli_home))
     print("\n" + "=" * 50)
     if FAILURES:
         print(f"RESULT: {len(FAILURES)} FAILURE(S)")

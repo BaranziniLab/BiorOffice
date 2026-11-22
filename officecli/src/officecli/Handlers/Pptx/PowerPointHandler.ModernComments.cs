@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using DocumentFormat.OpenXml;
@@ -151,7 +151,7 @@ public partial class PowerPointHandler
         if (!int.TryParse(m.Groups[2].Value, out var cmIdx)) return null;
         var slideParts = GetSlideParts().ToList();
         if (slideIdx < 1 || slideIdx > slideParts.Count) return null;
-        var slidePart = slideParts[slideIdx - 1];
+        var slidePart = slideParts[PathIndex.ToArrayIndex(slideIdx)];
         var all = EnumerateSlideModernComments(slidePart);
         if (cmIdx < 1 || cmIdx > all.Count) return null;
         var (cp, cm) = all[cmIdx - 1];
@@ -242,7 +242,7 @@ public partial class PowerPointHandler
         var slideParts = GetSlideParts().ToList();
         if (slideIdx < 1 || slideIdx > slideParts.Count)
             throw new ArgumentException($"Slide {slideIdx} not found (total: {slideParts.Count})");
-        var slidePart = slideParts[slideIdx - 1];
+        var slidePart = slideParts[PathIndex.ToArrayIndex(slideIdx)];
 
         var text = properties.GetValueOrDefault("text") ?? "";
         XmlTextValidator.ValidateOrThrow(text, "text");
@@ -286,7 +286,7 @@ public partial class PowerPointHandler
             replyLst.AppendChild(reply);
             part.CommentList!.Save();
 
-            var newRIdx = replyLst.Elements<CommentReply>().ToList().IndexOf(reply) + 1;
+            var newRIdx = PathIndex.FromArrayIndex(replyLst.Elements<CommentReply>().ToList().IndexOf(reply));
             return $"/slide[{slideIdx}]/modernComment[{resolvedParent.commentIdx}]/reply[{newRIdx}]";
         }
 
@@ -311,8 +311,8 @@ public partial class PowerPointHandler
         part.CommentList!.AppendChild(cm);
         part.CommentList.Save();
 
-        var addedIdx = EnumerateSlideModernComments(slidePart)
-            .Select(t => t.cm).ToList().IndexOf(cm) + 1;
+        var addedIdx = PathIndex.FromArrayIndex(EnumerateSlideModernComments(slidePart)
+            .Select(t => t.cm).ToList().IndexOf(cm));
         return $"/slide[{slideIdx}]/modernComment[{addedIdx}]";
     }
 

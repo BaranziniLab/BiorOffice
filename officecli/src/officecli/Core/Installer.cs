@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
@@ -19,6 +19,26 @@ internal static class Installer
     private static readonly string TargetPath = Path.Combine(BinDir,
         OperatingSystem.IsWindows() ? "officecli.exe" : "officecli");
 
+    /// <summary>Canonical install location of the officecli binary
+    /// (<c>~/.local/bin/officecli</c> on Unix, <c>%LOCALAPPDATA%\OfficeCli</c>
+    /// on Windows). External registrations (MCP, etc.) should record this path
+    /// rather than <see cref="Environment.ProcessPath"/> so the command survives
+    /// upgrades — self-install overwrites this file in place.</summary>
+    internal static string InstalledBinaryPath
+    {
+        get
+        {
+            // If we're running from a directory already on PATH, that location IS
+            // the install — we don't duplicate into the canonical dir (see
+            // InstallBinary). Record the reachable path so external registrations
+            // (MCP, etc.) point at the file upgrades overwrite in place.
+            var src = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(src) && IsDirOnPath(Path.GetDirectoryName(src)))
+                return src;
+            return TargetPath;
+        }
+    }
+
     /// <summary>
     /// MCP targets and the skill aliases that overlap with them.
     /// If any of the skill aliases were installed, skip MCP for that target.
@@ -28,6 +48,7 @@ internal static class Installer
         ("claude", ".claude",                          ["claude", "claude-code"]),
         ("cursor", ".cursor",                          ["cursor"]),
         ("vscode", ".vscode",                          []),   // no skill equivalent
+        ("opencode", ".config/opencode",               ["opencode"]),
         ("lms",    ".cache/lm-studio",                 []),   // no skill equivalent
     ];
 
@@ -105,11 +126,31 @@ internal static class Installer
             return false;
         }
 
-        // Skip binary copy when managed by a package manager (Homebrew, etc.)
-        if (src.Contains("/Caskroom/") || src.Contains("/Cellar/"))
+        // Already reachable on PATH from where it's running — a user-managed
+        // install (added to PATH manually, or by install.ps1 into a pre-existing
+        // on-PATH dir). Don't drop a second copy into the canonical dir; treat the
+        // on-PATH location as the install. Mirrors install.ps1, which upgrades an
+        // existing on-PATH copy in place rather than relocating it. Config and
+        // plugins live in ~/.officecli regardless, so nothing else moves.
+        if (IsDirOnPath(Path.GetDirectoryName(src)))
+        {
+            RecordInstalledVersion();
+            return false;
+        }
+
+        // Skip the binary copy when a package manager owns this executable
+        // (Homebrew, Scoop) — it upgrades and removes the file, so a second copy
+        // in the canonical dir would survive `scoop uninstall` / `brew uninstall`
+        // and shadow it. The on-PATH check above does not cover Scoop: it puts
+        // the executable under <scoop>\apps\officecli\current\ and exposes it
+        // through a shim in <scoop>\shims\, so the process path is never itself
+        // on PATH. CONSISTENCY(package-managed): same detector the self-updater
+        // uses to decide it must not replace the binary.
+        var packageManager = UpdateChecker.PackageManagerName(src);
+        if (packageManager != null)
         {
             if (!quiet)
-                Console.WriteLine("Skipping binary install: managed by Homebrew.");
+                Console.WriteLine($"Skipping binary install: managed by {packageManager}.");
             RecordInstalledVersion();
             return false;
         }
@@ -128,20 +169,55 @@ internal static class Installer
         }
 
         Directory.CreateDirectory(BinDir);
-        File.Copy(src, TargetPath, overwrite: true);
 
-        // Preserve executable permission on Unix
+        // Stage beside the target, then swap by rename — never copy ONTO the
+        // live path. File.Copy(overwrite) truncates the destination inode in
+        // place, so every process currently executing that binary (MCP
+        // servers, residents, watch) has its text pages pulled out from under
+        // it and dies (observed downstream: ~10 resident officecli processes
+        // killed, exit 137, when a new build was cp'd over a shared install).
+        // A rename leaves the old inode intact for as long as those processes
+        // hold it open, and the new binary is visible atomically to the next
+        // exec. Mirrors UpdateChecker.TryApplyPendingUpdate's swap, including
+        // the move-aside step (Windows cannot rename ONTO a running image,
+        // but can rename the running image away).
+        var stagePath = TargetPath + ".new-" + Guid.NewGuid().ToString("N")[..8];
+        File.Copy(src, stagePath, overwrite: true);
+
+        // Set the mode on the staged file so the binary is never momentarily
+        // present at TargetPath without its executable bit.
         if (!OperatingSystem.IsWindows())
         {
             try
             {
-                File.SetUnixFileMode(TargetPath,
+                File.SetUnixFileMode(stagePath,
                     UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
                     UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
                     UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
             }
             catch { /* best effort */ }
         }
+
+        var asidePath = TargetPath + ".old";
+        var movedAside = false;
+        if (File.Exists(TargetPath))
+        {
+            try { File.Delete(asidePath); } catch { /* best effort */ }
+            try { File.Move(TargetPath, asidePath, overwrite: true); movedAside = true; }
+            catch { /* target may not be movable; the swap below still tries */ }
+        }
+        try
+        {
+            File.Move(stagePath, TargetPath, overwrite: true);
+        }
+        catch
+        {
+            if (movedAside)
+                try { File.Move(asidePath, TargetPath, overwrite: true); } catch { /* best effort */ }
+            try { File.Delete(stagePath); } catch { /* best effort */ }
+            throw;
+        }
+        try { File.Delete(asidePath); } catch { /* best effort */ }
 
         RecordInstalledVersion();
 
@@ -192,9 +268,14 @@ internal static class Installer
             var src = Environment.ProcessPath;
             if (string.IsNullOrEmpty(src)) return;
 
-            // Already running from target — nothing to do (RecordInstalledVersion is handled by explicit `install`)
+            // Already reachable — running from the canonical dir, or from any
+            // directory that's already on PATH (a user-managed install). Either
+            // way officecli is invokable as a command, so don't bootstrap a
+            // duplicate copy into the canonical dir. (RecordInstalledVersion is
+            // handled by explicit `install`.)
             var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            if (string.Equals(Path.GetFullPath(src), Path.GetFullPath(TargetPath), pathComparison))
+            if (string.Equals(Path.GetFullPath(src), Path.GetFullPath(TargetPath), pathComparison)
+                || IsDirOnPath(Path.GetDirectoryName(src)))
                 return;
 
             // Dev-build filter: framework-dependent / dotnet run binaries are <5MB
@@ -248,6 +329,9 @@ internal static class Installer
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                // CONSISTENCY(child-stream-encoding): see BlankDocCreator.
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                StandardErrorEncoding = System.Text.Encoding.UTF8,
                 CreateNoWindow = true,
             };
             using var proc = Process.Start(psi);
@@ -265,12 +349,23 @@ internal static class Installer
         catch { return null; }
     }
 
-    private static bool IsInPath()
+    private static bool IsInPath() => IsDirOnPath(BinDir);
+
+    /// <summary>True if <paramref name="dir"/> is one of the PATH entries
+    /// (case-insensitive on Windows), i.e. a binary living there is invokable by
+    /// bare command name.</summary>
+    private static bool IsDirOnPath(string? dir)
     {
+        if (string.IsNullOrEmpty(dir)) return false;
+        string full;
+        try { full = Path.GetFullPath(dir); }
+        catch { return false; }
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
         return pathEnv.Split(Path.PathSeparator).Any(p =>
         {
-            try { return Path.GetFullPath(p).Equals(Path.GetFullPath(BinDir), StringComparison.OrdinalIgnoreCase); }
+            if (string.IsNullOrWhiteSpace(p)) return false;
+            try { return Path.GetFullPath(p).Equals(full, comparison); }
             catch { return false; }
         });
     }

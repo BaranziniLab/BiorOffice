@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using DocumentFormat.OpenXml;
@@ -21,8 +21,11 @@ public partial class WordHandler
             // ==================== Columns ====================
             case "columns.count":
             {
+                var ccCount = ParseHelpers.SafeParseInt(value, "columns.count");
+                if (ccCount < 1 || ccCount > 45)
+                    throw new ArgumentException($"Invalid 'columns.count' value: '{value}'. cols must be between 1 and 45 (OOXML CT_Columns/@num MaxInclusive=45).");
                 var cols = EnsureColumns();
-                cols.ColumnCount = (short)ParseHelpers.SafeParseInt(value, "columns.count");
+                cols.ColumnCount = (short)ccCount;
                 // No auto-stamp — see `columns` case above. equalWidth is
                 // implicitly true per OOXML when no <w:col> children carry
                 // explicit widths.
@@ -135,12 +138,13 @@ public partial class WordHandler
                 var sectPr = EnsureSectionProperties();
                 var pb = EnsurePageBorders(sectPr);
                 var (style, size, color, space) = ParseBorderValue(value);
+                var sf = ParseBorderShadowFrame(value);
                 switch (key)
                 {
-                    case "pgborders.top":    pb.TopBorder    = MakeBorder<TopBorder>(style, size, color, space); break;
-                    case "pgborders.left":   pb.LeftBorder   = MakeBorder<LeftBorder>(style, size, color, space); break;
-                    case "pgborders.bottom": pb.BottomBorder = MakeBorder<BottomBorder>(style, size, color, space); break;
-                    case "pgborders.right":  pb.RightBorder  = MakeBorder<RightBorder>(style, size, color, space); break;
+                    case "pgborders.top":    pb.TopBorder    = MakeBorder<TopBorder>(style, size, color, space, sf.shadow, sf.frame); break;
+                    case "pgborders.left":   pb.LeftBorder   = MakeBorder<LeftBorder>(style, size, color, space, sf.shadow, sf.frame); break;
+                    case "pgborders.bottom": pb.BottomBorder = MakeBorder<BottomBorder>(style, size, color, space, sf.shadow, sf.frame); break;
+                    case "pgborders.right":  pb.RightBorder  = MakeBorder<RightBorder>(style, size, color, space, sf.shadow, sf.frame); break;
                 }
                 return true;
             }
@@ -154,6 +158,37 @@ public partial class WordHandler
                     "text" => PageBorderOffsetValues.Text,
                     _ => throw new ArgumentException(
                         $"Invalid pgBorders.offsetFrom value: '{value}'. Valid: page, text.")
+                };
+                return true;
+            }
+            // BUG-DUMP-R44-5: zOrder (front/back — border in front of vs behind
+            // text) and display (allPages/firstPage/notFirstPage — which pages the
+            // page border renders on). Both are meaning-changing and were dropped
+            // on round-trip; mirror offsetFrom's get-or-create overlay.
+            case "pgborders.zorder":
+            {
+                var sectPr = EnsureSectionProperties();
+                var pb = EnsurePageBorders(sectPr);
+                pb.ZOrder = value.ToLowerInvariant().Trim() switch
+                {
+                    "front" => PageBorderZOrderValues.Front,
+                    "back" => PageBorderZOrderValues.Back,
+                    _ => throw new ArgumentException(
+                        $"Invalid pgBorders.zOrder value: '{value}'. Valid: front, back.")
+                };
+                return true;
+            }
+            case "pgborders.display":
+            {
+                var sectPr = EnsureSectionProperties();
+                var pb = EnsurePageBorders(sectPr);
+                pb.Display = value.ToLowerInvariant().Trim() switch
+                {
+                    "allpages" => PageBorderDisplayValues.AllPages,
+                    "firstpage" => PageBorderDisplayValues.FirstPage,
+                    "notfirstpage" => PageBorderDisplayValues.NotFirstPage,
+                    _ => throw new ArgumentException(
+                        $"Invalid pgBorders.display value: '{value}'. Valid: allPages, firstPage, notFirstPage.")
                 };
                 return true;
             }
@@ -280,8 +315,8 @@ public partial class WordHandler
             {
                 var eqCols = EnsureColumns();
                 var colParts = value.Split(',');
-                if (!short.TryParse(colParts[0], out var colCount) || colCount < 1)
-                    throw new ArgumentException($"Invalid 'columns' value: '{value}'. Expected a positive integer (>= 1), optionally followed by ',space' (e.g. '3' or '3,720').");
+                if (!short.TryParse(colParts[0], out var colCount) || colCount < 1 || colCount > 45)
+                    throw new ArgumentException($"Invalid 'cols' value: '{value}'. cols must be between 1 and 45 (OOXML CT_Columns/@num MaxInclusive=45), optionally followed by ',space' (e.g. '3' or '3,720').");
                 eqCols.ColumnCount = (DocumentFormat.OpenXml.Int16Value)colCount;
                 // Don't auto-stamp equalWidth. Per OOXML spec, equalWidth is
                 // implicitly true when no <w:col> children carry explicit
@@ -499,8 +534,9 @@ public partial class WordHandler
                 var sectType = sectPr.GetFirstChild<SectionType>();
                 if (sectType == null)
                 {
+                    // CT_SectPr rank: w:type follows footnotePr/endnotePr (#467 class).
                     sectType = new SectionType();
-                    sectPr.PrependChild(sectType);
+                    InsertSectPrChildInOrder(sectPr, sectType);
                 }
                 sectType.Val = value.ToLowerInvariant() switch
                 {
@@ -554,6 +590,16 @@ public partial class WordHandler
             case "revision.id":
             {
                 EnsureSectPrChangeMarker().Id = value;
+                return true;
+            }
+            // BUG-DUMP-R43-9: verbatim prior-sectPr snapshot. The `set /`
+            // section path has no BeginTrackChangeIfRequested decorator, so
+            // restore the real before-state here (replaces the empty
+            // <w:sectPr/> seeded by EnsureSectPrChangeMarker) — the same one
+            // mechanism the other *PrChange hosts use.
+            case "revision.beforexml":
+            {
+                ApplyBeforeXmlSnapshot(EnsureSectPrChangeMarker(), value);
                 return true;
             }
 

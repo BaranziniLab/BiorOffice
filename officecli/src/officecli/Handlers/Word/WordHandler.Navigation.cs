@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using DocumentFormat.OpenXml;
@@ -21,6 +21,13 @@ public partial class WordHandler
     private OpenXmlElement? _lastBodyParagraph;
     private int _bodyParaCount = -1;
 
+    // The Table element created by the most recent AddTable call. Lets the
+    // markdown expander populate cells on the element directly instead of
+    // re-navigating "/body/tbl[N]" (which rebuilds the body child-index, O(body),
+    // per table — O(M²) over an M-table interleave). Written only by AddTable and
+    // consumed immediately after; not a cache (no invalidation semantics).
+    private Table? _lastAddedTable;
+
     private void InvalidateBodyParaCache() { _lastBodyParagraph = null; _bodyParaCount = -1; ClearBodyChildIndex(); }
 
     // using-scope that invalidates the append/child caches when the enclosing
@@ -32,7 +39,26 @@ public partial class WordHandler
     {
         private readonly WordHandler _h;
         public BodyCacheGuard(WordHandler h) => _h = h;
-        public void Dispose() => _h.InvalidateBodyParaCache();
+        // Null-safe so `default(BodyCacheGuard)` is a no-op: Add() arms the
+        // guard conditionally (only for --after/--before body-level adds).
+        public void Dispose() => _h?.InvalidateBodyParaCache();
+    }
+
+    // Clears ONLY the run/row/cell nav child-index caches on exit. Set() arms
+    // this when a mutation might rewrite a container's child set — most notably
+    // `set text`, which replaces ALL runs of a paragraph/cell (3 runs → 1),
+    // and revision accept/reject, which can delete inserted runs. Exit-timing
+    // (not entry) so a set that navigates through the mutated segment mid-op —
+    // repopulating the very cache it invalidates — still ends clean. Property-
+    // only sets whose keys are all in NavCacheSafeSetKeys leave the guard
+    // disarmed, so a per-run attribute-set batch keeps hitting the cache
+    // (arming it there would rebuild O(R) per set → O(R²)). Null-safe so
+    // `default(NavCacheClearGuard)` is a no-op.
+    private readonly struct NavCacheClearGuard : System.IDisposable
+    {
+        private readonly WordHandler _h;
+        public NavCacheClearGuard(WordHandler h) => _h = h;
+        public void Dispose() => _h?.ClearNavChildCaches();
     }
 
     // ==================== Navigation ====================
@@ -73,6 +99,21 @@ public partial class WordHandler
     private static bool IsToggleOn(Emboss? t) => t != null && (t.Val == null || t.Val.Value);
     private static bool IsToggleOn(Imprint? t) => t != null && (t.Val == null || t.Val.Value);
     private static bool IsToggleOn(NoProof? t) => t != null && (t.Val == null || t.Val.Value);
+    // BUG-DUMP-R35-TRBOOL (project-wide): generic CT_OnOff / CT_OnOffOnly reader
+    // for the toggle elements that have no typed overload above (tcPr/style/row
+    // markers like w:noWrap, w:hideMark, w:semiHidden, w:tblHeader, …). The bare
+    // element is ON; an explicit w:val="0"/"false"/"off" is OFF. Reading
+    // "element present → true" flips an explicit-OFF marker to ON on dump→batch.
+    // OnOffType (OnOffValue Val) and OnOffOnlyType (EnumValue Val) expose
+    // different Val CLR types, so read the raw w:val attribute text uniformly.
+    private static bool IsToggleOn(OpenXmlElement? e)
+    {
+        if (e == null) return false;
+        foreach (var a in e.GetAttributes())
+            if (a.LocalName == "val")
+                return a.Value is not ("0" or "false" or "off");
+        return true; // bare element (no w:val) = ON
+    }
 
     private DocumentNode GetRootNode(int depth)
     {
@@ -223,6 +264,10 @@ public partial class WordHandler
                     node.Format["sectPrChange.date"] = sDate.ToString("o");
                 if (sectPrChange.Id?.Value is { } sId)
                     node.Format["sectPrChange.id"] = sId.ToString();
+                // BUG-DUMP-R43-9: carry the verbatim prior-sectPr snapshot.
+                var sectPrev = sectPrChange.GetFirstChild<PreviousSectionProperties>();
+                if (sectPrev != null && sectPrev.HasChildren)
+                    node.Format["sectPrChange.beforeXml"] = sectPrev.OuterXml;
             }
             var pageSize = sectPr.GetFirstChild<PageSize>();
             if (pageSize?.Width?.Value != null) node.Format["pageWidth"] = FormatTwipsToCm(pageSize.Width.Value);
@@ -261,7 +306,7 @@ public partial class WordHandler
             if (pgNumType?.ChapterSeparator?.Value != null)
                 node.Format["chapSep"] = pgNumType.ChapterSeparator.InnerText;
 
-            if (sectPr.GetFirstChild<TitlePage>() != null)
+            if (IsToggleOn(sectPr.GetFirstChild<TitlePage>()))
                 node.Format["titlePage"] = true;
 
             // BUG-DUMP-SECT-PAPERSRC: <w:paperSrc w:first/@w:other> selects the
@@ -289,23 +334,26 @@ public partial class WordHandler
             ReadPageBorders(sectPr.GetFirstChild<PageBorders>(), node);
 
             // Section-level RTL (Arabic / Hebrew page direction).
-            if (sectPr.GetFirstChild<BiDi>() != null)
+            if (IsToggleOn(sectPr.GetFirstChild<BiDi>()))
                 node.Format["direction"] = "rtl";
 
             // <w:rtlGutter/> places the binding gutter on the right side.
-            if (sectPr.GetFirstChild<GutterOnRight>() != null)
+            if (IsToggleOn(sectPr.GetFirstChild<GutterOnRight>()))
                 node.Format["rtlGutter"] = true;
 
             // BUG-DUMP11-03: <w:noEndnote/> on a section suppresses endnote
             // collection at section end. Bare on/off toggle (no val attr).
-            if (sectPr.GetFirstChild<NoEndnote>() != null)
+            if (IsToggleOn(sectPr.GetFirstChild<NoEndnote>()))
                 node.Format["noEndnote"] = true;
 
             // BUG-DUMP-SECT-FORMPROT: <w:formProt/> locks the section's content
-            // except form fields. Bare on/off toggle (no val attr) — surface as
-            // canonical formProt=true so dump→batch round-trips the flag.
-            if (sectPr.GetFirstChild<FormProtection>() != null)
-                node.Format["formProt"] = true;
+            // except form fields. BUG-DUMP-R40-4: ST_OnOff — bare = ON,
+            // <w:formProt w:val="false"/> = OFF. Surface the actual value (was a
+            // presence-only test that emitted true for an explicit-false source,
+            // flipping protection false→true on round-trip).
+            var formProtN = sectPr.GetFirstChild<FormProtection>();
+            if (formProtN != null)
+                node.Format["formProt"] = formProtN.Val == null || formProtN.Val.Value;
 
             var lnNum = sectPr.GetFirstChild<LineNumberType>();
             if (lnNum != null)
@@ -544,6 +592,19 @@ public partial class WordHandler
         {
             anchor = wrapAnchor;
         }
+        // Issue #402: `query run` flattens runs nested in inline containers
+        // (w:ins / w:del / w:hyperlink / w:sdt …) into the paragraph's r[N]
+        // sequence, so an explicit anchor may resolve to a run that is not a
+        // DIRECT child of the parent. Re-target it to its paragraph-level
+        // ancestor: --after inserts after the whole container, --before in
+        // front of it. (The find: path goes further and splits the container
+        // at the exact offset; an explicit run anchor is a whole-run anchor.)
+        if (!siblings.Contains(anchor))
+        {
+            var top = anchor;
+            while (top.Parent != null && !ReferenceEquals(top.Parent, parent)) top = top.Parent;
+            if (ReferenceEquals(top.Parent, parent)) anchor = top;
+        }
         var anchorIdx = siblings.IndexOf(anchor);
         if (anchorIdx < 0)
             throw new ArgumentException($"Anchor element is not a child of {parentPath}: {anchorPath}");
@@ -624,12 +685,34 @@ public partial class WordHandler
         // reseeds the cache for the next run.
         if (parent is Body fastBody && _bodyParaCount >= 0
             && _lastBodyParagraph is Paragraph anchor
-            && ReferenceEquals(anchor.Parent, fastBody)
-            && anchor.NextSibling() is SectionProperties)
+            && ReferenceEquals(anchor.Parent, fastBody))
         {
-            anchor.InsertAfterSelf(para);
-            _lastBodyParagraph = para;
-            return ++_bodyParaCount;
+            // The insertion point is "immediately before the trailing sectPr".
+            // Usually that is right after the cached last paragraph, but a
+            // non-paragraph block appended since (most commonly a table, in a
+            // heading/paragraph/list/TABLE interleave) now sits between it and
+            // the sectPr, so anchor.NextSibling() is no longer the sectPr. Walk
+            // forward over those few intervening blocks to the last child before
+            // the sectPr and InsertAfterSelf there — still O(1) amortized (the
+            // hop count is the non-paragraph blocks added since the last
+            // paragraph, ~1 per table). This replaces the old cold path that
+            // fell back to InsertBefore + Elements<Paragraph>().Count(), both
+            // O(N): one such recount per interleaved table made an N-block mixed
+            // document O(N²). _bodyParaCount stays valid because a table append
+            // does not change the body-direct paragraph count.
+            OpenXmlElement tail = anchor;
+            var next = tail.NextSibling();
+            while (next != null && next is not SectionProperties)
+            {
+                tail = next;
+                next = tail.NextSibling();
+            }
+            if (next is SectionProperties)
+            {
+                tail.InsertAfterSelf(para);
+                _lastBodyParagraph = para;
+                return ++_bodyParaCount;
+            }
         }
         AppendToParent(parent, para);
         if (parent is Body coldBody)
@@ -663,8 +746,18 @@ public partial class WordHandler
                 $"Malformed path '{path}'. Trailing '/' is not allowed.");
         var parts = path.Trim('/').Split('/');
 
+        // BUG-DUMP-R33-STYLEID: the segment immediately after "/styles" is a
+        // style ID, not an OOXML element type, so it must NOT go through the
+        // element-type alias map. A style whose id is "paragraph" / "run" /
+        // "table" (real-world docs author these) otherwise had its path segment
+        // rewritten ("paragraph" -> "p"), and "/styles/paragraph" then resolved
+        // as "find a <w:p> under /styles" — failing every Add/Set/Get on that
+        // style (e.g. adding a tab stop to it dropped on dump->batch replay).
+        string prevSegName = "";
+
         foreach (var part in parts)
         {
+            bool afterStyles = prevSegName == "styles";
             // Reject degenerate empty segments from trailing/duplicate slashes
             // (e.g. "/body/p[1]/" or "/body//p[1]"). Without this, ParsePath
             // would silently swallow the empty part and return a garbled
@@ -689,7 +782,8 @@ public partial class WordHandler
                     throw new ArgumentException(
                         $"Malformed path segment '{part}'. Multiple predicates are not supported — use a single 'name[...]' form.");
 
-                var name = Core.PathAliases.Resolve(part[..bracketIdx]);
+                var rawName = part[..bracketIdx];
+                var name = afterStyles ? rawName : Core.PathAliases.Resolve(rawName);
                 var indexStr = part[(bracketIdx + 1)..^1];
                 // Reject empty predicate "p[]" which Int32.TryParse silently
                 // rejects but which then falls through as a StringIndex of "".
@@ -719,10 +813,13 @@ public partial class WordHandler
                     var normalizedPredicate = ValidateAndNormalizePredicate(part, indexStr);
                     segments.Add(new PathSegment(name, null, normalizedPredicate));
                 }
+                prevSegName = name;
             }
             else
             {
-                segments.Add(new PathSegment(Core.PathAliases.Resolve(part), null));
+                var name = afterStyles ? part : Core.PathAliases.Resolve(part);
+                segments.Add(new PathSegment(name, null));
+                prevSegName = name;
             }
         }
 
@@ -814,6 +911,33 @@ public partial class WordHandler
     // Get(/body/p[@paraId]) per paragraph, so that scan made dump O(n²).
     private Dictionary<OpenXmlElement, Dictionary<string, Paragraph>>? _bodyParaByIdCache;
 
+    // Per-scope-root bookmark w:id → BookmarkStart, built lazily by
+    // FindBookmarkStartById. ResolveBookmarkEndName / IsContentSpanBookmark(end)
+    // resolved a standalone <w:bookmarkEnd> to its paired start via
+    // body.Descendants<BookmarkStart>().FirstOrDefault(id) — O(bookmarks) per
+    // call. dump emits one such lookup per bookmarkEnd, so a document with N
+    // bookmarks cost O(N²) (a 6940-bookmark FedRAMP SSP spent tens of seconds
+    // here alone). Keyed by scope root (Body) so the map is built once.
+    // Invalidated by ClearNavChildCaches, NOT only ClearBodyChildIndex: the map
+    // covers bookmarks nested anywhere in the body, so a bookmark added under a
+    // paragraph (parent != Body) must drop it too.
+    private Dictionary<OpenXmlElement, Dictionary<string, BookmarkStart>>? _bookmarkStartByIdCache;
+
+    // Per-container child-index caches for the SAME O(n²) shape the body caches
+    // above fix, but one level down: resolving /<para>/r[K], /<tbl>/tr[K] and
+    // /<tr>/tc[K] for K=1..M re-materialized the (filtered/flattened) child list
+    // on EVERY navigation. dump emits one Get/GetElementXml per run/row/cell, so
+    // a run-dense paragraph (thousands of char-level runs from a PDF conversion)
+    // or a large table cost O(M²). Key = the container element (paragraph/table/
+    // row); value = the same List the uncached path produced, so ElementAt is
+    // O(1) and the `as List` reuse at the navigation tail avoids a per-call copy.
+    // Invalidation piggybacks on ClearBodyChildIndex (coarse: any structural
+    // mutation drops all three — dump is read-only and hit-heavy, mutations rare;
+    // "clear too much" is safe, "clear too little" is the only correctness bug).
+    private readonly Dictionary<OpenXmlElement, List<OpenXmlElement>> _navRunIndexCache = new();
+    private readonly Dictionary<OpenXmlElement, List<OpenXmlElement>> _navRowIndexCache = new();
+    private readonly Dictionary<OpenXmlElement, List<OpenXmlElement>> _navCellIndexCache = new();
+
     // Drop the body child-index + owning-section + paraId caches after a
     // structural mutation. Called from Add() (body-level) and InvalidateBodyParaCache.
     private void ClearBodyChildIndex()
@@ -821,6 +945,86 @@ public partial class WordHandler
         _bodyChildIndexCache.Clear();
         _owningSectionCache = null;
         _bodyParaByIdCache = null;
+        ClearNavChildCaches();
+    }
+
+    // Drop the caches that index structure BELOW the body-direct level: the
+    // run / row / cell child-index lists and the bookmark id → start map. Split
+    // out from ClearBodyChildIndex because these must invalidate on a WIDER set
+    // of mutations than the body-direct caches: adding a run, or a bookmark /
+    // bookmarkEnd, under a PARAGRAPH (parent != Body) leaves the body
+    // child-index valid but makes a cached /<para>/r[K] list — or the bookmark
+    // map, which spans every BookmarkStart in the body — stale. Add() and
+    // structural Set() reach this on EXIT via NavCacheClearGuard (not gated on
+    // `parent is Body`); Remove/Move/Swap/CopyFrom and RawSet reach it via
+    // ClearBodyChildIndex. Clearing is a bare Dictionary.Clear()/null and dump
+    // (the hit-heavy path) never mutates, so over-clearing costs nothing.
+    private void ClearNavChildCaches()
+    {
+        _navRunIndexCache.Clear();
+        _navRowIndexCache.Clear();
+        _navCellIndexCache.Clear();
+        _bookmarkStartByIdCache = null;
+    }
+
+    // Cached, filtered run list for /<container>/r[K] resolution. The filter is
+    // byte-identical to the inline `"r" =>` switch arm it replaces (skip runs
+    // inside SdtRun / SimpleField / a nested textbox / an mc:AlternateContent
+    // wrapper, and comment-reference runs) so the run set NodeBuilder surfaces
+    // stays aligned. Key = `container` (the element the r[K] index is relative
+    // to) because the textbox/AlternateContent skips are expressed relative to it.
+    private List<OpenXmlElement> GetNavRunIndex(OpenXmlElement container)
+    {
+        if (_navRunIndexCache.TryGetValue(container, out var cached))
+            return cached;
+        var runs = container.Descendants<Run>()
+            .Where(r => r.GetFirstChild<CommentReference>() == null)
+            .Where(r => r.Ancestors<SdtRun>().FirstOrDefault() == null)
+            .Where(r => r.Ancestors<SimpleField>().FirstOrDefault() == null)
+            .Where(r =>
+            {
+                var tbc = r.Ancestors<TextBoxContent>().FirstOrDefault();
+                if (tbc == null) return true;
+                foreach (var anc in tbc.Ancestors())
+                {
+                    if (ReferenceEquals(anc, container)) return false;
+                }
+                return true;
+            })
+            .Where(r =>
+            {
+                foreach (var anc in r.Ancestors())
+                {
+                    if (ReferenceEquals(anc, container)) break;
+                    if (anc.LocalName == "AlternateContent"
+                        || anc.LocalName == "Choice"
+                        || anc.LocalName == "Fallback")
+                        return false;
+                }
+                return true;
+            })
+            .Cast<OpenXmlElement>()
+            .ToList();
+        _navRunIndexCache[container] = runs;
+        return runs;
+    }
+
+    private List<OpenXmlElement> GetNavRowIndex(Table table)
+    {
+        if (_navRowIndexCache.TryGetValue(table, out var cached))
+            return cached;
+        var rows = GetTableRowsFlattened(table).Cast<OpenXmlElement>().ToList();
+        _navRowIndexCache[table] = rows;
+        return rows;
+    }
+
+    private List<OpenXmlElement> GetNavCellIndex(TableRow row)
+    {
+        if (_navCellIndexCache.TryGetValue(row, out var cached))
+            return cached;
+        var cells = GetRowCellsFlattened(row).Cast<OpenXmlElement>().ToList();
+        _navCellIndexCache[row] = cells;
+        return cells;
     }
 
     // O(1) /body/p[@paraId=X] over body-direct (incl. customXml) paragraphs.
@@ -888,6 +1092,87 @@ public partial class WordHandler
         {
             return null;
         }
+    }
+
+    // BUG-DUMP-R35-2: recover the whitespace-preserved text of each <w:r> that
+    // sits inside a <w:smartTag>/<w:customXml> wrapper in <paramref name="para"/>,
+    // in document order. smartTag/customXml parse as OpenXmlUnknownElement and
+    // the SDK's unknown-element reader discards a run's insignificant whitespace
+    // (a `<w:t> </w:t>` with no xml:space="preserve" collapses to `<w:t/>`), so
+    // the space is unrecoverable from the parsed DOM. The part stream still has
+    // it; re-parse it whitespace-preserved (System.Xml.Linq) and return the
+    // wrapper-run texts so the synthesizer can fill in a collapsed run.
+    //
+    // The matching raw paragraph is located by its NON-EMPTY wrapper-run text
+    // fingerprint (those survive in both DOM and raw, so the sequence is a stable
+    // key) — robust against paragraphs living in tables/headers without needing a
+    // positional path. Returns an empty list on any failure (caller falls back to
+    // the parsed DOM text, i.e. the prior behavior).
+    private List<string> RecoverWrapperRunTexts(Paragraph para)
+    {
+        var empty = new List<string>();
+        const string wNs = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        // DOM-side fingerprint: the non-empty wrapper-run texts of this paragraph.
+        var domKey = new List<string>();
+        bool paraHasWrapper = false;
+        foreach (var unkRun in para.Descendants<DocumentFormat.OpenXml.OpenXmlUnknownElement>())
+        {
+            if (unkRun.LocalName != "r" || unkRun.NamespaceUri != wNs) continue;
+            bool inWrapper = false;
+            for (var anc = unkRun.Parent; anc != null && anc != para; anc = anc.Parent)
+                if (anc is DocumentFormat.OpenXml.OpenXmlUnknownElement uw
+                    && uw.NamespaceUri == wNs
+                    && (uw.LocalName == "smartTag" || uw.LocalName == "customXml"))
+                { inWrapper = true; break; }
+            if (!inWrapper) continue;
+            paraHasWrapper = true;
+            var t = unkRun.InnerText;
+            // Fingerprint on NON-WHITESPACE runs only: the parsed DOM has already
+            // dropped insignificant-whitespace runs (the exact loss we recover),
+            // so a whitespace-only run never appears here. The raw side must
+            // exclude them too or the counts diverge and no paragraph matches.
+            if (!string.IsNullOrWhiteSpace(t)) domKey.Add(t);
+        }
+        if (!paraHasWrapper) return empty;
+
+        try
+        {
+            var part = para.Ancestors<DocumentFormat.OpenXml.OpenXmlPartRootElement>()
+                .FirstOrDefault()?.OpenXmlPart
+                ?? (OpenXmlPart?)_doc.MainDocumentPart;
+            if (part == null) return empty;
+            System.Xml.Linq.XDocument xdoc;
+            using (var stream = part.GetStream(System.IO.FileMode.Open, System.IO.FileAccess.Read))
+                xdoc = System.Xml.Linq.XDocument.Load(stream,
+                    System.Xml.Linq.LoadOptions.PreserveWhitespace);
+            System.Xml.Linq.XNamespace w = wNs;
+            foreach (var rawP in xdoc.Descendants(w + "p"))
+            {
+                // Collect this raw paragraph's wrapper-run texts (all, in order)
+                // plus its non-empty fingerprint for matching.
+                var allTexts = new List<string>();
+                var nonEmpty = new List<string>();
+                foreach (var rawR in rawP.Descendants(w + "r"))
+                {
+                    // Only runs whose ancestor chain (within rawP) includes a
+                    // smartTag/customXml wrapper.
+                    bool inWrap = rawR.Ancestors()
+                        .TakeWhile(a => a != rawP)
+                        .Any(a => a.Name == w + "smartTag" || a.Name == w + "customXml")
+                        || rawR.Ancestors(w + "smartTag").Any()
+                        || rawR.Ancestors(w + "customXml").Any();
+                    if (!inWrap) continue;
+                    var txt = string.Concat(rawR.Descendants(w + "t").Select(t => t.Value));
+                    allTexts.Add(txt);
+                    if (!string.IsNullOrWhiteSpace(txt)) nonEmpty.Add(txt);
+                }
+                if (nonEmpty.Count == domKey.Count
+                    && nonEmpty.SequenceEqual(domKey, StringComparer.Ordinal))
+                    return allTexts;
+            }
+        }
+        catch { /* fall back to parsed DOM text */ }
+        return empty;
     }
 
     private OpenXmlElement? NavigateToElement(List<PathSegment> segments)
@@ -995,7 +1280,7 @@ public partial class WordHandler
             var n = first.Index.Value;
             if (n >= 1 && n <= charts.Count)
             {
-                OpenXmlElement? cur = charts[n - 1].Inline;
+                OpenXmlElement? cur = charts[n - 1].Container;
                 while (cur != null && cur is not Paragraph) cur = cur.Parent;
                 if (cur is Paragraph chartPara) return chartPara;
             }
@@ -1052,12 +1337,24 @@ public partial class WordHandler
             }
         }
 
+        // Resolve the 0-based part index for a positional header/footer segment.
+        // last() must map to the LAST part by enumeration (creation) order, the
+        // same as /body/p[last()] — without this it fell through to
+        // (Index ?? 1) - 1 = 0 and silently resolved /header[last()] to the
+        // FIRST header, so a `set /header[last()]` wrote into the wrong header
+        // (content loss when several headers of different types exist).
+        int PartIndex(int count) => first.StringIndex == "last()" ? count - 1 : (first.Index ?? 1) - 1;
+
         OpenXmlElement? current = first.Name.ToLowerInvariant() switch
         {
             "body" => _doc.MainDocumentPart?.Document?.Body,
             "styles" => _doc.MainDocumentPart?.StyleDefinitionsPart?.Styles,
-            "header" => _doc.MainDocumentPart?.HeaderParts.ElementAtOrDefault((first.Index ?? 1) - 1)?.Header,
-            "footer" => _doc.MainDocumentPart?.FooterParts.ElementAtOrDefault((first.Index ?? 1) - 1)?.Footer,
+            "header" => _doc.MainDocumentPart?.HeaderParts is { } hps
+                ? hps.ToList() is var hl && hl.Count > 0 ? hl.ElementAtOrDefault(PartIndex(hl.Count))?.Header : null
+                : null,
+            "footer" => _doc.MainDocumentPart?.FooterParts is { } fps
+                ? fps.ToList() is var fl && fl.Count > 0 ? fl.ElementAtOrDefault(PartIndex(fl.Count))?.Footer : null
+                : null,
             "numbering" => _doc.MainDocumentPart?.NumberingDefinitionsPart?.Numbering,
             "settings" => _doc.MainDocumentPart?.DocumentSettingsPart?.Settings,
             "comments" => _doc.MainDocumentPart?.WordprocessingCommentsPart?.Comments,
@@ -1228,24 +1525,19 @@ public partial class WordHandler
                     // Mirrors GetAllRuns in WordHandler.Helpers (also skips
                     // SimpleField/SdtRun-nested runs for the same path-
                     // stability reason).
-                    "r" => current.Descendants<Run>()
-                        .Where(r => r.GetFirstChild<CommentReference>() == null)
-                        .Where(r => r.Ancestors<SdtRun>().FirstOrDefault() == null)
-                        .Where(r => r.Ancestors<SimpleField>().FirstOrDefault() == null)
-                        .Where(r =>
-                        {
-                            var tbc = r.Ancestors<TextBoxContent>().FirstOrDefault();
-                            if (tbc == null) return true;
-                            foreach (var anc in tbc.Ancestors())
-                            {
-                                if (ReferenceEquals(anc, current)) return false;
-                            }
-                            return true;
-                        })
-                        .Cast<OpenXmlElement>(),
+                    // PERF(nav-child-cache): the filter body lives in
+                    // GetNavRunIndex, which memoizes the resulting List per
+                    // container so resolving r[K] for K=1..R is O(R) total, not
+                    // O(R²). Returning the cached List (not a Cast wrapper) lets
+                    // the `as List` reuse at the navigation tail skip a re-copy.
+                    "r" => GetNavRunIndex(current),
                     "tbl" => current.Elements<Table>().Cast<OpenXmlElement>(),
-                    "tr" => current.Elements<TableRow>().Cast<OpenXmlElement>(),
-                    "tc" => current.Elements<TableCell>().Cast<OpenXmlElement>(),
+                    "tr" => current is Table trHostTable
+                        ? GetNavRowIndex(trHostTable)
+                        : current.Elements<TableRow>().Cast<OpenXmlElement>(),
+                    "tc" => current is TableRow tcHostRow
+                        ? GetNavCellIndex(tcHostRow)
+                        : current.Elements<TableCell>().Cast<OpenXmlElement>(),
                     "sdt" => current.ChildElements
                         .Where(e => e is SdtBlock || e is SdtRun).Cast<OpenXmlElement>(),
                     // v5.7-cont: /body/textbox[N] → walk descendant drawings,
@@ -1268,6 +1560,16 @@ public partial class WordHandler
                         .Select(d => (OpenXmlElement?)d.Descendants().FirstOrDefault(e =>
                             e.LocalName == "wsp"
                             && e.NamespaceUri == "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"))
+                        .Where(e => e != null)
+                        .Cast<OpenXmlElement>(),
+                    // /body/group[N] → the Nth wpg:wgp group drawing (e.g. a
+                    // `diagram` is emitted as one group so it stays adjustable as
+                    // a unit). Returns the <wpg:wgp> element; `set width/height`
+                    // scales the whole group (mirrors the pptx /slide[N]/group[K]).
+                    "group" => current.Descendants<Drawing>()
+                        .Select(d => (OpenXmlElement?)d.Descendants().FirstOrDefault(e =>
+                            e.LocalName == "wgp"
+                            && e.NamespaceUri == "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"))
                         .Where(e => e != null)
                         .Cast<OpenXmlElement>(),
                     // /<para>/tab[N] and /styles/<id>/tab[N] descend
@@ -1301,6 +1603,17 @@ public partial class WordHandler
                         => fns.Elements<Footnote>().Where(f => f.Id?.Value > 0).Cast<OpenXmlElement>(),
                     "endnote" when current is Endnotes ens
                         => ens.Elements<Endnote>().Where(e => e.Id?.Value > 0).Cast<OpenXmlElement>(),
+                    // BUG-DUMP-FLDSIMPLE-IMG: address the Nth drawing-bearing run INSIDE
+                    // a paragraph's <w:fldSimple> results so the path-based picture
+                    // pipeline (GetElementXml / GetImageBinary / GetDrawingShapeEmitData)
+                    // can ship an image cached in a simple field. (Case label is lower —
+                    // this switch is on seg.Name.ToLowerInvariant().) Order matches the
+                    // fldSimple decomposition in the paragraph emit.
+                    "fldimgrun" when current is Paragraph fldImgPara
+                        => fldImgPara.Elements<SimpleField>()
+                            .SelectMany(f => f.Elements<Run>()
+                                .Where(r => r.GetFirstChild<Drawing>() != null))
+                            .Cast<OpenXmlElement>(),
                     _ => current.ChildElements.Where(e => e.LocalName == seg.Name).Cast<OpenXmlElement>()
                 };
             }
@@ -1383,6 +1696,16 @@ public partial class WordHandler
                 {
                     AbstractNum an => an.AbstractNumberId?.Value.ToString() == targetId,
                     NumberingInstance ni => ni.NumberID?.Value.ToString() == targetId,
+                    // BUG-DUMP-BMEND-IDPATH: a bookmarkEnd/bookmarkStart addressed by
+                    // w:id must resolve by id, NOT positionally. The dump emits a
+                    // bookmarkEnd's path as bookmarkEnd[@id=N]; without this, the
+                    // numeric form bookmarkEnd[N] was treated as a positional ordinal,
+                    // so an end whose id != its document-order position (e.g. the
+                    // first bookmarkEnd in a stack whose id is 4 but the 4th end has
+                    // id 7) re-read the WRONG element, producing a duplicate bookmark
+                    // id on round-trip.
+                    BookmarkEnd be => be.Id?.Value?.ToString() == targetId,
+                    BookmarkStart bs => bs.Id?.Value?.ToString() == targetId,
                     _ => false,
                 });
             }
@@ -1423,8 +1746,11 @@ public partial class WordHandler
             // re-navigable; without this, descendant Get calls on children
             // like /<host>/textbox[N]/tbl[K]/tr[J] fail with
             // "No txbxContent found at /body".
+            // Keep seg.Name verbatim (no lowercasing): path matching for the
+            // literal "txbxContent" is case-sensitive, so lowercasing broke
+            // round-trip when the user supplied the literal form (issue #258).
             if (canonName == "txbxContent" || canonName == "wsp")
-                canonName = seg.Name.ToLowerInvariant();
+                canonName = seg.Name;
             if (next is Paragraph navPara && !string.IsNullOrEmpty(navPara.ParagraphId?.Value))
             {
                 parentPath += "/" + canonName + $"[@paraId={navPara.ParagraphId.Value}]";
@@ -1447,13 +1773,13 @@ public partial class WordHandler
                     parentPath += "/" + canonName + $"[@sdtId={sdtIdVal}]";
                 else
                 {
-                    var posIdx = childList.IndexOf(next) + 1;
+                    var posIdx = PathIndex.FromArrayIndex(childList.IndexOf(next));
                     parentPath += "/" + canonName + $"[{posIdx}]";
                 }
             }
             else
             {
-                var posIdx = childList.IndexOf(next) + 1;
+                var posIdx = PathIndex.FromArrayIndex(childList.IndexOf(next));
                 parentPath += "/" + canonName + $"[{posIdx}]";
             }
             current = next;
@@ -1471,9 +1797,20 @@ public partial class WordHandler
         if (matchCount > 0)
             return $"Available at {parentPath}: {requestedType}[1]..{requestedType}[{matchCount}]";
 
-        // List distinct child types at this level
+        // List distinct child types at this level. R2-bt-1: a display equation
+        // is a w:p wrapping a single m:oMathPara. The path resolver (rule #6 in
+        // ResolvePath / WalkBodyChild) does NOT count such wrapper paragraphs
+        // under /body/p[N] — they are addressed as /body/oMathPara[N] instead.
+        // The raw LocalName grouping below counted the wrapper w:p as p(1),
+        // producing the self-contradictory "No p found … Available children:
+        // p(1)" message: the listing claimed a p the resolver refuses to index.
+        // Reclassify wrapper paragraphs as oMathPara here so the listing agrees
+        // with what /body/p[N] and /body/oMathPara[N] actually resolve.
+        bool atBody = parent is Body;
         var childTypes = parent.ChildElements
-            .GroupBy(c => c.LocalName)
+            .GroupBy(c => atBody && c is Paragraph wp && IsOMathParaWrapperParagraph(wp)
+                ? "oMathPara"
+                : c.LocalName)
             .Select(g => $"{g.Key}({g.Count()})")
             .Take(10)
             .ToList();
@@ -1481,6 +1818,113 @@ public partial class WordHandler
         return childTypes.Count > 0
             ? $"No {requestedType} found at {parentPath}. Available children: {string.Join(", ", childTypes)}"
             : $"No children at {parentPath}";
+    }
+
+    /// <summary>
+    /// R4-bt-1: compute the canonical, RESOLVABLE path of a math element
+    /// (m:oMath inline, or m:oMathPara display) that lives in a body-level
+    /// paragraph — used after an equation mode switch MOVES the element, so the
+    /// Set response can report the new path instead of the stale pre-move one.
+    /// Mirrors the body enumeration in ResolvePath exactly: a pure
+    /// oMathPara-wrapper paragraph is addressed as /body/oMathPara[N]; any other
+    /// paragraph is /body/p[N], and the math element hangs off it as
+    /// /oMath[K] or /oMathPara[K]. Returns null if the element is not under a
+    /// direct body paragraph (caller then keeps the original path).
+    /// </summary>
+    internal string? ComputeMathElementPath(OpenXmlElement mathEl)
+    {
+        var body = _doc.MainDocumentPart?.Document?.Body;
+        if (body == null) return null;
+        var hostPara = mathEl.Ancestors<Paragraph>().FirstOrDefault();
+        if (hostPara == null) return null;
+
+        bool isDisplay = mathEl is M.Paragraph || mathEl.LocalName == "oMathPara";
+
+        // Shared tail: given the resolved paragraph-path prefix, append the
+        // immediate container (/hyperlink[H] when the math sits in a hyperlink)
+        // and the math index (/oMathPara[K] display, /oMath[K] inline).
+        string? MathTail(string paraPrefix)
+        {
+            var container = mathEl.Parent!;
+            var prefix = paraPrefix;
+            if (container is Hyperlink hlC)
+            {
+                int hIdx = hostPara.Elements<Hyperlink>().ToList()
+                    .FindIndex(h => ReferenceEquals(h, hlC)) + 1;
+                if (hIdx <= 0) return null;
+                prefix += $"/hyperlink[{hIdx}]";
+            }
+            else if (!ReferenceEquals(container, hostPara)) return null;
+            if (isDisplay)
+            {
+                int k = container.Elements<M.Paragraph>().ToList()
+                    .FindIndex(e => ReferenceEquals(e, mathEl)) + 1;
+                return k > 0 ? $"{prefix}/oMathPara[{k}]" : null;
+            }
+            int kk = container.Elements<M.OfficeMath>().ToList()
+                .FindIndex(e => ReferenceEquals(e, mathEl)) + 1;
+            return kk > 0 ? $"{prefix}/oMath[{kk}]" : null;
+        }
+
+        // Footnote/endnote-hosted equations: build the note-scoped path
+        // (/footnotes/footnote[N]/p[@paraId=X]/…) so a mode switch inside a note
+        // reports a resolvable path instead of the stale pre-switch one. N
+        // enumerates user notes (Id>0), matching the resolver and Add.
+        if (hostPara.Parent is Footnote or Endnote)
+        {
+            var noteEl = hostPara.Parent!;
+            bool isFn = noteEl is Footnote;
+            var siblings = (isFn
+                ? (noteEl.Parent as Footnotes)?.Elements<Footnote>()
+                    .Where(f => f.Id?.Value > 0).Cast<OpenXmlElement>()
+                : (noteEl.Parent as Endnotes)?.Elements<Endnote>()
+                    .Where(e => e.Id?.Value > 0).Cast<OpenXmlElement>())?.ToList();
+            if (siblings == null) return null;
+            int nIdx = siblings.FindIndex(n => ReferenceEquals(n, noteEl)) + 1;
+            if (nIdx <= 0) return null;
+            int pIdx0 = noteEl.Elements<Paragraph>().ToList()
+                .FindIndex(p => ReferenceEquals(p, hostPara)) + 1;
+            var seg = BuildParaPathSegment(hostPara, pIdx0);
+            var notePrefix = isFn
+                ? $"/footnotes/footnote[{nIdx}]"
+                : $"/endnotes/endnote[{nIdx}]";
+            return MathTail($"{notePrefix}/{seg}");
+        }
+
+        if (!ReferenceEquals(hostPara.Parent, body)) return null;
+
+        // Pure oMathPara-wrapper paragraphs are addressed at body level as
+        // /body/oMathPara[N]; the wrapped m:oMathPara IS the target itself.
+        if (IsOMathParaWrapperParagraph(hostPara))
+        {
+            int n = 0;
+            foreach (var el in body.ChildElements)
+            {
+                if (el.LocalName == "oMathPara" || el is M.Paragraph) n++;
+                else if (el is Paragraph wp && IsOMathParaWrapperParagraph(wp))
+                {
+                    n++;
+                    if (ReferenceEquals(wp, hostPara)) return $"/body/oMathPara[{n}]";
+                }
+            }
+            return null;
+        }
+
+        // Otherwise the host is a regular /body/p[N] (skipping pure-wrapper
+        // paragraphs, matching GetBodyParagraphIndex), and the math element is a
+        // positional child of it.
+        int pIdx = 0;
+        foreach (var el in body.Elements<Paragraph>())
+        {
+            if (IsOMathParaWrapperParagraph(el)) continue; // counted under oMathPara[N]
+            pIdx++;
+            // The math element sits directly in the paragraph OR nested inside a
+            // w:hyperlink child (dump→batch round-trips equations in a hyperlink);
+            // MathTail handles both and returns the resolvable /body/p[N]/… path.
+            if (ReferenceEquals(el, hostPara))
+                return MathTail($"/body/p[{pIdx}]");
+        }
+        return null;
     }
 
     private DocumentNode BookmarkStartToNode(BookmarkStart bkStart, DocumentNode node)
@@ -1525,6 +1969,24 @@ public partial class WordHandler
                 }
             }
         }
+        // BUG-DUMP-R32-4: a table-column-range bookmark carries
+        // w:colFirst/w:colLast (a rectangular column-span bookmark over table
+        // columns). These were dropped on dump, downgrading the bookmark to a
+        // plain point bookmark. Surface them so AddBookmark re-stamps the attrs.
+        // Mirrors the permStart ColumnFirst/ColumnLast reads above.
+        if (bkStart.ColumnFirst?.Value != null)
+            node.Format["colFirst"] = bkStart.ColumnFirst.Value.ToString();
+        if (bkStart.ColumnLast?.Value != null)
+            node.Format["colLast"] = bkStart.ColumnLast.Value.ToString();
+        // BUG-DUMP-BMDISPLACED: a bookmark adjacent to a custom-XML / SDT
+        // boundary (e.g. a TOC heading bookmark sitting just before the TOC's
+        // <w:sdt>) carries w:displacedByCustomXml ("next"/"prev") — it tells
+        // Word which side of the structured-tag the marker resolves to. Dropped
+        // on dump, the bookmark's position shifted across the SDT boundary and
+        // every PAGEREF/TOC entry referencing it rendered "Error! Bookmark not
+        // defined." Surface it so AddBookmark re-stamps the attribute.
+        if (bkStart.DisplacedByCustomXml is { InnerText: { Length: > 0 } dbcx })
+            node.Format["displacedByCustomXml"] = dbcx;
         var bkText = GetBookmarkText(bkStart);
         if (!string.IsNullOrEmpty(bkText))
             node.Text = bkText;
@@ -1554,7 +2016,10 @@ public partial class WordHandler
         // generic InnerText fallback below would return " fn-text".
         node.Text = GetFootnoteText(fnEl);
         if (fnEl.Id?.Value != null) node.Format["id"] = fnEl.Id.Value;
-        if (fnEl.Type?.Value != null) node.Format["type"] = fnEl.Type.InnerText;
+        // Read InnerText, never .Value (would parse the enum and throw on an
+        // unrecognized token — same crash class as #324's table jc).
+        if (fnEl.Type != null && !string.IsNullOrEmpty(fnEl.Type.InnerText))
+            node.Format["type"] = fnEl.Type.InnerText;
         // R44 minor-5: surface first-run formatting on footnote node so
         // bold/italic/size/color set via Add/Set round-trip through Get.
         // Mirrors the hyperlink firstRun pattern at line ~2746 above.
@@ -1602,14 +2067,39 @@ public partial class WordHandler
                 node.Children.Add(symNode);
                 fnSymIdx++;
             }
-            int fnEqIdx = 0;
-            foreach (var fnEq in fnEl.Descendants<M.OfficeMath>())
-            {
-                node.Children.Add(ElementToNode(fnEq, $"{path}/equation[{fnEqIdx + 1}]", depth - 1));
-                fnEqIdx++;
-            }
+            AddNoteEquationChildren(fnEl, node, path, depth);
         }
         return node;
+    }
+
+    // Emit RESOLVABLE child paths for equations inside a footnote/endnote. The
+    // former flat `Descendants<M.OfficeMath>()` + `equation[N]` labelling produced
+    // paths (/footnotes/footnote[N]/equation[K]) that no element matches — the
+    // resolver keys off LocalName. Walk per host paragraph and emit the same
+    // resolvable segments AddEquation returns: p[@paraId=X]/oMath[K] (inline) and
+    // p[@paraId=X]/oMathPara[K] (display, wrapper w:p added by the R5 fix),
+    // including hyperlink-nested math.
+    private void AddNoteEquationChildren(OpenXmlElement noteEl, DocumentNode node, string path, int depth)
+    {
+        int pIdx = 0;
+        foreach (var p in noteEl.Elements<Paragraph>())
+        {
+            pIdx++;
+            var seg = BuildParaPathSegment(p, pIdx);
+            void EmitFrom(OpenXmlElement container, string cSeg)
+            {
+                int di = 0;
+                foreach (var disp in container.Elements<M.Paragraph>())
+                    node.Children.Add(ElementToNode(disp, $"{cSeg}/oMathPara[{++di}]", depth - 1));
+                int ii = 0;
+                foreach (var inl in container.Elements<M.OfficeMath>())
+                    node.Children.Add(ElementToNode(inl, $"{cSeg}/oMath[{++ii}]", depth - 1));
+            }
+            EmitFrom(p, $"{path}/{seg}");
+            var hyperlinks = p.Elements<Hyperlink>().ToList();
+            for (int h = 0; h < hyperlinks.Count; h++)
+                EmitFrom(hyperlinks[h], $"{path}/{seg}/hyperlink[{h + 1}]");
+        }
     }
 
     private DocumentNode EndnoteToNode(Endnote enEl, DocumentNode node, string path, int depth)
@@ -1617,7 +2107,9 @@ public partial class WordHandler
         node.Type = "endnote";
         node.Text = GetFootnoteText(enEl);
         if (enEl.Id?.Value != null) node.Format["id"] = enEl.Id.Value;
-        if (enEl.Type?.Value != null) node.Format["type"] = enEl.Type.InnerText;
+        // Read InnerText, never .Value (see #324 — parsing an unknown enum throws).
+        if (enEl.Type != null && !string.IsNullOrEmpty(enEl.Type.InnerText))
+            node.Format["type"] = enEl.Type.InnerText;
         // R44 minor-5: mirror footnote firstRun readback for endnote.
         var enFirstRun = enEl.Descendants<Run>().FirstOrDefault(r => r.GetFirstChild<Text>() != null);
         if (enFirstRun?.RunProperties != null)
@@ -1656,12 +2148,7 @@ public partial class WordHandler
                 node.Children.Add(symNode);
                 enSymIdx++;
             }
-            int enEqIdx = 0;
-            foreach (var enEq in enEl.Descendants<M.OfficeMath>())
-            {
-                node.Children.Add(ElementToNode(enEq, $"{path}/equation[{enEqIdx + 1}]", depth - 1));
-                enEqIdx++;
-            }
+            AddNoteEquationChildren(enEl, node, path, depth);
         }
         return node;
     }
@@ -1679,6 +2166,12 @@ public partial class WordHandler
             var anchorPath = FindCommentAnchorPath(comment.Id.Value);
             if (anchorPath != null) node.Format["anchoredTo"] = anchorPath;
         }
+        // commentsExtended.xml (w15): resolved-state + reply-parent. `done` is
+        // emitted on every comment (enables `query 'comment[done=false]'`);
+        // `parentId` only on replies (the parent comment's w:id).
+        var (cmtParentId, cmtDone) = ReadCommentExInfo(comment);
+        node.Format["done"] = cmtDone ? "true" : "false";
+        if (cmtParentId != null) node.Format["parentId"] = cmtParentId;
         // R21-WB-1: surface direction from the first content paragraph's
         // pPr.BiDi so the cascade (already applied by ApplyCommentFormatKeys)
         // round-trips through Get. Mirrors footnote/endnote readback above.
@@ -1698,6 +2191,55 @@ public partial class WordHandler
         return BuildSectionNode(sectPrEl, path);
     }
 
+    // BUG-DUMP-DELININS / BUG-DUMP-MOVE-DEL: a run wrapped by an outer revision
+    // (ins / moveFrom / moveTo) AND an inner <w:del> must surface the inner
+    // deletion as revision.nested.* so the emitter rebuilds the nested
+    // <w:ins|moveFrom|moveTo><w:del> stack. Without it the <w:del> wrapper was
+    // dropped and the deleted text resurfaced as live, accepted content (a silent
+    // meaning change). ECMA-376 permits ins/moveFrom/moveTo to wrap a del.
+    private static void CaptureNestedDeletion(Run run, DocumentNode node)
+    {
+        var nestedDel = run.Ancestors<DeletedRun>().FirstOrDefault();
+        if (nestedDel == null) return;
+        node.Format["revision.nested.type"] = "del";
+        if (!string.IsNullOrEmpty(nestedDel.Author?.Value))
+            node.Format["revision.nested.author"] = nestedDel.Author!.Value!;
+        if (nestedDel.Date?.Value is DateTime nestedDelDate)
+            node.Format["revision.nested.date"] = nestedDelDate.ToString("o");
+        if (nestedDel.Id?.Value is { } nestedDelId)
+            node.Format["revision.nested.id"] = nestedDelId.ToString();
+    }
+
+    // BUG-DUMP-H99: detect a run that PACKS an entire field's fldChar chain
+    // (begin + <w:instrText> + separate + cached result + end) into a SINGLE
+    // <w:r>, instead of Word's usual one-structural-element-per-run shape. Such
+    // runs are emitted by some converters (RTF→docx, Markdown→docx) and a few
+    // apps for footer PAGE / STYLEREF fields. RunToNode surfaces only the FIRST
+    // structural element (GetFirstChild<FieldChar>()), so the instruction,
+    // separator, cached result and end fldChar were silently lost — and
+    // CollapseFieldChains then saw a lone begin and warn-dropped the whole field
+    // (the page number vanished). A run is "packed" when it carries at least one
+    // field-structural element (fldChar / instrText / delInstrText) alongside any
+    // other emittable child; the caller splits it into the same one-element-per-
+    // run node stream Word emits so the collapse pass rebuilds the field.
+    private static bool IsPackedFieldRun(Run run)
+    {
+        var fldChars = run.Elements<FieldChar>().ToList();
+        if (fldChars.Count == 0) return false;
+        bool hasBegin = fldChars.Any(f => string.Equals(
+            f.FieldCharType?.InnerText, "begin", StringComparison.OrdinalIgnoreCase));
+        bool hasEnd = fldChars.Any(f => string.Equals(
+            f.FieldCharType?.InnerText, "end", StringComparison.OrdinalIgnoreCase));
+        // Only a SELF-CONTAINED field (begin … end packed in one <w:r>) is split.
+        // A run carrying only a partial fragment (e.g. begin + instrText with the
+        // separate/end in sibling runs, or a lone begin — authored-garbage shapes)
+        // is left to RunToNode's first-match-wins type precedence: splitting it
+        // wouldn't help the round-trip (it still collapses to an unmatched-begin
+        // warn-drop) and would break the documented single-node contract
+        // (WordRunSpecialContentBugFixTests.FieldChar_PlusInstrText_InSameRun_StableType).
+        return hasBegin && hasEnd;
+    }
+
     private DocumentNode RunToNode(Run run, DocumentNode node, string path)
     {
         node.Type = "run";
@@ -1713,6 +2255,33 @@ public partial class WordHandler
         // to <w:br/>) rides along inside the same verbatim run XML.
         if (run.GetFirstChild<PageNumber>() != null)
             node.Format["_hasPgNum"] = true;
+        // BUG-DUMP-R40-3: a run containing <w:noBreakHyphen/> (non-breaking
+        // hyphen glyph) or <w:softHyphen/> (discretionary hyphen) — siblings of
+        // <w:t>/<w:tab>/<w:br> inside the run — has no scalar add/set
+        // representation. GetRunText surfaces the Unicode glyph (U+2011 / U+00AD)
+        // as Text, but the typed `add p text="…"`/`add r` path persists that
+        // glyph as literal <w:t> text and the structural hyphen element vanishes
+        // from the round-trip. Mirror the pgNum/dateField raw-set fallback: stamp
+        // a sentinel so the run stays on the explicit-run path and
+        // TryEmitHyphenRun re-inserts the verbatim <w:r> (the hyphen element AND
+        // any co-located <w:t> text) at its source position. node.Type/node.Text
+        // are untouched — the flag only routes the emitter.
+        // Record the KIND ("soft"/"noBreak") so every emit site (TryEmitHyphenRun
+        // AND EmitStructuredHyperlink's trailing-run path) can rebuild the right
+        // structural element without re-probing the raw XML. _hasHyphen stays
+        // truthy (non-empty string) so the existing routing checks are unaffected.
+        if (run.GetFirstChild<SoftHyphen>() != null)
+            node.Format["_hasHyphen"] = "soft";
+        else if (run.GetFirstChild<NoBreakHyphen>() != null)
+            node.Format["_hasHyphen"] = "noBreak";
+        // BUG-DUMP-R40-2: surface <w:annotationRef/> (the comment-reference mark
+        // that opens every Word-authored comment body). GetRunText emits no
+        // glyph for it, so the run looked empty and the typed `add comment`/`add
+        // r` path dropped the mark — the rebuilt comment lost its clickable
+        // reference mark and the run's rStyle="CommentReference". Stamp a flag so
+        // EmitComments rebuilds the annotationRef run verbatim (with its rStyle).
+        if (run.GetFirstChild<AnnotationReferenceMark>() != null)
+            node.Format["annotationRef"] = true;
         // BUG-DUMP-DATEFIELD: a run containing a Word date-component placeholder
         // element — <w:dayLong/> / <w:dayShort/> / <w:monthLong/> / <w:monthShort/>
         // / <w:yearLong/> / <w:yearShort/> (Word substitutes the current date at
@@ -1763,6 +2332,18 @@ public partial class WordHandler
                 node.Format["revision.date"] = insDate.ToString("o");
             if (insAncestor.Id?.Value is { } insId)
                 node.Format["revision.id"] = insId.ToString();
+            // BUG-DUMP-DELININS: a <w:ins> may itself contain a <w:del> (one
+            // reviewer inserts text, a second reviewer deletes that insertion).
+            // The run is then BOTH inserted and deleted and its text rides in
+            // <w:delText>. A single revision.type can't carry both wrappers, so
+            // the inner del was dropped — the deletion round-tripped as a live
+            // insertion (<w:delText> rebuilt as <w:t>, the deleted content
+            // silently un-deleted; this is the cd241 delText-loss class).
+            // A run with BOTH an ins AND a del ancestor is ins-outer/del-inner
+            // (ECMA-376 permits ins⊃del). Capture the inner del as revision.nested.*
+            // so the emitter rebuilds the <w:ins><w:del> stack. (moveFrom/moveTo may
+            // also wrap a del — same capture, see those branches.)
+            CaptureNestedDeletion(run, node);
         }
         else if (moveFromAncestor != null)
         {
@@ -1779,6 +2360,7 @@ public partial class WordHandler
                 node.Format["revision.date"] = mfDate.ToString("o");
             if (moveFromAncestor.Id?.Value is { } mfId)
                 node.Format["revision.id"] = mfId.ToString();
+            CaptureNestedDeletion(run, node);   // BUG-DUMP-MOVE-DEL: moveFrom⊃del
         }
         else if (moveToAncestor != null)
         {
@@ -1789,6 +2371,7 @@ public partial class WordHandler
                 node.Format["revision.date"] = mtDate.ToString("o");
             if (moveToAncestor.Id?.Value is { } mtId)
                 node.Format["revision.id"] = mtId.ToString();
+            CaptureNestedDeletion(run, node);   // BUG-DUMP-MOVE-DEL: moveTo⊃del
         }
         else
         {
@@ -1831,10 +2414,16 @@ public partial class WordHandler
                     // child class round-trips through OpenXml 3.x.
                     var prevPrev = rPrChange.GetFirstChild<PreviousRunProperties>();
                     var prevPlain = rPrChange.GetFirstChild<RunProperties>();
-                    bool prevHas = (prevPrev != null && prevPrev.HasChildren)
-                                || (prevPlain != null && prevPlain.HasChildren);
-                    if (prevHas)
-                        node.Format["revision.beforeLost"] = true;
+                    OpenXmlElement? prevRun = (prevPrev != null && prevPrev.HasChildren)
+                        ? prevPrev
+                        : (prevPlain != null && prevPlain.HasChildren) ? prevPlain : null;
+                    // BUG-DUMP-R43-8: capture the verbatim prior-rPr snapshot so
+                    // the emitter can restore it (revision.beforeXml) instead of
+                    // dropping it and emitting an empty marker. Falls back to the
+                    // beforeLost warning only when the inner snapshot is empty
+                    // (nothing to carry).
+                    if (prevRun != null)
+                        node.Format["revision.beforeXml"] = prevRun.OuterXml;
                 }
             }
         }
@@ -1905,8 +2494,15 @@ public partial class WordHandler
         // Complex-script readback (font.cs / size.cs / bold.cs / italic.cs).
         // See WordHandler.I18n.cs.
         ReadComplexScriptRunFormatting(run.RunProperties, null, node.Format);
-        if (run.RunProperties?.Color?.ThemeColor?.HasValue == true) node.Format["color"] = run.RunProperties.Color.ThemeColor.InnerText;
-        else if (run.RunProperties?.Color?.Val?.Value != null) node.Format["color"] = ParseHelpers.FormatHexColor(run.RunProperties.Color.Val.Value);
+        // BUG-DUMP-R44-1: direct run color must carry BOTH the explicit hex val
+        // AND the theme linkage (themeColor/themeShade/themeTint) via the shared
+        // ';themeColor=…' tail convention. The old code emitted only the theme
+        // name when ThemeColor was present, dropping an explicit w:val (e.g.
+        // <w:color w:val="FFFFFF" w:themeColor="background1"/> baked white text
+        // that rebuilt as val="auto" → invisible black-on-black). Mirrors the
+        // style-scoped fix (StyleColorWithThemeTail, BUG-DUMP-R43-3).
+        if (run.RunProperties?.Color != null && StyleColorWithThemeTail(run.RunProperties.Color) is { } runColor)
+            node.Format["color"] = runColor;
         if (run.RunProperties?.Underline?.Val != null) node.Format["underline"] = run.RunProperties.Underline.Val.InnerText;
         // CONSISTENCY(underline-color): backfilled from style Get edc8f884.
         if (run.RunProperties?.Underline?.Color?.Value != null)
@@ -1941,8 +2537,10 @@ public partial class WordHandler
         // lowered baseline offset in half-points). Mirror it on the Get
         // side so the round-trip key survives.
         var posVal = run.RunProperties?.GetFirstChild<Position>()?.Val?.Value;
-        if (!string.IsNullOrEmpty(posVal))
-            node.Format["position"] = posVal;
+        if (!string.IsNullOrEmpty(posVal)
+            && int.TryParse(posVal, System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out var posHalfPts))
+            node.Format["position"] = $"{posHalfPts / 2.0:0.##}pt";
         if (run.RunProperties?.Spacing?.Val?.HasValue == true)
             node.Format["charSpacing"] = $"{run.RunProperties.Spacing.Val.Value / 20.0:0.##}pt";
         // BUG-DUMP22-08: <w:bdr/> (character border) is multi-attribute
@@ -1958,26 +2556,33 @@ public partial class WordHandler
             var bdrSize = rBdr.Size?.Value;
             var bdrColor = rBdr.Color?.Value;
             var bdrSpace = rBdr.Space?.Value;
-            node.Format["bdr"] = string.Join(';', new[]
+            // BUG-DUMP-R36-1: append w:shadow / w:frame as positional segments
+            // 5/6 (STYLE;SIZE;COLOR;SPACE;SHADOW;FRAME). Emit only when present
+            // so a plain border keeps its 4-field shape (back-compat) and does
+            // not gain a spurious shadow="false"/frame="false" on replay.
+            var segs = new System.Collections.Generic.List<string>
             {
-                bdrStyle,
+                bdrStyle ?? "single",
                 bdrSize?.ToString() ?? "",
                 string.IsNullOrEmpty(bdrColor) ? "" : ParseHelpers.FormatHexColor(bdrColor),
                 bdrSpace?.ToString() ?? "0"
-            });
+            };
+            bool? bdrShadow = rBdr.Shadow?.Value;
+            bool? bdrFrame = rBdr.Frame?.Value;
+            if (bdrShadow.HasValue || bdrFrame.HasValue)
+                segs.Add(bdrShadow == true ? "true" : "false");
+            if (bdrFrame.HasValue)
+                segs.Add(bdrFrame == true ? "true" : "false");
+            node.Format["bdr"] = string.Join(';', segs);
         }
         if (run.RunProperties?.Shading != null)
         {
-            // BUG-DUMP22-01/02: surface val/fill/color sub-keys instead of
-            // a bare `shading=fill` value. The bare form silently coerced
-            // val to "clear" and dropped color on dump round-trip. Mirrors
-            // the paragraph/table/cell shading reader (round-21 fix).
-            var rShdVal = run.RunProperties.Shading.Val?.InnerText;
-            var rShdFill = run.RunProperties.Shading.Fill?.Value;
-            var rShdColor = run.RunProperties.Shading.Color?.Value;
-            if (!string.IsNullOrEmpty(rShdVal)) node.Format["shading.val"] = rShdVal;
-            if (!string.IsNullOrEmpty(rShdFill)) node.Format["shading.fill"] = ParseHelpers.FormatHexColor(rShdFill);
-            if (!string.IsNullOrEmpty(rShdColor)) node.Format["shading.color"] = ParseHelpers.FormatHexColor(rShdColor);
+            // CONSISTENCY(shd-canonical-fill): solid run shading reads back as
+            // the canonical `fill` key (matches table cells / paragraphs); true
+            // pattern/theme keeps the shading.val/.fill/.color detail keys (the
+            // dump→batch fold consumes them). w:highlight and the w14 text
+            // shadow are separate elements handled elsewhere — only w:shd here.
+            ReadShadingCanonical(run.RunProperties.Shading, node);
         }
         // w14 text effects
         ReadW14TextEffects(run.RunProperties, node);
@@ -1994,14 +2599,43 @@ public partial class WordHandler
             // combine group (a semantic grouping). Curated reader emitted
             // vert/combine/vertCompress/combineBrackets but dropped w:id on
             // dump→batch round-trip. Set side already accepts eastAsianLayout.id.
-            if (eal.Id?.HasValue == true) node.Format["eastAsianLayout.id"] = eal.Id.InnerText;
-            if (eal.Vertical?.Value == true) node.Format["eastAsianLayout.vert"] = "1";
-            if (eal.Combine?.Value == true) node.Format["eastAsianLayout.combine"] = "1";
-            if (eal.VerticalCompress?.HasValue == true)
-                node.Format["eastAsianLayout.vertCompress"] = eal.VerticalCompress.InnerText;
-            if (eal.CombineBrackets?.HasValue == true)
-                node.Format["eastAsianLayout.combineBrackets"] = eal.CombineBrackets.InnerText;
+            // BUG-DUMP-R32-1: read eastAsianLayout attrs as RAW strings, never
+            // the strongly-typed SDK accessors. w:combine / w:vert are declared
+            // ST_OnOff in the schema, but Word's "Combine Characters" feature
+            // writes w:combine="lines" / "letters" (and brackets variants), which
+            // the typed getter (eal.Combine.Value) parses as ST_OnOff and THROWS
+            // ("text value invalid… only true/false/on/off/0/1"), aborting the
+            // ENTIRE dump. GetAttribute returns whatever string the source had so
+            // we round-trip "lines"/"letters"/"1"/etc. verbatim.
+            string? RawEalAttr(string localName) =>
+                eal.GetAttributes().FirstOrDefault(a =>
+                    a.LocalName.Equals(localName, StringComparison.Ordinal)).Value;
+            var ealId             = RawEalAttr("id");
+            var ealVert           = RawEalAttr("vert");
+            var ealCombine        = RawEalAttr("combine");
+            var ealVertCompress   = RawEalAttr("vertCompress");
+            var ealCombineBracket = RawEalAttr("combineBrackets");
+            if (!string.IsNullOrEmpty(ealId)) node.Format["eastAsianLayout.id"] = ealId;
+            // vert / combine are ST_OnOff but Word may emit non-boolean values
+            // (combine="lines"/"letters"). Emit "1" for the truthy boolean forms
+            // (keeps the prior dotted-key contract) and pass any other value
+            // through verbatim so the rebuild reproduces the source attribute.
+            if (!string.IsNullOrEmpty(ealVert))
+                node.Format["eastAsianLayout.vert"] = NormalizeEalOnOff(ealVert);
+            if (!string.IsNullOrEmpty(ealCombine))
+                node.Format["eastAsianLayout.combine"] = NormalizeEalOnOff(ealCombine);
+            if (!string.IsNullOrEmpty(ealVertCompress))
+                node.Format["eastAsianLayout.vertCompress"] = ealVertCompress;
+            if (!string.IsNullOrEmpty(ealCombineBracket))
+                node.Format["eastAsianLayout.combineBrackets"] = ealCombineBracket;
         }
+        // BUG-DUMP-R32-1: collapse the boolean ST_OnOff spellings to "1" (the
+        // dotted-key contract the apply side already understands) while passing
+        // any non-boolean value (combine="lines"/"letters") through unchanged.
+        static string NormalizeEalOnOff(string raw) =>
+            raw is "true" or "on" or "1" ? "1"
+            : raw is "false" or "off" or "0" ? "0"
+            : raw;
         // Long-tail fallback: surface every rPr child the curated reader
         // didn't consume. Symmetric with the Set-side TryCreateTypedChild
         // fallback in SetElementRun (WordHandler.Set.Element.cs).
@@ -2086,17 +2720,35 @@ public partial class WordHandler
             var ptabEl = run.GetFirstChild<PositionalTab>();
             if (ptabEl != null)
             {
-                node.Type = "ptab";
                 // Open XML SDK v3 enum .ToString() returns "FooValues { }"
                 // — use .InnerText to get the actual XML attribute value
                 // ("center", "right", "begin", etc.). Same trap as the
-                // LineSpacingRuleValues note in WordHandler CLAUDE.md.
-                if (ptabEl.Alignment?.HasValue == true)
-                    node.Format["align"] = ptabEl.Alignment.InnerText;
-                if (ptabEl.RelativeTo?.HasValue == true)
-                    node.Format["relativeTo"] = ptabEl.RelativeTo.InnerText;
-                if (ptabEl.Leader?.HasValue == true)
-                    node.Format["leader"] = ptabEl.Leader.InnerText;
+                // LineSpacingRuleValues note in the Word handler conventions.
+                var ptabAlign = ptabEl.Alignment?.HasValue == true ? ptabEl.Alignment.InnerText : null;
+                var ptabRelTo = ptabEl.RelativeTo?.HasValue == true ? ptabEl.RelativeTo.InnerText : null;
+                var ptabLeader = ptabEl.Leader?.HasValue == true ? ptabEl.Leader.InnerText : null;
+                // BUG-DUMP-DELTAB sibling (BUG-DUMP-PTABTEXT): when the run ALSO
+                // carries text (<w:t> or <w:delText>), the standalone `add ptab`
+                // type-upgrade would drop that co-resident text — and unlike a
+                // plain tab the ptab can't ride back through GetRunText's \t, so
+                // keeping it a plain run would instead drop the ptab. Keep the run
+                // a `run` AND carry the ptab as inline props so AddRun rebuilds
+                // <w:ptab/> ahead of the text, preserving BOTH.
+                bool hasText = run.Elements<Text>().Any() || run.Elements<DeletedText>().Any();
+                if (hasText)
+                {
+                    node.Format["ptabInline"] = "true";
+                    if (ptabAlign != null) node.Format["ptabInline.align"] = ptabAlign;
+                    if (ptabRelTo != null) node.Format["ptabInline.relativeTo"] = ptabRelTo;
+                    if (ptabLeader != null) node.Format["ptabInline.leader"] = ptabLeader;
+                }
+                else
+                {
+                    node.Type = "ptab";
+                    if (ptabAlign != null) node.Format["align"] = ptabAlign;
+                    if (ptabRelTo != null) node.Format["relativeTo"] = ptabRelTo;
+                    if (ptabLeader != null) node.Format["leader"] = ptabLeader;
+                }
             }
         }
         if (node.Type == "run")
@@ -2114,6 +2766,12 @@ public partial class WordHandler
                 // closes the loop the Round 3 dirty fix opened.
                 if (fldCharEl.Dirty?.Value == true)
                     node.Format["dirty"] = true;
+                // BUG-DUMP-R37-4: <w:fldChar w:fldLock="true"> — the field is
+                // locked against F9/recalc. Lives on the begin fldChar; surface
+                // it so CollapseFieldChains can carry it onto the synthetic
+                // field node and AddField re-applies it on replay.
+                if (fldCharEl.FieldLock?.Value == true)
+                    node.Format["fldLock"] = true;
                 if (fldCharEl.FormFieldData != null)
                 {
                     node.Format["hasFormFieldData"] = true;
@@ -2174,8 +2832,17 @@ public partial class WordHandler
                         node.Format["ffType"] = "checkbox";
                         var cChecked = cb.GetFirstChild<Checked>();
                         var cDefault = cb.GetFirstChild<DefaultCheckBoxFormFieldState>();
-                        var isChk = cChecked?.Val?.Value ?? cDefault?.Val?.Value ?? false;
-                        node.Format["ffChecked"] = isChk;
+                        // BUG-DUMP-FFCHECKBOX-DEFAULT: <w:checked> (current state)
+                        // and <w:default> (initial/reset state) are independent —
+                        // surface them DISTINCTLY, each only when present (mirror the
+                        // dropdown ffResult/ffDefault split, BUG-DUMP-R27-3). The old
+                        // readback collapsed `checked ?? default` into one ffChecked
+                        // and dropped <w:default>, so a checkbox whose default differed
+                        // from its current state round-tripped with the default flipped
+                        // and the explicit current marker lost or a spurious one added.
+                        // (<w:checked/> with no w:val means checked=true.)
+                        if (cChecked != null) node.Format["ffChecked"] = cChecked.Val?.Value ?? true;
+                        if (cDefault != null) node.Format["ffDefault"] = cDefault.Val?.Value ?? true;
                         var cSize = cb.GetFirstChild<FormFieldSize>()?.Val?.Value;
                         if (!string.IsNullOrEmpty(cSize))
                             node.Format["ffCheckBoxSize"] = cSize;
@@ -2243,7 +2910,11 @@ public partial class WordHandler
         // checks "no Text element" (not "node.Text empty") because
         // GetRunText now surfaces TabChar as \t in node.Text. A pure
         // <w:r><w:tab/></w:r> run has no <w:t> child but node.Text="\t".
-        if (node.Type == "run" && !run.Elements<Text>().Any())
+        // BUG-DUMP-DELTAB: also exclude runs carrying <w:delText> (a tracked
+        // deletion). GetRunText surfaces delText into node.Text; without this
+        // exclusion a deleted run mixing <w:tab/> + <w:delText> was reclassified
+        // tab-only and node.Text wiped to "", silently dropping the deleted text.
+        if (node.Type == "run" && !run.Elements<Text>().Any() && !run.Elements<DeletedText>().Any())
         {
             var tabEls = run.Elements<TabChar>().ToList();
             // BUG-DUMP-R25-2: a tab-only run carrying MULTIPLE <w:tab/> chars
@@ -2271,7 +2942,7 @@ public partial class WordHandler
         // with text="\n" that the emitter mis-rendered. A mixed run
         // <w:t>foo</w:t><w:br/> still has a <w:t> child, so it stays a run
         // (text="foo\n") and the inline break is preserved as \n.
-        if (node.Type == "run" && !run.Elements<Text>().Any())
+        if (node.Type == "run" && !run.Elements<Text>().Any() && !run.Elements<DeletedText>().Any())
         {
             var breakEl = run.GetFirstChild<Break>();
             if (breakEl != null)
@@ -2316,6 +2987,12 @@ public partial class WordHandler
                             ? "line"
                             : bt;
                     }
+                    // <w:br w:clear="all|left|right|none"/> — a text-wrapping
+                    // break's float-clearing behavior. Dropping it left spacer
+                    // lines beside a floating table instead of below it, and
+                    // the layout below merged upward.
+                    if (breakEl.Clear?.HasValue == true)
+                        node.Format["breakClear"] = breakEl.Clear.InnerText;
                 }
             }
         }
@@ -2410,8 +3087,22 @@ public partial class WordHandler
         // that a source document already authored.
         if (node.Type is "fieldChar" or "instrText" or "break")
         {
+            // BUG-DUMP-R46-FFSIZE: a FORMCHECKBOX / FORMTEXT begin fieldChar
+            // legitimately carries the field-run's typography — a <w:sizeAuto/>
+            // checkbox sizes its glyph to the run's FONT SIZE, and AddFormField
+            // stamps the dumped size/bold/color/font back onto every rebuilt
+            // field run. Stripping it (as noise) shrank the dumped form field to
+            // the docDefaults size, enlarging the checkbox and inflating each
+            // list row. Keep the field-run formatting on a form-field begin node
+            // (it rides the FieldResultFormatKeys channel into `add formfield`);
+            // every other field marker still sheds its noise typography.
+            bool keepFieldRunFmt = node.Format.ContainsKey("hasFormFieldData");
             foreach (var noiseKey in TypographyOnlyKeys)
+            {
+                if (keepFieldRunFmt && FieldRunFormatKeepKeys.Contains(noiseKey))
+                    continue;
                 node.Format.Remove(noiseKey);
+            }
         }
         return node;
     }
@@ -2484,14 +3175,15 @@ public partial class WordHandler
     private DocumentNode TableToNode(Table table, DocumentNode node, string path, int depth)
     {
         node.Type = "table";
-        node.ChildCount = table.Elements<TableRow>().Count();
-        var firstRow = table.Elements<TableRow>().FirstOrDefault();
+        var flatRows = GetTableRowsFlattened(table);
+        node.ChildCount = flatRows.Count;
+        var firstRow = flatRows.FirstOrDefault();
         // Use grid column count (from TableGrid) instead of cell count for accurate column reporting
         var gridColCount = table.GetFirstChild<TableGrid>()?.Elements<GridColumn>().Count();
         // CONSISTENCY(format-stringy): user-facing numeric counts are
         // stored as strings to match other Word format keys (size "14pt",
         // spacing "12pt"). Avoids object-vs-int comparison surprises.
-        node.Format["cols"] = (gridColCount ?? firstRow?.Elements<TableCell>().Count() ?? 0).ToString();
+        node.Format["cols"] = (gridColCount ?? (firstRow != null ? GetRowCellsFlattened(firstRow).Count : 0)).ToString();
         node.Format["rows"] = node.ChildCount.ToString();
         // _gridCols: actual <w:gridCol> count (0 when TableGrid is missing
         // or empty), unbiased by the row-cell fallback that `cols` uses for
@@ -2501,6 +3193,17 @@ public partial class WordHandler
         // via tcW (or auto-fit). Underscore-prefixed to mark it as
         // internal-only (not a user-facing Set/Add key).
         node.Format["_gridCols"] = (gridColCount ?? 0).ToString();
+
+        // BUG-DUMP-R43-9: a <w:tblGridChange> records the prior column-grid as
+        // a tracked change. It carries no author/date (schema has only w:id) and
+        // no property-fold host, so unlike the other *PrChange markers it has no
+        // attribution to re-stamp — capture the FULL marker verbatim (mirrors
+        // cellMerge.xml) and let EmitTable raw-set it back into the tblGrid.
+        // Without this, a standalone tblGridChange (one not produced as a side
+        // effect of a width Set) was dropped entirely on round-trip.
+        var gridChange = table.GetFirstChild<TableGrid>()?.GetFirstChild<TableGridChange>();
+        if (gridChange != null)
+            node.Format["tblGridChange.xml"] = gridChange.OuterXml;
 
         var tp = table.GetFirstChild<TableProperties>();
         if (tp != null)
@@ -2518,12 +3221,45 @@ public partial class WordHandler
                     node.Format["tblPrChange.author"] = tblPrChange.Author!.Value!;
                 if (tblPrChange.Date?.Value is DateTime tDate)
                     node.Format["tblPrChange.date"] = tDate.ToString("o");
+                // BUG-DUMP-R43-9: carry the verbatim prior-tblPr snapshot.
+                var tblPrev = tblPrChange.GetFirstChild<PreviousTableProperties>();
+                if (tblPrev != null && tblPrev.HasChildren)
+                    node.Format["tblPrChange.beforeXml"] = tblPrev.OuterXml;
             }
             // Table style
             // BUG-R3-05: empty Val (set via legacy code that wrote tblStyle
             // with empty string) must NOT surface as a "style" key.
             if (!string.IsNullOrEmpty(tp.TableStyle?.Val?.Value))
                 node.Format["style"] = tp.TableStyle.Val.Value!;
+            // BUG-DUMP-R36-2: tblStyleRowBandSize / tblStyleColBandSize control
+            // how many rows/cols make up one stripe when a banded table style
+            // applies (default 1). Previously dropped on round-trip — band size 2
+            // stripes every 2nd row instead of every row, a visible change.
+            // Walk children by local name rather than GetFirstChild<T>: in
+            // CT_TblPr these elements precede tblW, and real-world producers that
+            // emit them AFTER tblW make the strict SDK parser type them as
+            // OpenXmlUnknownElement (the typed accessor then returns null).
+            // Our own AddTable writes them inside an mc:AlternateContent
+            // Requires="w" guard (CT_TblPr has no slot for them — see
+            // AddTable's band-guard comment), so additionally unwrap one
+            // level of direct AlternateContent/Choice. Scoped unwrap, not
+            // Descendants(): a tblPrChange snapshot must not leak its
+            // prior band sizes onto the live table.
+            foreach (var tpChild in tp.ChildElements.SelectMany(c =>
+                         c is AlternateContent
+                             ? c.ChildElements.OfType<AlternateContentChoice>()
+                                .SelectMany(ch => ch.ChildElements)
+                             : new[] { c }.AsEnumerable()))
+            {
+                var ln = tpChild.LocalName;
+                if (ln is not ("tblStyleRowBandSize" or "tblStyleColBandSize")) continue;
+                string? valAttr = null;
+                foreach (var a in tpChild.GetAttributes())
+                    if (a.LocalName == "val") { valAttr = a.Value; break; }
+                if (!int.TryParse(valAttr, out var bandVal)) continue;
+                if (ln == "tblStyleRowBandSize") node.Format["rowBandSize"] = bandVal;
+                else node.Format["colBandSize"] = bandVal;
+            }
             // Table borders. `LeftBorder`/`RightBorder` only catch
             // <w:left>/<w:right>; bidi-aware sources use <w:start>/<w:end>
             // which the SDK does NOT alias onto Left/Right (the typed
@@ -2561,7 +3297,7 @@ public partial class WordHandler
                 // BUG-DUMP19-03: type=auto must round-trip as "auto", not
                 // collapse to a bare dxa integer (Width="0").
                 node.Format["width"] = wType == TableWidthUnitValues.Pct
-                    ? (twWidth / 50) + "%"
+                    ? FormatPctWidth(twWidth)
                     : wType == TableWidthUnitValues.Auto
                         ? "auto"
                         : twWidth.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -2581,13 +3317,27 @@ public partial class WordHandler
                 // phantom `width=…` key.
                 node.Format["_noTblW"] = true;
             }
-            // Alignment
-            if (tp.TableJustification?.Val?.Value != null)
-                node.Format["align"] = tp.TableJustification.Val.InnerText;
+            // Alignment. Read InnerText, never .Value — reading the enum .Value
+            // parses it, and a table <w:jc> written by other producers can carry
+            // an ISO/paragraph value (start / end / distribute / both) that the
+            // SDK's TableRowAlignmentValues enum (left/center/right) rejects. That
+            // FormatException crashed the entire get/query traversal under /body
+            // (#324). InnerText returns the raw token safely and round-trips.
+            var tblJcVal = tp.TableJustification?.Val;
+            if (tblJcVal != null && !string.IsNullOrEmpty(tblJcVal.InnerText))
+                node.Format["align"] = tblJcVal.InnerText;
             // Indent
             // BUG-R4B(BUG1): decimal-tolerant width read (w:tblInd w:w="0.0").
+            // BUG-DUMP-R34-TBLIND: preserve the indent UNIT. A pct-typed tblInd
+            // (w:type="pct", value in fiftieths-of-a-percent) was read as a bare
+            // int and re-added as dxa twips, so a "2%" table indent (≈180 twips on
+            // a letter page) collapsed to 100 twips — shifting the whole table
+            // (and its bordered answer boxes) left. Encode pct as the same "X%"
+            // form table width uses, so Add/Set re-parse the unit.
             if (SafeWidth(tp.TableIndentation?.Width) is int tblIndW)
-                node.Format["indent"] = tblIndW;
+                node.Format["indent"] = tp.TableIndentation!.Type?.Value == TableWidthUnitValues.Pct
+                    ? FormatPctWidth(tblIndW)
+                    : (object)tblIndW;
             // Cell spacing
             if (SafeWidth(tp.TableCellSpacing?.Width) is int tblCsW)
                 node.Format["cellSpacing"] = tblCsW;
@@ -2598,11 +3348,78 @@ public partial class WordHandler
             // get and is round-trip safe with the dump/replay pipeline.
             if (tp.TableLayout?.Type?.Value != null)
                 node.Format["layout"] = tp.TableLayout.Type.Value == TableLayoutValues.Fixed ? "fixed" : "autofit";
+            // BUG-DUMP-R40-5: <w:tblLook> conditional-formatting bitmask
+            // (firstRow/lastRow/firstColumn/lastColumn/noHBand/noVBand) controls
+            // which banded/conditional table-style facets apply. Previously
+            // dropped on dump→batch, so AddTable's default seed (04A0 = firstRow +
+            // firstColumn) leaked onto every table — wrongly enabling first-column
+            // bold/shading under conditional styles. The combined w:val hex is the
+            // authoritative form (Word reads both w:val and the decomposed boolean
+            // attrs, but w:val wins). Surface the verbatim hex so EmitTable/AddTable
+            // round-trip every bit. Walk children by local name (CT_TblPr orders
+            // tblLook last; a producer emitting attrs the SDK can't type still
+            // exposes them via GetAttributes). If the source had NO tblLook, emit
+            // no key — AddTable then suppresses the default seed.
+            foreach (var tpChild in tp.ChildElements)
+            {
+                if (tpChild.LocalName != "tblLook") continue;
+                string? lookVal = null;
+                foreach (var a in tpChild.GetAttributes())
+                    if (a.LocalName == "val") { lookVal = a.Value; break; }
+                if (!string.IsNullOrEmpty(lookVal))
+                {
+                    // Normalize to 4-digit uppercase hex (Word writes "0620").
+                    if (int.TryParse(lookVal, System.Globalization.NumberStyles.HexNumber,
+                            System.Globalization.CultureInfo.InvariantCulture, out var lookBits))
+                        node.Format["tblLook"] = lookBits.ToString("X4", System.Globalization.CultureInfo.InvariantCulture);
+                    else
+                        node.Format["tblLook"] = lookVal;
+                }
+                else
+                {
+                    // No w:val — reconstruct the bitmask from the decomposed
+                    // boolean attributes so the round-trip is still lossless.
+                    int bits = 0;
+                    foreach (var a in tpChild.GetAttributes())
+                    {
+                        bool on = a.Value == "1" || a.Value == "true";
+                        if (!on) continue;
+                        switch (a.LocalName)
+                        {
+                            case "firstRow": bits |= 0x0020; break;
+                            case "lastRow": bits |= 0x0040; break;
+                            case "firstColumn": bits |= 0x0080; break;
+                            case "lastColumn": bits |= 0x0100; break;
+                            case "noHBand": bits |= 0x0200; break;
+                            case "noVBand": bits |= 0x0400; break;
+                        }
+                    }
+                    node.Format["tblLook"] = bits.ToString("X4", System.Globalization.CultureInfo.InvariantCulture);
+                }
+                break;
+            }
             // Direction (CT_TblPrBase / w:bidiVisual). Mirrors paragraph
-            // direction vocabulary; presence-only readback (no bidiVisual
-            // means no key — LTR is the default).
-            if (tp.GetFirstChild<BiDiVisual>() != null)
-                node.Format["direction"] = "rtl";
+            // direction vocabulary. bidiVisual is a CT_OnOff toggle: present
+            // with no val (or val=true) is ON (RTL); val="0"/false is an
+            // explicit OFF (LTR). Read the val — a presence-only check turned a
+            // source's explicit `<w:bidiVisual w:val="0"/>` into direction=rtl,
+            // and AddTable then stamped a bare (ON) `<w:bidiVisual/>`, visually
+            // mirroring the columns. Emit rtl only when the toggle is actually
+            // ON; an OFF/absent toggle leaves no key, and WordBatchEmitter
+            // pins direction=ltr for that case (see EmitTable).
+            var tblBidi = tp.GetFirstChild<BiDiVisual>();
+            if (tblBidi != null)
+            {
+                // CT_OnOff: no val attribute (or a truthy val) is ON; an
+                // explicit falsey val ("0"/"false"/"off") is OFF. Read the raw
+                // attribute text so the check is robust regardless of how the
+                // SDK surfaces the toggle's typed value.
+                var bidiRaw = tblBidi.Val?.InnerText;
+                bool bidiOn = bidiRaw is null
+                    || !(bidiRaw is "0" or "false" or "off");
+                if (bidiOn)
+                    node.Format["direction"] = "rtl";
+            }
             // Default cell margin (padding)
             var dcm = tp.TableCellMarginDefault;
             // BUG-R4B(BUG1): decimal-tolerant margin reads.
@@ -2663,6 +3480,7 @@ public partial class WordHandler
                 if (!string.IsNullOrEmpty(tShdVal)) node.Format["shading.val"] = tShdVal;
                 if (!string.IsNullOrEmpty(tShdFill)) node.Format["shading.fill"] = ParseHelpers.FormatHexColor(tShdFill);
                 if (!string.IsNullOrEmpty(tShdColor)) node.Format["shading.color"] = ParseHelpers.FormatHexColor(tShdColor);
+                ReadShadingTheme(tp.Shading, node);
             }
 
             // BUG-R3-01: tblLook readback — Set wrote the XML correctly, but
@@ -2719,19 +3537,19 @@ public partial class WordHandler
         if (depth > 0)
         {
             int rowIdx = 0;
-            foreach (var row in table.Elements<TableRow>())
+            foreach (var row in GetTableRowsFlattened(table))
             {
                 var rowNode = new DocumentNode
                 {
                     Path = $"{path}/tr[{rowIdx + 1}]",
                     Type = "row",
-                    ChildCount = row.Elements<TableCell>().Count()
+                    ChildCount = GetRowCellsFlattened(row).Count
                 };
                 ReadRowProps(row, rowNode);
                 if (depth > 1)
                 {
                     int cellIdx = 0;
-                    foreach (var cell in row.Elements<TableCell>())
+                    foreach (var cell in GetRowCellsFlattened(row))
                     {
                         var cellNode = new DocumentNode
                         {
@@ -2816,12 +3634,12 @@ public partial class WordHandler
     private DocumentNode TableRowToNode(TableRow directRow, DocumentNode node, string path, int depth)
     {
         node.Type = "row";
-        node.ChildCount = directRow.Elements<TableCell>().Count();
+        node.ChildCount = GetRowCellsFlattened(directRow).Count;
         ReadRowProps(directRow, node);
         if (depth > 0)
         {
             int cellIdx = 0;
-            foreach (var cell in directRow.Elements<TableCell>())
+            foreach (var cell in GetRowCellsFlattened(directRow))
             {
                 var cellNode = new DocumentNode
                 {
@@ -2879,11 +3697,23 @@ public partial class WordHandler
             if (sdtId?.Val?.Value != null) node.Format["id"] = sdtId.Val.Value;
 
             // Determine SDT type (check specific types first, text last as fallback)
-            if (sdtProps.GetFirstChild<SdtContentDropDownList>() != null) node.Format["type"] = "dropdown";
+            // BUG-DUMP-R42-7/8: <w:group/> and <w:picture/> markers identify a
+            // grouping / picture content control; without reading them the
+            // control was reported (and later rebuilt) as a generic rich-text SDT.
+            var checkBoxEl = sdtProps.GetFirstChild<DocumentFormat.OpenXml.Office2010.Word.SdtContentCheckBox>();
+            if (sdtProps.GetFirstChild<SdtContentGroup>() != null) node.Format["type"] = "group";
+            else if (sdtProps.GetFirstChild<SdtContentPicture>() != null) node.Format["type"] = "picture";
+            else if (checkBoxEl != null) node.Format["type"] = "checkbox";
+            else if (sdtProps.GetFirstChild<SdtContentDropDownList>() != null) node.Format["type"] = "dropdown";
             else if (sdtProps.GetFirstChild<SdtContentComboBox>() != null) node.Format["type"] = "combobox";
             else if (sdtProps.GetFirstChild<SdtContentDate>() != null) node.Format["type"] = "date";
             else if (sdtProps.GetFirstChild<SdtContentText>() != null) node.Format["type"] = "text";
             else node.Format["type"] = "richtext";
+
+            // Checkbox checked state (w14:checked val 1/0 → bool).
+            if (checkBoxEl != null)
+                node.Format["checked"] = checkBoxEl.Checked?.Val?.InnerText == "1"
+                    || string.Equals(checkBoxEl.Checked?.Val?.InnerText, "true", StringComparison.OrdinalIgnoreCase);
 
             // Read date format for date controls
             var dateContent = sdtProps.GetFirstChild<SdtContentDate>();
@@ -2926,11 +3756,20 @@ public partial class WordHandler
             var sdtId = sdtProps.GetFirstChild<SdtId>();
             if (sdtId?.Val?.Value != null) node.Format["id"] = sdtId.Val.Value;
 
-            if (sdtProps.GetFirstChild<SdtContentDropDownList>() != null) node.Format["type"] = "dropdown";
+            // BUG-DUMP-R42-7/8: surface group / picture content-control markers.
+            var checkBoxElRun = sdtProps.GetFirstChild<DocumentFormat.OpenXml.Office2010.Word.SdtContentCheckBox>();
+            if (sdtProps.GetFirstChild<SdtContentGroup>() != null) node.Format["type"] = "group";
+            else if (sdtProps.GetFirstChild<SdtContentPicture>() != null) node.Format["type"] = "picture";
+            else if (checkBoxElRun != null) node.Format["type"] = "checkbox";
+            else if (sdtProps.GetFirstChild<SdtContentDropDownList>() != null) node.Format["type"] = "dropdown";
             else if (sdtProps.GetFirstChild<SdtContentComboBox>() != null) node.Format["type"] = "combobox";
             else if (sdtProps.GetFirstChild<SdtContentDate>() != null) node.Format["type"] = "date";
             else if (sdtProps.GetFirstChild<SdtContentText>() != null) node.Format["type"] = "text";
             else node.Format["type"] = "richtext";
+
+            if (checkBoxElRun != null)
+                node.Format["checked"] = checkBoxElRun.Checked?.Val?.InnerText == "1"
+                    || string.Equals(checkBoxElRun.Checked?.Val?.InnerText, "true", StringComparison.OrdinalIgnoreCase);
 
             // Read date format for date controls
             var dateContentRun = sdtProps.GetFirstChild<SdtContentDate>();
@@ -3137,6 +3976,21 @@ public partial class WordHandler
                         beNode.Format["name"] = beName!;
                     node.Children.Add(beNode);
                 }
+                else if (child is MoveFromRangeStart or MoveFromRangeEnd
+                                  or MoveToRangeStart or MoveToRangeEnd)
+                {
+                    // BUG-DUMP-R43-10: block-level tracked-move range markers
+                    // (<w:moveFromRangeStart>/<w:moveFromRangeEnd>/<w:moveToRangeStart>/
+                    // <w:moveToRangeEnd>) appear as direct body children — siblings of
+                    // paragraphs — when a whole block was moved with track-changes.
+                    // (Run-level moveFrom/moveTo are handled elsewhere.) Surface each
+                    // with its localName Type and stash the verbatim outer XML under
+                    // _rawMoveRangeXml so EmitBody re-inserts it via a body-level
+                    // raw-set, preserving id/name/author/date/colFirst/colLast.
+                    var mvNode = ElementToNode(child, $"{path}/{child.LocalName}[1]", depth - 1);
+                    mvNode.Format["_rawMoveRangeXml"] = child.OuterXml;
+                    node.Children.Add(mvNode);
+                }
                 else
                 {
                     // Non-structural (sectPr etc.) — keep localName naming
@@ -3191,10 +4045,27 @@ public partial class WordHandler
             // foreign producers). Probe both.
             var prevExt = pPrChange.GetFirstChild<ParagraphPropertiesExtended>();
             var prevPpr = pPrChange.GetFirstChild<PreviousParagraphProperties>();
-            bool prevPHas = (prevExt != null && prevExt.HasChildren)
-                         || (prevPpr != null && prevPpr.HasChildren);
-            if (prevPHas)
-                node.Format["revision.beforeLost"] = true;
+            // BUG-DUMP-R43-8: carry the verbatim prior-pPr snapshot so the
+            // emitter restores it via revision.beforeXml instead of stamping an
+            // empty <w:pPr/> marker. The inner element's OuterXml round-trips
+            // through AddParagraph's pPrChange InnerXml assignment.
+            // BUG-DUMP-PPRCHANGE-CS-EMPTYSNAP: emit beforeXml even when the prior
+            // snapshot is EMPTY (the element exists but has no children — Word's
+            // "format changed from the default" marker). Prefer the populated
+            // element, but fall back to an empty one so the key is still present.
+            // Without it, an empty-snapshot pPrChange on a paragraph that also
+            // carries complex-script (.cs) run props made the replayed `set` hit
+            // the "RTL cascade properties not supported with trackChange" guard
+            // (which is bypassed only when revision.beforeXml is supplied) — the
+            // op failed and the cell's content was dropped. An empty snapshot
+            // round-trips as an empty <w:pPr/> via ApplyBeforeXmlSnapshot, so no
+            // smearing occurs.
+            OpenXmlElement? prevPpEl =
+                  (prevExt != null && prevExt.HasChildren) ? prevExt
+                : (prevPpr != null && prevPpr.HasChildren) ? prevPpr
+                : (OpenXmlElement?)prevExt ?? prevPpr;
+            if (prevPpEl != null)
+                node.Format["revision.beforeXml"] = prevPpEl.OuterXml;
         }
         // paraMarkIns: `<w:pPr><w:rPr><w:ins .../></w:rPr></w:pPr>` records
         // that the paragraph mark itself was inserted as a tracked change —
@@ -3258,11 +4129,11 @@ public partial class WordHandler
             {
                 if (pProps.SpacingBetweenLines.Before?.Value != null)
                 {
-                    node.Format["spaceBefore"] = SpacingConverter.FormatWordSpacing(pProps.SpacingBetweenLines.Before.Value);
+                    node.Format["spaceBefore"] = SpacingConverter.FormatWordSpacingNonNegative(pProps.SpacingBetweenLines.Before.Value);
                 }
                 if (pProps.SpacingBetweenLines.After?.Value != null)
                 {
-                    node.Format["spaceAfter"] = SpacingConverter.FormatWordSpacing(pProps.SpacingBetweenLines.After.Value);
+                    node.Format["spaceAfter"] = SpacingConverter.FormatWordSpacingNonNegative(pProps.SpacingBetweenLines.After.Value);
                 }
                 if (pProps.SpacingBetweenLines.Line?.Value != null)
                 {
@@ -3285,26 +4156,57 @@ public partial class WordHandler
                 {
                     node.Format["spaceAfterLines"] = pProps.SpacingBetweenLines.AfterLines.Value;
                 }
+                // BUG-DUMP-R44-4: the auto-spacing on/off toggles
+                // (w:beforeAutospacing / w:afterAutospacing — Word's "automatic
+                // spacing between paragraphs of the same style") were never read
+                // back, so dump→batch silently dropped them. Emit as bool toggles
+                // under spaceBeforeAuto / spaceAfterAuto (canonical, matching the
+                // spaceBefore* key family).
+                if (pProps.SpacingBetweenLines.BeforeAutoSpacing?.Value != null)
+                {
+                    node.Format["spaceBeforeAuto"] = pProps.SpacingBetweenLines.BeforeAutoSpacing.Value;
+                }
+                if (pProps.SpacingBetweenLines.AfterAutoSpacing?.Value != null)
+                {
+                    node.Format["spaceAfterAuto"] = pProps.SpacingBetweenLines.AfterAutoSpacing.Value;
+                }
             }
             if (pProps.Indentation != null)
             {
-                var ind = pProps.Indentation;
+                // Malformed sources (some legal-document / HTML-export
+                // generators) split the indent across TWO <w:ind> elements —
+                // e.g. <w:ind w:start="360"/><w:ind w:firstLine="360"/>.
+                // GetFirstChild returns only the first, so a firstLine/hanging
+                // carried on a later element was dropped and the paragraph's
+                // first-line indent vanished on round-trip. Word merges the
+                // duplicate elements; coalesce each attribute across EVERY
+                // <w:ind> child (first element that sets it wins) so the
+                // readback matches what Word renders.
+                var allInd = pProps.Elements<Indentation>().ToList();
+                string? PickStr(Func<Indentation, string?> sel)
+                    => allInd.Select(sel).FirstOrDefault(v => v != null);
+                int? PickInt(Func<Indentation, int?> sel)
+                    => allInd.Select(sel).FirstOrDefault(v => v != null);
                 // CONSISTENCY(unit-qualified-spacing): indents return "Xpt" via SpacingConverter,
                 // matching spaceBefore/spaceAfter (Canonical DocumentNode.Format Rules).
-                if (ind.FirstLine?.Value != null) node.Format["firstLineIndent"] = SpacingConverter.FormatWordSpacing(ind.FirstLine.Value);
-                if (ind.Hanging?.Value != null) node.Format["hangingIndent"] = SpacingConverter.FormatWordSpacing(ind.Hanging.Value);
+                var firstLineV = PickStr(i => i.FirstLine?.Value);
+                if (firstLineV != null) node.Format["firstLineIndent"] = SpacingConverter.FormatWordSpacing(firstLineV);
+                var hangingV = PickStr(i => i.Hanging?.Value);
+                if (hangingV != null) node.Format["hangingIndent"] = SpacingConverter.FormatWordSpacing(hangingV);
                 // CONSISTENCY(ind-start-end): modern Word writes <w:ind w:start>/<w:end> instead of left/right.
-                var leftTwips = ind.Left?.Value ?? ind.Start?.Value;
+                var leftTwips = PickStr(i => i.Left?.Value ?? i.Start?.Value);
                 if (leftTwips != null) node.Format["indent"] = SpacingConverter.FormatWordSpacing(leftTwips);
-                var rightTwips = ind.Right?.Value ?? ind.End?.Value;
+                var rightTwips = PickStr(i => i.Right?.Value ?? i.End?.Value);
                 if (rightTwips != null) node.Format["rightIndent"] = SpacingConverter.FormatWordSpacing(rightTwips);
                 // CONSISTENCY(ind-chars): chars-unit indents (Chinese typography) — backfilled from style Get edc8f884.
-                if (ind.FirstLineChars?.Value != null) node.Format["firstLineChars"] = ind.FirstLineChars.Value;
-                if (ind.HangingChars?.Value != null) node.Format["hangingChars"] = ind.HangingChars.Value;
-                var leftChars = ind.LeftChars?.Value ?? ind.StartCharacters?.Value;
-                if (leftChars != null) node.Format["leftChars"] = leftChars;
-                var rightChars = ind.RightChars?.Value ?? ind.EndCharacters?.Value;
-                if (rightChars != null) node.Format["rightChars"] = rightChars;
+                var firstLineChars = PickInt(i => i.FirstLineChars?.Value);
+                if (firstLineChars != null) node.Format["firstLineChars"] = firstLineChars.Value;
+                var hangingChars = PickInt(i => i.HangingChars?.Value);
+                if (hangingChars != null) node.Format["hangingChars"] = hangingChars.Value;
+                var leftChars = PickInt(i => i.LeftChars?.Value ?? i.StartCharacters?.Value);
+                if (leftChars != null) node.Format["leftChars"] = leftChars.Value;
+                var rightChars = PickInt(i => i.RightChars?.Value ?? i.EndCharacters?.Value);
+                if (rightChars != null) node.Format["rightChars"] = rightChars.Value;
             }
             if (pProps.KeepNext != null)
             {
@@ -3349,14 +4251,10 @@ public partial class WordHandler
             }
             if (pProps.Shading != null)
             {
-                // CONSISTENCY(canonical-keys): split shading into shading.val/.fill/.color sub-keys
-                // matching the OOXML attribute structure. No compound semicolon string.
-                var shdVal = pProps.Shading.Val?.InnerText;
-                var shdFill = pProps.Shading.Fill?.Value;
-                var shdColor = pProps.Shading.Color?.Value;
-                if (!string.IsNullOrEmpty(shdVal)) node.Format["shading.val"] = shdVal;
-                if (!string.IsNullOrEmpty(shdFill)) node.Format["shading.fill"] = ParseHelpers.FormatHexColor(shdFill);
-                if (!string.IsNullOrEmpty(shdColor)) node.Format["shading.color"] = ParseHelpers.FormatHexColor(shdColor);
+                // CONSISTENCY(shd-canonical-fill): solid paragraph shading reads
+                // back as the canonical `fill` key (matches table cells / runs);
+                // true pattern/theme keeps the shading.val/.fill/.color detail keys.
+                ReadShadingCanonical(pProps.Shading, node);
             }
 
             var pBdr = pProps.ParagraphBorders;
@@ -3394,6 +4292,20 @@ public partial class WordHandler
                         node.Format["start"] = start.Value;
                 }
             }
+            else if (numProps != null)
+            {
+                // BUG-DUMP-H77: a direct <w:numPr> with NO <w:numId> child — a bare
+                // list-level override (<w:ilvl> only) or a tracked numbering-insertion
+                // (<w:numPr><w:ins/></w:numPr>, no ilvl/numId). The numId branch above
+                // is skipped, and the style-inheritance fallback would either miss it
+                // or wrongly promote inherited numbering — so the whole numPr was
+                // silently dropped on `add p`. Surface numLevel directly (NO numId, so
+                // no numFmt/listStyle/start lookup and NO numInherited flag); the
+                // numPrIns.* readback below fires for both numId and numId-less numPr.
+                var bareIlvl = numProps.NumberingLevelReference?.Val?.Value;
+                if (bareIlvl.HasValue)
+                    node.Format["numLevel"] = bareIlvl.Value.ToString();
+            }
             else
             {
                 // Fall back to the style chain — paragraphs that inherit numbering
@@ -3418,6 +4330,26 @@ public partial class WordHandler
                     var start = GetStartValue(inhId, inhLvl);
                     if (start != null)
                         node.Format["start"] = start.Value;
+                }
+            }
+            // BUG-DUMP-R49-1 / BUG-DUMP-H77: <w:numPr><w:ins .../> is a tracked
+            // insertion of the list-numbering assignment (Reviewing pane: "Formatted:
+            // List Paragraph"). Surface as numPrIns.* so the batch emitter can replay
+            // <w:numPr><w:ins> after the paragraph is created (no first-class Add/Set
+            // vocabulary for numPr tracked changes; verbatim is the safest round-trip).
+            // Fires for BOTH a numId-bearing numPr AND a numId-less one — a tracked
+            // numbering insertion frequently carries no numId/ilvl at all.
+            if (numProps != null)
+            {
+                var numPrIns = numProps.GetFirstChild<Inserted>();
+                if (numPrIns != null)
+                {
+                    if (!string.IsNullOrEmpty(numPrIns.Author?.Value))
+                        node.Format["numPrIns.author"] = numPrIns.Author!.Value!;
+                    if (numPrIns.Date?.Value is DateTime npiDate)
+                        node.Format["numPrIns.date"] = npiDate.ToString("o");
+                    if (numPrIns.Id?.Value is { } npiId)
+                        node.Format["numPrIns.id"] = npiId.ToString();
                 }
             }
 
@@ -3457,8 +4389,31 @@ public partial class WordHandler
             var inlineSectPr = pProps.GetFirstChild<SectionProperties>();
             if (inlineSectPr != null)
             {
+                // BUG-DUMP-R31-1: a mid-document <w:sectPr> may be CHILDLESS
+                // (no <w:type>, no pgSz/pgMar) — the source author deferred the
+                // break kind and page geometry to Word's defaults, exactly like
+                // an empty FINAL body sectPr. Emitting a fabricated
+                // sectionBreak="nextPage" here (and a default pgSz/pgMar on
+                // rebuild) injects a <w:type>/geometry the source never had.
+                // Surface the REAL <w:type> (null when absent) and flag a truly
+                // childless sectPr so the emitter omits `type` and the apply
+                // produces a bare <w:sectPr/>. A mid sectPr WITH real type or
+                // geometry keeps emitting those keys below.
                 var sectMark = inlineSectPr.GetFirstChild<SectionType>()?.Val?.InnerText;
                 node.Format["sectionBreak"] = sectMark ?? "nextPage";
+                if (sectMark != null)
+                    node.Format["sectionBreak.type"] = sectMark;
+                if (!inlineSectPr.HasChildren)
+                    node.Format["sectionBreak.empty"] = true;
+                // BUG-DUMP-SECT-TYPEINJECT: a sectPr WITH children (pgSz/docGrid/
+                // …) but NO <w:type> deferred the break kind to the OOXML default
+                // (nextPage). The `empty` flag above only covers a fully childless
+                // sectPr, so this non-empty/no-type case fell through and AddSection
+                // default-stamped <w:type w:val="nextPage"/> — an explicit section
+                // page break the source never had (+1 page). Signal it so the
+                // emitter forwards `notype=true` and AddSection skips the stamp.
+                else if (sectMark == null)
+                    node.Format["sectionBreak.notype"] = true;
 
                 // Per-section page layout when overridden on this break.
                 // Emit native OOXML twips (bare integers) rather than the
@@ -3504,9 +4459,25 @@ public partial class WordHandler
                     node.Format["sectionBreak.pageStart"] = pgNum.Start.Value;
                 if (pgNum?.Format?.Value != null)
                     node.Format["sectionBreak.pageNumFmt"] = pgNum.Format.InnerText;
+                // BUG-DUMP-SECT-CHAPNUM: chapter-number page numbering (chapStyle =
+                // heading style index, chapSep = separator between chapter and page,
+                // e.g. "1-1"/"2.3") on a mid-document section carrier. The body-sectPr
+                // readback emits both; without mirroring them here a non-trailing
+                // section's page numbers silently lost their chapter prefix/separator.
+                if (pgNum?.ChapterStyle?.Value != null)
+                    node.Format["sectionBreak.chapStyle"] = pgNum.ChapterStyle.Value;
+                if (pgNum?.ChapterSeparator?.Value != null)
+                    node.Format["sectionBreak.chapSep"] = pgNum.ChapterSeparator.InnerText;
 
                 if (inlineSectPr.GetFirstChild<TitlePage>() != null)
                     node.Format["sectionBreak.titlePage"] = true;
+
+                // BUG-DUMP-SECT-NOENDNOTE: <w:noEndnote/> suppresses endnote
+                // collection for the section. The body-sectPr readback emits it;
+                // omitting it here let suppressed endnotes reappear in a non-trailing
+                // section on round-trip.
+                if (IsToggleOn(inlineSectPr.GetFirstChild<NoEndnote>()))
+                    node.Format["sectionBreak.noEndnote"] = "true";
 
                 // BUG-DUMP-SECT-PAPERSRC: printer paper-source bins on a
                 // mid-document section carrier. Surface as sectionBreak.paperSrc.*
@@ -3521,9 +4492,12 @@ public partial class WordHandler
                 }
 
                 // BUG-DUMP-SECT-FORMPROT: <w:formProt/> on a mid-document section
-                // carrier. Bare on/off toggle — surface as sectionBreak.formProt.
-                if (inlineSectPr.GetFirstChild<FormProtection>() != null)
-                    node.Format["sectionBreak.formProt"] = true;
+                // carrier. BUG-DUMP-R40-4: ST_OnOff — surface the actual on/off
+                // value (presence-only test flipped an explicit-false to true on
+                // round-trip; AddSection omits the element on a falsey value).
+                var inlineFormProt = inlineSectPr.GetFirstChild<FormProtection>();
+                if (inlineFormProt != null)
+                    node.Format["sectionBreak.formProt"] = inlineFormProt.Val == null || inlineFormProt.Val.Value;
 
                 // BUG-DUMP9-06: Columns / VerticalTextAlignmentOnPage on
                 // an inline sectPr carrier were silently dropped — only
@@ -3571,6 +4545,39 @@ public partial class WordHandler
                 if (sbTextDir?.Val != null)
                     node.Format["sectionBreak.textDirection"] = sbTextDir.Val.InnerText;
 
+                // BUG-DUMP-SECT-RTL: a mid-document section carrier can be RTL
+                // (Hebrew/Arabic/Persian multi-section docs) via <w:bidi/> (page
+                // direction) and <w:rtlGutter/> (binding gutter on the right).
+                // The body-sectPr readback reads both; without surfacing them on
+                // the carrier every non-trailing section silently flipped LTR and
+                // the gutter moved to the left. AddSection consumes bidi/rtlGutter.
+                if (IsToggleOn(inlineSectPr.GetFirstChild<BiDi>()))
+                    node.Format["sectionBreak.bidi"] = "rtl";
+                if (IsToggleOn(inlineSectPr.GetFirstChild<GutterOnRight>()))
+                    node.Format["sectionBreak.rtlGutter"] = "true";
+
+                // Page border on a mid-document section carrier (e.g. a cover
+                // page that boxes only its own first page via display="firstPage").
+                // Surface per-side detail + offsetFrom/zOrder/display under the
+                // sectionBreak.pgBorders.* prefix so the carrier sectPr round-trips
+                // — mirrors the body-sectPr ReadPageBorders path. Without this the
+                // <w:pgBorders> child was dropped entirely on rebuild (the body
+                // sectPr's Get path never sees a carrier paragraph's sectPr).
+                var sbPgBorders = inlineSectPr.GetFirstChild<PageBorders>();
+                if (sbPgBorders != null)
+                {
+                    ReadBorder(sbPgBorders.TopBorder, "sectionBreak.pgBorders.top", node);
+                    ReadBorder(sbPgBorders.LeftBorder, "sectionBreak.pgBorders.left", node);
+                    ReadBorder(sbPgBorders.BottomBorder, "sectionBreak.pgBorders.bottom", node);
+                    ReadBorder(sbPgBorders.RightBorder, "sectionBreak.pgBorders.right", node);
+                    if (sbPgBorders.OffsetFrom?.InnerText is { } sbOff)
+                        node.Format["sectionBreak.pgBorders.offsetFrom"] = sbOff;
+                    if (sbPgBorders.ZOrder?.InnerText is { } sbZ)
+                        node.Format["sectionBreak.pgBorders.zOrder"] = sbZ;
+                    if (sbPgBorders.Display?.InnerText is { } sbDisp)
+                        node.Format["sectionBreak.pgBorders.display"] = sbDisp;
+                }
+
                 // BUG-DUMP-SECT-FOOTNOTE: footnote/endnote numbering on a
                 // mid-document section carrier. Surface as sectionBreak.footnotePr.*
                 // / sectionBreak.endnotePr.* so the carrier sectPr round-trips —
@@ -3615,6 +4622,11 @@ public partial class WordHandler
                         };
                     if (lnNum.CountBy?.Value is short cb && cb > 1)
                         node.Format["sectionBreak.lineNumberCountBy"] = cb;
+                    // BUG-DUMP-SECT-LNSTART: w:lnNumType/@w:start (first line number)
+                    // on a mid-document carrier — body-sectPr readback emits it; the
+                    // carrier dropped it, restarting line numbering at the default.
+                    if (lnNum.Start?.Value is short sbLnStart)
+                        node.Format["sectionBreak.lineNumberStart"] = (int)sbLnStart;
                     // BUG-DUMP-SECT-LNDIST: w:lnNumType/@w:distance (gutter twips).
                     if (lnNum.Distance?.Value is string sbLnDistRaw
                         && int.TryParse(sbLnDistRaw, out var sbLnDist))
@@ -3665,6 +4677,68 @@ public partial class WordHandler
         // replay can target ParagraphMarkRunProperties without conflating
         // with run-level formatting.
         var pmrpForDump = para.ParagraphProperties?.ParagraphMarkRunProperties;
+        // Local shared readback for the ¶-mark glyph props that were missing
+        // from BOTH mark paths (the dotted markRPr.* block below for
+        // text-bearing paragraphs AND the bare-key fallback for run-less /
+        // collapsed paragraphs): caps/smallCaps, dstrike, the text effects
+        // (outline/shadow/emboss/imprint), vertAlign, character border,
+        // vanish and specVanish. caps/smallCaps change the glyph width (and
+        // an empty paragraph's line height), vertAlign moves the baseline,
+        // specVanish is Word's style-separator marker — all silently dropped
+        // on dump→batch. Key forms mirror the run reader (RunToNode) so
+        // replay routes through ApplyRunFormatting unchanged.
+        void ReadMarkGlyphProps(OpenXmlCompositeElement src, string prefix)
+        {
+            void Emit(string key, object val)
+            {
+                var k = prefix + key;
+                if (!node.Format.ContainsKey(k)) node.Format[k] = val;
+            }
+            void Tog(OnOffType? el, string key)
+            {
+                if (el != null) Emit(key, el.Val == null || el.Val.Value);
+            }
+            Tog(src.GetFirstChild<Caps>(), "caps");
+            Tog(src.GetFirstChild<SmallCaps>(), "smallcaps");
+            Tog(src.GetFirstChild<DoubleStrike>(), "dstrike");
+            Tog(src.GetFirstChild<Outline>(), "outline");
+            Tog(src.GetFirstChild<Shadow>(), "shadow");
+            Tog(src.GetFirstChild<Emboss>(), "emboss");
+            Tog(src.GetFirstChild<Imprint>(), "imprint");
+            Tog(src.GetFirstChild<Vanish>(), "vanish");
+            Tog(src.GetFirstChild<SpecVanish>(), "specVanish");
+            var va = src.GetFirstChild<VerticalTextAlignment>()?.Val?.Value;
+            if (va == VerticalPositionValues.Superscript) Emit("superscript", true);
+            else if (va == VerticalPositionValues.Subscript) Emit("subscript", true);
+            // <w:position> raise/lower — pt form, same as the run reader
+            // (the dotted markRPr.position raw-half-point emit above wins
+            // when it already ran; ApplyRunFormatting accepts both forms).
+            var mgPos = src.GetFirstChild<Position>()?.Val?.Value;
+            if (!string.IsNullOrEmpty(mgPos)
+                && int.TryParse(mgPos, System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out var mgPosHp))
+                Emit("position", $"{mgPosHp / 2.0:0.##}pt");
+            // Character border — same colon-encoded compound form as the run
+            // reader (STYLE;SIZE;COLOR;SPACE[;SHADOW[;FRAME]]).
+            var mgBdr = src.GetFirstChild<Border>();
+            if (mgBdr?.Val?.HasValue == true)
+            {
+                var segs = new List<string>
+                {
+                    mgBdr.Val!.InnerText ?? "single",
+                    mgBdr.Size?.Value.ToString() ?? "",
+                    string.IsNullOrEmpty(mgBdr.Color?.Value) ? "" : ParseHelpers.FormatHexColor(mgBdr.Color!.Value!),
+                    mgBdr.Space?.Value.ToString() ?? "0"
+                };
+                bool? mgShadow = mgBdr.Shadow?.Value;
+                bool? mgFrame = mgBdr.Frame?.Value;
+                if (mgShadow.HasValue || mgFrame.HasValue)
+                    segs.Add(mgShadow == true ? "true" : "false");
+                if (mgFrame.HasValue)
+                    segs.Add(mgFrame == true ? "true" : "false");
+                Emit("bdr", string.Join(';', segs));
+            }
+        }
         // Suppress markRPr.* dotted keys when the paragraph has no
         // text-bearing runs — the bare keys below (size, font.latin, …)
         // already cover markRPr via the firstRun-fallback path. Emitting
@@ -3690,7 +4764,18 @@ public partial class WordHandler
         // the dotted form here too. The firstRun-fallback markRp branch is
         // narrowed (below) to fire only when NO runs exist at all, so the
         // two forms stay mutually exclusive (no DOUBLE).
-        var hasAnyRun = para.Elements<Run>().Any();
+        // BUG-DUMP-MARKRPR-HYPERLINK: count runs nested in hyperlinks/SDTs/
+        // smartTags too, not just direct-child runs. A cell paragraph whose
+        // sole content is a hyperlink (a language-link cell, "EN"/"SP", …) has
+        // NO direct <w:r> child, so hasAnyRun was false and the dotted markRPr.*
+        // block below was skipped — yet the firstRun-fallback also can't carry
+        // it (firstRun is null but the bare-key path is gated on !hasAnyRun via
+        // a still-direct-children check), so the ¶-mark <w:rPr> (the font/size
+        // that sets the cell line height) was dropped entirely on round-trip,
+        // collapsing the line and drifting the table. Descendants<Run> makes the
+        // dotted form fire so the mark rPr round-trips; the bare-key fallback
+        // (gated on its own !hasAnyRun below) stays off, so no DOUBLE emit.
+        var hasAnyRun = para.Descendants<Run>().Any();
         if (pmrpForDump != null && (hasTextRun || hasAnyRun))
         {
             var b = pmrpForDump.GetFirstChild<Bold>();
@@ -3724,13 +4809,13 @@ public partial class WordHandler
             if (kernMark?.Val?.HasValue == true)
                 node.Format["markRPr.kern"] = kernMark.Val.Value.ToString();
             var clr = pmrpForDump.GetFirstChild<Color>();
-            if (clr != null)
-            {
-                if (clr.ThemeColor?.HasValue == true)
-                    node.Format["markRPr.color"] = clr.ThemeColor.InnerText;
-                else if (clr.Val?.Value != null)
-                    node.Format["markRPr.color"] = ParseHelpers.FormatHexColor(clr.Val.Value);
-            }
+            // BUG-DUMP-R44-1: paragraph-mark color must carry BOTH the hex val
+            // AND the theme linkage via the shared ';themeColor=…' tail, same as
+            // the direct run color path — emitting only the theme name dropped an
+            // explicit w:val (e.g. <w:color w:val="1F497D" w:themeColor="text2"/>
+            // rebuilt as val="auto").
+            if (clr != null && StyleColorWithThemeTail(clr) is { } markClr)
+                node.Format["markRPr.color"] = markClr;
             var rf = pmrpForDump.GetFirstChild<RunFonts>();
             // BUG-DUMP-MARKRPR-HANSI / BUG-DUMP-FONT-LATIN: collapse to
             // font.latin only when BOTH slots are present and equal. Divergent
@@ -3759,6 +4844,20 @@ public partial class WordHandler
                 node.Format["markRPr.font.ea"] = rf.EastAsia.Value;
             if (rf?.ComplexScript?.Value != null)
                 node.Format["markRPr.font.cs"] = rf.ComplexScript.Value;
+            // Theme-bound slots (<w:rFonts w:asciiTheme="minorHAnsi" …/>):
+            // the ¶ mark's font sets the line height of an empty spacer
+            // paragraph, so dropping a theme binding (mark renders in the
+            // docDefaults face instead of the theme face) changes each
+            // spacer's height slightly and the accumulated drift reflows
+            // page breaks across the whole document.
+            if (rf?.AsciiTheme?.HasValue == true)
+                node.Format["markRPr.font.asciiTheme"] = rf.AsciiTheme.InnerText;
+            if (rf?.HighAnsiTheme?.HasValue == true)
+                node.Format["markRPr.font.hAnsiTheme"] = rf.HighAnsiTheme.InnerText;
+            if (rf?.EastAsiaTheme?.HasValue == true)
+                node.Format["markRPr.font.eaTheme"] = rf.EastAsiaTheme.InnerText;
+            if (rf?.ComplexScriptTheme?.HasValue == true)
+                node.Format["markRPr.font.csTheme"] = rf.ComplexScriptTheme.InnerText;
             // ¶-mark font hint + character spacing (mirror the run-level
             // font.hint / charSpacing readback so the paragraph mark's glyph
             // properties round-trip too — see RunToNode).
@@ -3767,6 +4866,39 @@ public partial class WordHandler
             var pmSpacing = pmrpForDump.GetFirstChild<Spacing>();
             if (pmSpacing?.Val?.HasValue == true)
                 node.Format["markRPr.charSpacing"] = $"{pmSpacing.Val.Value / 20.0:0.##}pt";
+            // BUG-DUMP-R41-3: ¶-mark vertical position (<w:pPr><w:rPr><w:position
+            // w:val="-10"/>). The run-level <w:position> already round-trips (see
+            // RunToNode → Format["position"]); the markRPr whitelist surfaced
+            // size/color/kern/charSpacing/… but never <w:position>, so a paragraph
+            // mark's raise/lower was silently dropped on the dump → batch round-trip.
+            // Emit the raw half-point val under markRPr.position; the general
+            // markRPr.* dispatch routes it through ApplyRunFormatting's "position"
+            // case on replay (Add.Text.cs), mirroring the run-level readback.
+            var pmPos = pmrpForDump.GetFirstChild<Position>();
+            if (pmPos?.Val?.Value is string pmPosVal && !string.IsNullOrEmpty(pmPosVal))
+                node.Format["markRPr.position"] = pmPosVal;
+            // ¶-mark <w:rtl/> (mark-only RTL, no pPr <w:bidi/>) — see the
+            // empty-paragraph fallback for the rationale; same dotted key so
+            // ApplyRunFormatting's rtl case restores it without touching the
+            // paragraph direction cascade.
+            var pmRtl = pmrpForDump.GetFirstChild<RightToLeftText>();
+            if (pmRtl != null)
+                node.Format["markRPr.rtl"] = TryReadOnOff(pmRtl.Val) != false;
+            // BUG-DUMP-MARKRPR-SNAPGRID: the ¶-mark's <w:snapToGrid> toggle. On a
+            // doc with a <w:docGrid>, the mark's snapToGrid="0" keeps the
+            // terminating line off the grid (sets its height); the markRPr
+            // allowlist surfaced bold/size/color/position/rtl/… but never
+            // snapToGrid, so dump→batch dropped it and the line re-snapped to the
+            // grid, shifting metrics and reflowing the page. Emit a canonical bool
+            // (CT_OnOff); ApplyRunFormatting's snapToGrid case restores the
+            // explicit OFF form on replay.
+            var pmSnap = pmrpForDump.GetFirstChild<SnapToGrid>();
+            if (pmSnap != null)
+                node.Format["markRPr.snapToGrid"] = TryReadOnOff(pmSnap.Val) != false;
+            // Glyph props historically absent from this whitelist (caps family,
+            // text effects, vertAlign, bdr, vanish, specVanish) — see the
+            // shared readback above.
+            ReadMarkGlyphProps(pmrpForDump, "markRPr.");
             var hl = pmrpForDump.GetFirstChild<Highlight>();
             if (hl?.Val?.HasValue == true) node.Format["markRPr.highlight"] = hl.Val.InnerText;
             // BUG-DUMP-R27-1: ¶-mark character shading (<w:pPr><w:rPr><w:shd/>).
@@ -3796,6 +4928,15 @@ public partial class WordHandler
                         folded = $"{v};{ParseHelpers.FormatHexColor(pmShdFill)}";
                     else
                         folded = v;
+                    // BUG-DUMP-R41-4: carry the ¶-mark shd theme linkage as
+                    // key=val tails (mirrors the run/paragraph/cell shading
+                    // fold); ParseShadingValue strips them on replay.
+                    if (pmShd.ThemeFill?.HasValue == true) folded += $";themeFill={pmShd.ThemeFill.InnerText}";
+                    if (pmShd.ThemeFillShade?.Value is { } pmTfs) folded += $";themeFillShade={pmTfs}";
+                    if (pmShd.ThemeFillTint?.Value is { } pmTft) folded += $";themeFillTint={pmTft}";
+                    if (pmShd.ThemeColor?.HasValue == true) folded += $";themeColor={pmShd.ThemeColor.InnerText}";
+                    if (pmShd.ThemeShade?.Value is { } pmTsh) folded += $";themeShade={pmTsh}";
+                    if (pmShd.ThemeTint?.Value is { } pmTt) folded += $";themeTint={pmTt}";
                     node.Format["markRPr.shading"] = folded;
                 }
             }
@@ -3818,7 +4959,42 @@ public partial class WordHandler
             // but Get used to drop it. Emit at the paragraph-level canonical
             // key (no markRPr prefix) to match the schema's declaration.
             var rs = pmrpForDump.GetFirstChild<RunStyle>();
-            if (rs?.Val?.Value != null) node.Format["rStyle"] = rs.Val.Value;
+            if (rs?.Val?.Value != null)
+            {
+                // Bare `rStyle` on add-paragraph styles BOTH the mark and the
+                // implicit text run (BUG-R6-03). When the source carries the
+                // style on the MARK ONLY (a quote paragraph whose runs stay
+                // on the paragraph style), echoing it bare would restyle the
+                // rebuilt text run and override the paragraph style's italic/
+                // color. Emit the mark-only shape under markRPr.rStyle, which
+                // targets ParagraphMarkRunProperties exclusively on replay.
+                var rsFirstTextRun = para.Elements<Run>()
+                    .FirstOrDefault(r => r.GetFirstChild<Text>() != null);
+                var rsRunVal = rsFirstTextRun?.RunProperties?.GetFirstChild<RunStyle>()?.Val?.Value;
+                if (string.Equals(rsRunVal, rs.Val.Value, StringComparison.Ordinal))
+                    node.Format["rStyle"] = rs.Val.Value;
+                else
+                    node.Format["markRPr.rStyle"] = rs.Val.Value;
+            }
+            // BUG-DUMP-MARKRPR-VERBATIM (class fix): the dotted markRPr.* keys
+            // above are a hardcoded ALLOWLIST — any ¶-mark rPr child not on it
+            // (w:em CJK emphasis, w:effect, w:w letter-scaling, the w14:*
+            // OpenType-extension elements, …) was silently dropped on round-trip.
+            // Emit the WHOLE ¶-mark <w:rPr> verbatim as a single key so EVERY
+            // property survives; AddParagraph applies it as the authoritative
+            // mark rPr and skips the per-property dotted apply (the dotted keys
+            // stay emitted for human/other-consumer readability but are inert on
+            // replay when markRPr.xml is present). Mirrors AddFootnote's verbatim
+            // referenceMarkRPr. The revision paraMarkIns/Del markers live in a
+            // SEPARATE namespace (not <w:rPr> children) and are unaffected.
+            // OuterXml keeps the xmlns:w (and any w14:/mc:) declarations the
+            // standalone fragment needs to re-parse on replay (new
+            // ParagraphMarkRunProperties(xml) drops children whose prefix can't
+            // resolve, so the declaration must stay). The redundant xmlns:w is
+            // cosmetic bloat but harmless and idempotent (the next dump re-emits
+            // the same OuterXml). Do NOT strip it — stripping breaks the apply.
+            if (pmrpForDump.HasChildren)
+                node.Format["markRPr.xml"] = pmrpForDump.OuterXml;
         }
 
         // First-run formatting on the paragraph node (like PPTX does for shapes).
@@ -3837,6 +5013,22 @@ public partial class WordHandler
         {
             RunProperties? rp = paraRp as RunProperties ?? null;
             ParagraphMarkRunProperties? markRp = paraRp as ParagraphMarkRunProperties ?? null;
+
+            // BUG-R12C: an empty paragraph's ¶-mark rStyle. The dotted
+            // markRPr.* block above is suppressed when the paragraph has no
+            // runs, and it is the bare-key fallback (this block, markRp != null)
+            // that must carry the ¶-glyph formatting — but it never surfaced
+            // <w:rStyle>. The referenced character style's size sets the empty
+            // paragraph's line height; a title-page spacer styled BookTitle
+            // (16pt) collapsed to the default Normal height on dump→batch,
+            // shifting every block below it upward. Emit bare `rStyle` (a bare
+            // rStyle on a run-less paragraph routes to ParagraphMarkRunProperties
+            // only — see the dotted-block note above and Add.Text.cs).
+            if (markRp != null
+                && markRp.GetFirstChild<RunStyle>()?.Val?.Value is { } emptyParaMarkRStyle
+                && !node.Format.ContainsKey("rStyle")
+                && !node.Format.ContainsKey("markRPr.rStyle"))
+                node.Format["rStyle"] = emptyParaMarkRStyle;
 
             // CONSISTENCY(canonical-keys): mirror style Get (WordHandler.Query.cs:546-553) —
             // emit per-script font slots, no flat "font" alias. R6 BUG-1: previously only
@@ -3892,6 +5084,18 @@ public partial class WordHandler
                     node.Format["font.eaTheme"] = pRunFonts.EastAsiaTheme.InnerText;
                 if (pRunFonts.ComplexScriptTheme?.HasValue == true && !node.Format.ContainsKey("font.csTheme"))
                     node.Format["font.csTheme"] = pRunFonts.ComplexScriptTheme.InnerText;
+                // BUG-DUMP-R31-2: the bare-key firstRun/empty-¶ fallback emitted
+                // every rFonts slot (latin/ea/themes) EXCEPT the <w:hint> font-
+                // slot selector. An empty paragraph whose ¶-mark rPr carried
+                // <w:rFonts w:hint="eastAsia"/> (and, by the same path, a single-
+                // run paragraph hoisting its first run's rFonts) therefore lost
+                // the hint on dump → it never round-tripped. w:hint selects which
+                // font slot renders boundary CJK glyphs; dropping it can rebind
+                // the glyph to the wrong physical font. Mirror the dotted-markRPr
+                // and RunToNode emits — AddParagraph's bare-key path routes
+                // font.hint back through ApplyRunFormatting on replay.
+                if (pRunFonts.Hint?.HasValue == true && !node.Format.ContainsKey("font.hint"))
+                    node.Format["font.hint"] = pRunFonts.Hint.InnerText;
             }
 
             var fsVal = rp?.FontSize?.Val?.Value ?? markRp?.GetFirstChild<FontSize>()?.Val?.Value;
@@ -3911,12 +5115,17 @@ public partial class WordHandler
             var colorEl = rp?.Color ?? markRp?.GetFirstChild<Color>();
             if (colorEl != null && !node.Format.ContainsKey("color"))
             {
-                // Prefer theme color over Val when both set (Val often
-                // "auto" when ThemeColor is the authoritative source).
-                if (colorEl.ThemeColor?.HasValue == true)
-                    node.Format["color"] = colorEl.ThemeColor.InnerText;
-                else if (colorEl.Val?.Value != null)
-                    node.Format["color"] = ParseHelpers.FormatHexColor(colorEl.Val.Value);
+                // BUG-DUMP-R47-4: a single-run paragraph collapsed into `add p`
+                // must carry the run color's FULL theme linkage (hex val +
+                // themeColor + themeTint/themeShade) via the shared
+                // ';themeColor=…' tail — same as the un-collapsed run path
+                // (RunToNode StyleColorWithThemeTail) and the ¶-mark path. The
+                // old code emitted only the theme name, so a run color like
+                // <w:color w:val="548DD4" w:themeColor="text2" w:themeTint="99"/>
+                // rebuilt as val="auto" + themeColor with no tint — a visibly
+                // different (untinted) color on round-trip.
+                if (StyleColorWithThemeTail(colorEl) is { } pFirstRunColor)
+                    node.Format["color"] = pFirstRunColor;
             }
 
             var ulEl = rp?.Underline ?? markRp?.GetFirstChild<Underline>();
@@ -3928,6 +5137,20 @@ public partial class WordHandler
 
             var strikeEl = rp?.Strike ?? (OpenXmlLeafElement?)markRp?.GetFirstChild<Strike>();
             if (strikeEl != null && !node.Format.ContainsKey("strike")) node.Format["strike"] = true;
+
+            // BUG-DUMP-R62-MARKVANISH: an empty paragraph's ¶-mark <w:vanish/>
+            // (hidden text) makes the paragraph zero-height. The canonical case is
+            // the spacer paragraph Word inserts between two adjacent tables: marked
+            // vanish, it collapses so the tables render flush; un-marked, it renders
+            // at its ¶-glyph height and opens a visible gap that pushes every row
+            // below down (a whole-document reflow on a form-heavy template). The
+            // bare-key fallback read every other mark toggle (bold/italic/strike/
+            // color/kern) but not vanish, so the spacer reappeared on dump→batch.
+            // Mirror the run reader's vanish readback; AddParagraph's bare-key path
+            // applies it to the ¶ mark rPr (run-less) or the run (single-run).
+            var vanishEl = rp?.Vanish ?? (Vanish?)markRp?.GetFirstChild<Vanish>();
+            if (vanishEl != null && IsToggleOn(vanishEl) && !node.Format.ContainsKey("vanish"))
+                node.Format["vanish"] = true;
 
             var hlEl = rp?.Highlight ?? markRp?.GetFirstChild<Highlight>();
             if (hlEl?.Val != null && !node.Format.ContainsKey("highlight"))
@@ -3945,14 +5168,18 @@ public partial class WordHandler
                 if (kEmpty?.Val?.HasValue == true)
                     node.Format["kern"] = kEmpty.Val.Value.ToString();
             }
-            // BUG-DUMP-R27-1: empty-paragraph ¶-mark character shading
-            // (<w:shd> inside ParagraphMarkRunProperties). The text/picture
-            // path surfaces this as markRPr.shading (pmrpForDump block above);
-            // here we cover the empty-paragraph case (markRp != null ⇒ no
-            // text run) and emit the bare `shading` key — AddParagraph's
-            // no-text hoist routes it back onto the ¶ mark rPr (mirrors how
-            // bare bold/color/highlight are hoisted to markRPr on replay).
-            if (markRp != null && !node.Format.ContainsKey("shading"))
+            // BUG-DUMP-R27-1 / BUG-DUMP-R44-3: empty-paragraph ¶-mark character
+            // shading (<w:shd> inside ParagraphMarkRunProperties). This MUST be
+            // emitted under the EXPLICIT `markRPr.shading` key (same as the
+            // text/picture path in the pmrpForDump block above), NOT the bare
+            // `shading` key. Bare `shading` is now unambiguously a paragraph-level
+            // DIRECT <w:pPr><w:shd> (whole-line banner) on replay — emitting it
+            // here would relocate a genuine ¶-mark (pilcrow-only) shading onto the
+            // whole-line background, AND conversely a genuine direct pPr/shd on a
+            // no-text banner paragraph (e.g. an empty full-width banner bar) would
+            // be wrongly pushed down to the ¶ mark. The `markRPr.shading` key
+            // routes through AddParagraph's markRPr.* branch to the mark rPr.
+            if (markRp != null && !node.Format.ContainsKey("markRPr.shading"))
             {
                 var shdEmpty = markRp.GetFirstChild<Shading>();
                 if (shdEmpty != null)
@@ -3966,11 +5193,11 @@ public partial class WordHandler
                     {
                         var v = string.IsNullOrEmpty(sv) ? "clear" : sv;
                         if (!string.IsNullOrEmpty(sc))
-                            node.Format["shading"] = $"{v};{(string.IsNullOrEmpty(sf) ? "" : ParseHelpers.FormatHexColor(sf))};{ParseHelpers.FormatHexColor(sc)}";
+                            node.Format["markRPr.shading"] = $"{v};{(string.IsNullOrEmpty(sf) ? "" : ParseHelpers.FormatHexColor(sf))};{ParseHelpers.FormatHexColor(sc)}";
                         else if (!string.IsNullOrEmpty(sf))
-                            node.Format["shading"] = $"{v};{ParseHelpers.FormatHexColor(sf)}";
+                            node.Format["markRPr.shading"] = $"{v};{ParseHelpers.FormatHexColor(sf)}";
                         else
-                            node.Format["shading"] = v;
+                            node.Format["markRPr.shading"] = v;
                     }
                 }
             }
@@ -4008,7 +5235,27 @@ public partial class WordHandler
                     if (langEmpty.Bidi?.Value != null && !node.Format.ContainsKey("lang.cs"))
                         node.Format["lang.cs"] = langEmpty.Bidi.Value;
                 }
+                // ¶-mark <w:rtl/> on a run-less paragraph (Arabic forms carry
+                // it on empty spacer paragraphs WITHOUT pPr <w:bidi/>). The
+                // markRPr whitelist never surfaced the slot, so dozens of marks
+                // lost their RTL on dump→batch and the form reflowed. Dotted
+                // key — the bare `rtl` key would route through the paragraph
+                // direction cascade and fabricate a <w:bidi/> the source
+                // doesn't have.
+                var rtlEmpty = markRp.GetFirstChild<RightToLeftText>();
+                if (rtlEmpty != null && !node.Format.ContainsKey("markRPr.rtl"))
+                    node.Format["markRPr.rtl"] = TryReadOnOff(rtlEmpty.Val) != false;
             }
+            // Glyph props historically absent from the bare-key fallback
+            // (caps family, text effects, vertAlign, bdr, specVanish) — the
+            // RUN-LESS ¶ mark only (markRp != null). The firstRun hoist must
+            // NOT surface them as bare paragraph keys: run-level content is
+            // emitted separately (run/field ops carry their own readback), so
+            // hoisting would double-apply — replay's no-text path writes the
+            // hoisted copy onto the ¶ mark and the XML gains a phantom
+            // duplicate (e.g. a 6th vertAlign on a 5-run superscript field).
+            if (markRp != null)
+                ReadMarkGlyphProps(markRp, "");
         }
 
         // Populate effective.* properties from style inheritance
@@ -4034,6 +5281,13 @@ public partial class WordHandler
             int dpi = 0;
             foreach (var d in para.Descendants())
                 descendantPos[d] = dpi++;
+            // BUG-DUMP-R29-SMARTTAG: document-position of each child appended to
+            // node.Children, parallel to the list. The smartTag/customXml wrapper
+            // runs are synthesized in a separate pass below and were appended at
+            // the tail — so a mid-paragraph <w:smartTag> run ("PRICE <AND> TERMS")
+            // replayed at the END of the paragraph. Tracking positions lets that
+            // pass INSERT each wrapper run at its true document order instead.
+            var childPositions = new List<int>();
 
             var runs = GetAllRuns(para);
             // BUG-DUMP9-04: m:oMath nested inside w:hyperlink is a
@@ -4074,7 +5328,25 @@ public partial class WordHandler
             // `r, r, bookmark` (every bookmark hoisted to the tail of
             // node.Children). The trailing standalone bookmark loop below
             // is now skipped when this branch surfaces them.
-            var paraBookmarks = para.Elements<BookmarkStart>().ToList();
+            // BUG-DUMP-BMINDEL: a bookmark can live INSIDE a revision wrapper
+            // (<w:ins>/<w:del>) — e.g. a PAGEREF/REF target bookmark sitting in a
+            // tracked-deleted run. Those are NOT direct <w:p> children, so the
+            // bare Elements<BookmarkStart>() walk dropped them and every field
+            // pointing at one rendered "Error! Bookmark not defined." Include the
+            // ins/del-nested starts too (mirrors inlineEqsAll above); descendantPos
+            // already positions them by DOM order.
+            // BUG-DUMP-HYPERLINK-BOOKMARK: a <w:bookmarkStart> can sit INSIDE a
+            // <w:hyperlink> (a cross-reference target placed on a linked phrase) —
+            // a paragraph grandchild, so the bare Elements<BookmarkStart>() walk
+            // dropped it and every PAGEREF/REF pointing at it rebuilt as a dangling
+            // "Error! Bookmark not defined." Surface the hyperlink-nested starts too
+            // (mirrors the ins/del-nested handling above); descendantPos positions
+            // them by DOM order and the bookmark emit replays them at that offset.
+            var paraBookmarks = para.Elements<BookmarkStart>()
+                .Concat(para.Elements<InsertedRun>().SelectMany(ins => ins.Elements<BookmarkStart>()))
+                .Concat(para.Elements<DeletedRun>().SelectMany(del => del.Elements<BookmarkStart>()))
+                .Concat(para.Elements<Hyperlink>().SelectMany(hl => hl.Elements<BookmarkStart>()))
+                .ToList();
             // BUG-DUMP-BMSPAN: a bookmark that WRAPS content (runs/equations
             // between BookmarkStart and the matching BookmarkEnd) must round-
             // trip with the End placed AFTER the wrapped content, not adjacent
@@ -4086,6 +5358,9 @@ public partial class WordHandler
             // Empty/zero-length bookmarks (End immediately follows Start) keep
             // the single combined `add bookmark` op so they stay empty.
             var paraBookmarkEnds = para.Elements<BookmarkEnd>()
+                .Concat(para.Elements<InsertedRun>().SelectMany(ins => ins.Elements<BookmarkEnd>()))
+                .Concat(para.Elements<DeletedRun>().SelectMany(del => del.Elements<BookmarkEnd>()))
+                .Concat(para.Elements<Hyperlink>().SelectMany(hl => hl.Elements<BookmarkEnd>()))
                 .Where(be => be.Id?.Value != null && IsContentSpanBookmark(be))
                 .ToList();
             // BUG-DUMP-PERM: ranged editing-permission markers (<w:permStart>/
@@ -4097,6 +5372,17 @@ public partial class WordHandler
             // path). Without this they were dropped entirely on round-trip.
             var paraPermStarts = para.Elements<PermStart>().ToList();
             var paraPermEnds = para.Elements<PermEnd>().ToList();
+            // BUG-DUMP-FLDSIMPLE-ORDER: direct-child <w:fldSimple> (e.g. a footer
+            // STYLEREF/PAGE) must surface at its DOCUMENT position in the merged
+            // child list, not hoisted to the tail. The legacy standalone loop
+            // below appended every fldSimple after the positional merge, so a
+            // paragraph shaped "text <tab> <fldSimple> text <pageField>" round-
+            // tripped as "text <pageField> <tab> text <fldSimple>" — visible
+            // content (a running-header STYLEREF beside a page number) reordered.
+            // Surface direct-child fldSimple as a positioned "fldSimple" kind;
+            // the hyperlink-nested fldSimple loop further down keeps its own
+            // hyperlink-scoped path and is unaffected.
+            var paraSimpleFields = para.Elements<SimpleField>().ToList();
             // BUG-DUMP-RUBY: ruby-bearing runs (a <w:r> wrapping <w:ruby>, the
             // CJK phonetic guide) are excluded from GetAllRuns (their inner
             // <w:rt>/<w:rubyBase> runs would otherwise flatten into sequential
@@ -4110,11 +5396,24 @@ public partial class WordHandler
                     && r.Ancestors<InsertedRun>().FirstOrDefault() == null
                     && r.Ancestors<DeletedRun>().FirstOrDefault() == null)
                 .ToList();
+            // BUG-DUMP-R42-9: <w:bdo> (bidirectional override) is a run-container
+            // — surface each as a "bdo" kind in the DOM-ordered merge so the
+            // emitter re-inserts the verbatim <w:bdo>…</w:bdo> via raw-set,
+            // preserving the w:val direction and the wrapped runs. GetAllRuns
+            // already drops the inner runs (so they don't double-emit as plain
+            // runs). Mirrors the ruby raw-set path.
+            var paraBdos = para.Elements<BidirectionalOverride>().ToList();
+            // BUG-DUMP-R43-7: <w:dir> (BidirectionalEmbedding) is the third bidi
+            // run-container — mirror the bdo merge so the verbatim wrapper replays.
+            var paraDirs = para.Elements<BidirectionalEmbedding>().ToList();
             var ordered = runs.Where(r => r.GetFirstChild<Ruby>() == null)
                 .Select(r => (pos: descendantPos.TryGetValue(r, out var p) ? p : int.MaxValue, kind: "run", el: (OpenXmlElement)r))
                 .Concat(paraRubyRuns.Select(r => (pos: descendantPos.TryGetValue(r, out var p) ? p : int.MaxValue, kind: "ruby", el: (OpenXmlElement)r)))
+                .Concat(paraBdos.Select(b => (pos: descendantPos.TryGetValue(b, out var p) ? p : int.MaxValue, kind: "bdo", el: (OpenXmlElement)b)))
+                .Concat(paraDirs.Select(b => (pos: descendantPos.TryGetValue(b, out var p) ? p : int.MaxValue, kind: "dir", el: (OpenXmlElement)b)))
                 .Concat(inlineEqsAll.Select(e => (pos: descendantPos.TryGetValue(e, out var p) ? p : int.MaxValue, kind: "eq", el: (OpenXmlElement)e)))
                 .Concat(bareFieldUnknowns.Select(u => (pos: descendantPos.TryGetValue(u, out var p) ? p : int.MaxValue, kind: u.LocalName == "fldChar" ? "fieldChar" : "instrText", el: (OpenXmlElement)u)))
+                .Concat(paraSimpleFields.Select(f => (pos: descendantPos.TryGetValue(f, out var p) ? p : int.MaxValue, kind: "fldSimple", el: (OpenXmlElement)f)))
                 .Concat(paraBookmarks.Select(b => (pos: descendantPos.TryGetValue(b, out var p) ? p : int.MaxValue, kind: "bookmark", el: (OpenXmlElement)b)))
                 .Concat(paraBookmarkEnds.Select(b => (pos: descendantPos.TryGetValue(b, out var p) ? p : int.MaxValue, kind: "bookmarkEnd", el: (OpenXmlElement)b)))
                 .Concat(paraPermStarts.Select(b => (pos: descendantPos.TryGetValue(b, out var p) ? p : int.MaxValue, kind: "permStart", el: (OpenXmlElement)b)))
@@ -4122,11 +5421,167 @@ public partial class WordHandler
                 .OrderBy(t => t.pos)
                 .ToList();
             int bareFieldIdx = 0;
+            int fldSimpleMergeIdx = 0;
+            int fldImgRunIdx = 0;   // BUG-DUMP-FLDSIMPLE-IMG: paragraph-scoped, matches the fldimgrun[] selector
             foreach (var entry in ordered)
             {
-                if (entry.kind == "run")
+                int _childCountBefore = node.Children.Count;
+                if (entry.kind == "fldSimple")
                 {
+                    // BUG-DUMP-FLDSIMPLE-ORDER: emit a direct-child <w:fldSimple>
+                    // as a positioned `field` node (same shape as the legacy
+                    // standalone loop, which is now removed for direct children).
+                    var fld = (SimpleField)entry.el;
+                    var instr = fld.Instruction?.Value ?? "";
+                    // BUG-DUMP-FLDSIMPLE-IMG: a <w:fldSimple> whose result holds a
+                    // <w:drawing> (e.g. REF SHAPE caching the referenced inline image)
+                    // cannot round-trip through the text-only `field` node below — the
+                    // image was silently dropped. Decompose into a complex field that
+                    // keeps the picture in its result: synthesized begin/instr/separate
+                    // markers (inline raw) + a real picture node (ships the image bytes
+                    // and rebinds the blip rel via the resolvable fldimgrun[] path) + an
+                    // end marker. Mirrors BUG-DUMP-R28-INCLUDEPICTURE for fldChar chains;
+                    // fldSimple already round-trips as a complex field, so it is faithful.
+                    if (fld.Descendants<Drawing>().Any())
+                    {
+                        string EscXml(string s) => s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+                        DocumentNode MarkerNode(string xml) => new DocumentNode
+                        {
+                            Type = "field",
+                            Path = $"{path}/field[{fldSimpleMergeIdx + 1}]",
+                            Format = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["_fieldMarkerRaw"] = true,
+                                ["_markerInlineXml"] = xml,
+                            }
+                        };
+                        node.Children.Add(MarkerNode(
+                            "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>"
+                            + "<w:r><w:instrText xml:space=\"preserve\">" + EscXml(instr) + "</w:instrText></w:r>"
+                            + "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>"));
+                        var pendingRaw = new System.Text.StringBuilder();
+                        void FlushRaw()
+                        {
+                            if (pendingRaw.Length == 0) return;
+                            node.Children.Add(MarkerNode(pendingRaw.ToString()));
+                            pendingRaw.Clear();
+                        }
+                        foreach (var rr in fld.Elements<Run>())
+                        {
+                            var rd = rr.GetFirstChild<Drawing>();
+                            if (rd != null)
+                            {
+                                FlushRaw();
+                                node.Children.Add(CreateImageNode(rd, rr, $"{path}/fldimgrun[{++fldImgRunIdx}]"));
+                            }
+                            else pendingRaw.Append(rr.OuterXml);
+                        }
+                        FlushRaw();
+                        node.Children.Add(MarkerNode("<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"));
+                        fldSimpleMergeIdx++;
+                    }
+                    else if (fld.Elements<DeletedRun>().Any() || fld.Elements<InsertedRun>().Any()
+                             || fld.Elements<MoveFromRun>().Any() || fld.Elements<MoveToRun>().Any())
+                    {
+                        // BUG-DUMP-H79: a <w:fldSimple> whose cached result contains a
+                        // tracked change (<w:del>/<w:ins>/<w:moveFrom>/<w:moveTo>) cannot
+                        // round-trip through the text-only `field` node below — the
+                        // displayText scan uses Descendants<Text>(), which excludes
+                        // <w:delText>, so the deleted result text was silently dropped,
+                        // and the typed `add field` path has no model for a deleted result
+                        // run. Decompose into a complex field whose result content is
+                        // emitted VERBATIM (each fldSimple child OuterXml, preserving the
+                        // <w:del>/<w:ins> wrapper), bracketed by synthesized begin/instr/
+                        // separate/end markers. Mirrors the drawing-result decomposition
+                        // above and the complex-field-result del fix.
+                        string EscInstr(string s) => s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+                        var chain = new System.Text.StringBuilder();
+                        chain.Append("<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>")
+                             .Append("<w:r><w:instrText xml:space=\"preserve\">").Append(EscInstr(instr)).Append("</w:instrText></w:r>")
+                             .Append("<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>");
+                        foreach (var child in fld.Elements())
+                            chain.Append(child.OuterXml);
+                        chain.Append("<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>");
+                        node.Children.Add(new DocumentNode
+                        {
+                            Type = "field",
+                            Path = $"{path}/field[{fldSimpleMergeIdx + 1}]",
+                            Format = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["_fieldMarkerRaw"] = true,
+                                ["_markerInlineXml"] = chain.ToString(),
+                            }
+                        });
+                        fldSimpleMergeIdx++;
+                    }
+                    else
+                    {
+                        var displayText = string.Join("", fld.Descendants<Text>().Select(t => t.Text));
+                        var fldNode = new DocumentNode
+                        {
+                            Type = "field",
+                            Text = displayText,
+                            Path = $"{path}/field[{fldSimpleMergeIdx + 1}]",
+                        };
+                        fldNode.Format["instruction"] = instr.Trim();
+                        var instrUpper = instr.Trim().Split(' ', 2)[0].ToUpperInvariant();
+                        if (!string.IsNullOrEmpty(instrUpper))
+                            fldNode.Format["fieldType"] = instrUpper.ToLowerInvariant();
+                        if (fld.Dirty?.Value == true) fldNode.Format["dirty"] = true;
+                        if (fld.FieldLock?.Value == true) fldNode.Format["fldLock"] = true;
+                        fldNode.Format["evaluated"] = displayText.Length > 0;
+                        node.Children.Add(fldNode);
+                        fldSimpleMergeIdx++;
+                    }
+                }
+                else if (entry.kind == "run")
+                {
+                    // BUG-DUMP-H99: a run that packs an entire field's fldChar
+                    // chain into one <w:r> must be split into the same one-
+                    // structural-element-per-run node stream Word emits, so
+                    // CollapseFieldChains rebuilds the field instead of seeing a
+                    // lone begin and warn-dropping it. Uniform run formatting (the
+                    // packed run carries a single rPr) round-trips fully via the
+                    // typed field path. See IsPackedFieldRun.
+                    if (entry.el is Run packedRun && IsPackedFieldRun(packedRun))
+                    {
+                        var packedRpr = packedRun.GetFirstChild<RunProperties>();
+                        string? hlParentForPacked = null;
+                        if (packedRun.Parent is Hyperlink packedHl)
+                        {
+                            int hlIdxP = paraHyperlinks.IndexOf(packedHl);
+                            if (hlIdxP >= 0) hlParentForPacked = $"{path}/hyperlink[{hlIdxP + 1}]";
+                        }
+                        bool packedInCustomXml = packedRun.Ancestors<CustomXmlRun>().FirstOrDefault() != null;
+                        foreach (var packedChild in packedRun.ChildElements)
+                        {
+                            if (packedChild is RunProperties) continue;
+                            if (packedChild is LastRenderedPageBreak) continue;
+                            var synthRun = new Run();
+                            if (packedRpr != null)
+                                synthRun.AppendChild((RunProperties)packedRpr.CloneNode(true));
+                            synthRun.AppendChild(packedChild.CloneNode(true));
+                            var packedNode = ElementToNode(synthRun, $"{path}/r[{runIdx + 1}]", depth - 1);
+                            if (hlParentForPacked != null)
+                                packedNode.Format["_hyperlinkParent"] = hlParentForPacked;
+                            if (packedInCustomXml)
+                                packedNode.Format["_wrapperFlattened"] = true;
+                            node.Children.Add(packedNode);
+                            runIdx++;
+                        }
+                    }
+                    else
+                    {
                     var runNode = ElementToNode(entry.el, $"{path}/r[{runIdx + 1}]", depth - 1);
+                    // BUG-DUMP-R35-2: unlike <w:smartTag> (OpenXmlUnknownElement in
+                    // this SDK build — handled by the unknown-subtree synthesizer
+                    // below), a run-level <w:customXml> parses as a TYPED
+                    // CustomXmlRun, so its inner runs arrive here via GetAllRuns
+                    // and the wrapper is flattened by the typed path. Mark them so
+                    // the emitter surfaces the same deterministic flatten warning.
+                    // CONSISTENCY(wrapper-flatten-warning).
+                    if (entry.el.Ancestors<CustomXmlRun>().FirstOrDefault() != null)
+                        runNode.Format["_wrapperFlattened"] = true;
                     // BUG-DUMP18-02: surface a hyperlink-scoped subpath on
                     // runs that are direct children of <w:hyperlink>. The
                     // canonical Path stays flat (/…/r[N]) for back-compat
@@ -4144,6 +5599,7 @@ public partial class WordHandler
                     }
                     node.Children.Add(runNode);
                     runIdx++;
+                    }
                 }
                 else if (entry.kind == "eq")
                 {
@@ -4151,20 +5607,35 @@ public partial class WordHandler
                     // <w:hyperlink> get a hyperlink-scoped path so the
                     // emitter can place the equation INSIDE the hyperlink
                     // on replay.
+                    // R3-bt-1: emit the RESOLVABLE child segment `oMath[N]`, not
+                    // `equation[N]`. An inline equation is a bare <m:oMath>
+                    // (LocalName "oMath") inside the w:p/w:hyperlink, so the path
+                    // resolver matches it via LocalName == "oMath" — `equation`
+                    // matched no element and get/set/remove on the listed
+                    // `…/equation[1]` failed ("No equation found … Available:
+                    // oMath(1)"). This now agrees with what `query equation`
+                    // already returns (…/oMath[N]).
                     string eqPath;
                     if (entry.el.Parent is Hyperlink eqHl)
                     {
                         int hlIdx = paraHyperlinks.IndexOf(eqHl);
                         int hlEqIdx = eqHl.Elements<M.OfficeMath>()
                             .ToList().IndexOf((M.OfficeMath)entry.el);
-                        eqPath = $"{path}/hyperlink[{hlIdx + 1}]/equation[{hlEqIdx + 1}]";
+                        eqPath = $"{path}/hyperlink[{hlIdx + 1}]/oMath[{hlEqIdx + 1}]";
                     }
                     else
                     {
-                        eqPath = $"{path}/equation[{inlineEqIdx + 1}]";
+                        eqPath = $"{path}/oMath[{inlineEqIdx + 1}]";
                         inlineEqIdx++;
                     }
-                    node.Children.Add(ElementToNode(entry.el, eqPath, depth - 1));
+                    var eqNode = ElementToNode(entry.el, eqPath, depth - 1);
+                    // BUG-DUMP-EQVERBATIM: stash the verbatim <m:oMath> so the
+                    // emitter can round-trip it exactly (the LaTeX formula string
+                    // drops per-run <w:rPr> like rFonts="Cambria Math"). Captured
+                    // here from the live element — the equation[N] path doesn't
+                    // resolve through GetElementXml.
+                    eqNode.Format["_omathXml"] = entry.el.OuterXml;
+                    node.Children.Add(eqNode);
                 }
                 else if (entry.kind == "ruby")
                 {
@@ -4190,6 +5661,49 @@ public partial class WordHandler
                     node.Children.Add(rubyNode);
                     runIdx++;
                 }
+                else if (entry.kind == "bdo")
+                {
+                    // BUG-DUMP-R42-9: emit the <w:bdo> bidirectional-override
+                    // wrapper at its DOM position. The node carries the verbatim
+                    // outer XML (stashed under _rawBdoXml) so the emitter re-inserts
+                    // the <w:bdo>…</w:bdo> via a raw-set append, preserving the
+                    // w:val direction and the wrapped runs' visual char ordering.
+                    // Inner-run text surfaces in Text so view/readback isn't empty.
+                    var bdoEl = (BidirectionalOverride)entry.el;
+                    var bdoText = string.Concat(bdoEl.Descendants<Text>().Select(t => t.Text));
+                    var bdoNode = new DocumentNode
+                    {
+                        Type = "bdo",
+                        Text = bdoText,
+                        Path = $"{path}/r[{runIdx + 1}]",
+                    };
+                    bdoNode.Format["_rawBdoXml"] = bdoEl.OuterXml;
+                    if (bdoEl.Val?.HasValue == true)
+                        bdoNode.Format["bdo.val"] = bdoEl.Val.InnerText;
+                    node.Children.Add(bdoNode);
+                    runIdx++;
+                }
+                else if (entry.kind == "dir")
+                {
+                    // BUG-DUMP-R43-7: emit the <w:dir> bidirectional-embedding
+                    // wrapper at its DOM position. The node carries the verbatim
+                    // outer XML (stashed under _rawDirXml) so the emitter re-inserts
+                    // the <w:dir>…</w:dir> via a raw-set append, preserving the
+                    // w:val direction and the wrapped runs. Mirrors the bdo path.
+                    var dirEl = (BidirectionalEmbedding)entry.el;
+                    var dirText = string.Concat(dirEl.Descendants<Text>().Select(t => t.Text));
+                    var dirNode = new DocumentNode
+                    {
+                        Type = "dir",
+                        Text = dirText,
+                        Path = $"{path}/r[{runIdx + 1}]",
+                    };
+                    dirNode.Format["_rawDirXml"] = dirEl.OuterXml;
+                    if (dirEl.Val?.HasValue == true)
+                        dirNode.Format["dir.val"] = dirEl.Val.InnerText;
+                    node.Children.Add(dirNode);
+                    runIdx++;
+                }
                 else if (entry.kind == "bookmark")
                 {
                     // BUG-DUMP25-01: emit BookmarkStart at its DOM position
@@ -4212,7 +5726,12 @@ public partial class WordHandler
                     var beNode = new DocumentNode
                     {
                         Type = "bookmarkEnd",
-                        Path = $"{path}/bookmarkEnd[{be.Id?.Value}]",
+                        // BUG-DUMP-BMEND-IDPATH: address by w:id explicitly. A bare
+                        // numeric bracket is resolved positionally, but a bookmarkEnd's
+                        // id need not equal its document-order position (stacked TOC
+                        // anchors where one closes inside a field result), which
+                        // re-read the wrong end and duplicated a bookmark id.
+                        Path = $"{path}/bookmarkEnd[@id={be.Id?.Value}]",
                     };
                     var matchName = ResolveBookmarkEndName(be);
                     if (!string.IsNullOrEmpty(matchName))
@@ -4233,7 +5752,7 @@ public partial class WordHandler
                     var peNode = new DocumentNode
                     {
                         Type = "permEnd",
-                        Path = $"{path}/permEnd[{paraPermEnds.IndexOf(pe) + 1}]",
+                        Path = $"{path}/permEnd[{PathIndex.FromArrayIndex(paraPermEnds.IndexOf(pe))}]",
                     };
                     if (pe.Id?.Value != null) peNode.Format["id"] = pe.Id.Value.ToString();
                     node.Children.Add(peNode);
@@ -4264,6 +5783,11 @@ public partial class WordHandler
                     node.Children.Add(bn);
                     bareFieldIdx++;
                 }
+                // BUG-DUMP-R29-SMARTTAG: record this entry's doc-position for
+                // every child it appended, keeping childPositions parallel to
+                // node.Children (ascending, since `ordered` is pos-sorted).
+                for (int _z = node.Children.Count - _childCountBefore; _z > 0; _z--)
+                    childPositions.Add(entry.pos);
             }
             // BUG-DUMP5-06/07: <w:ruby> and <w:smartTag> aren't registered
             // as typed paragraph children in the OpenXml SDK schema set we
@@ -4276,9 +5800,54 @@ public partial class WordHandler
             // <w:r>/<w:t> children we find so the inner text round-trips
             // through dump→batch instead of vanishing.
             const string wNs = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+            // BUG-DUMP-R35-2: smartTag/customXml wrappers parse as
+            // OpenXmlUnknownElement; the SDK's unknown-element reader DISCARDS
+            // insignificant whitespace, so a `<w:r><w:t> </w:t></w:r>` (no
+            // xml:space="preserve") between two nested wrappers collapses to an
+            // empty `<w:t/>` in the parsed DOM (verified: para.OuterXml shows the
+            // self-closed tag). The space still exists in the part stream, so —
+            // when the parsed run text is empty — recover the run's true,
+            // whitespace-preserved text from the raw part XML by run ordinal.
+            // A typed Run keeps its <w:t> text node (Text.Text returns " " even
+            // without preserve), so this loss is specific to the unknown path.
+            var rawWrapperTexts = RecoverWrapperRunTexts(para);
+            int wrapperRunOrdinal = -1;
             foreach (var unkRun in para.Descendants<DocumentFormat.OpenXml.OpenXmlUnknownElement>())
             {
                 if (unkRun.LocalName != "r" || unkRun.NamespaceUri != wNs) continue;
+                // Is this unknown run nested under a smartTag/customXml wrapper
+                // (vs a ruby/ins/del subtree)? Only the wrapper case advances the
+                // raw-text recovery cursor and triggers the flatten warning.
+                bool inWrapper = false;
+                for (var anc = unkRun.Parent; anc != null; anc = anc.Parent)
+                {
+                    if (anc is DocumentFormat.OpenXml.OpenXmlUnknownElement uw
+                        && uw.NamespaceUri == wNs
+                        && (uw.LocalName == "smartTag" || uw.LocalName == "customXml"))
+                    { inWrapper = true; break; }
+                    if (anc == para) break;
+                }
+                if (inWrapper) wrapperRunOrdinal++;
+                // BUG-DUMP-ALTCONTENT-DOUBLE: a run inside an <mc:AlternateContent>
+                // (a WPS/DrawingML shape with a VML <mc:Fallback>) or inside a
+                // <w:txbxContent> is part of a textbox/drawing that is round-tripped
+                // VERBATIM via a raw-set (the textbox/drawing emit). The SDK parses
+                // the AlternateContent / VML Fallback subtree as OpenXmlUnknownElement,
+                // so its inner <w:r> reaches THIS synthesizer — and because both the
+                // mc:Choice and mc:Fallback branches hold the SAME text, synthesizing
+                // them as plain runs duplicated a shape's text ("AustraliaIndonesia")
+                // up to 4x in the body. Skip any run whose ancestor chain crosses an
+                // AlternateContent/Choice/Fallback wrapper or a txbxContent.
+                bool inDrawingWrapper = false;
+                for (var anc = unkRun.Parent; anc != null && anc != para; anc = anc.Parent)
+                {
+                    var ln = anc.LocalName;
+                    if (ln == "AlternateContent" || ln == "Choice" || ln == "Fallback"
+                        || ln == "txbxContent" || ln == "txbx" || ln == "pict"
+                        || ln == "textbox")
+                    { inDrawingWrapper = true; break; }
+                }
+                if (inDrawingWrapper) continue;
                 // Only surface runs whose direct parent is an unknown
                 // wrapper (ruby/rt/rubyBase/smartTag/customXml). Runs
                 // whose parent is a typed Paragraph would already be
@@ -4308,13 +5877,111 @@ public partial class WordHandler
                         || tEl.LocalName == "instrText")
                         sbInner.Append(tEl.InnerText);
                 }
-                if (sbInner.Length == 0) continue;
+                var recoveredText = sbInner.ToString();
+                // BUG-DUMP-R35-2: when the parsed run text is empty but a
+                // whitespace-preserved text was recovered from the raw part XML
+                // at this wrapper-run ordinal, use it so a space-only run between
+                // two nested smartTags survives dump→batch ("John Smith", not
+                // "JohnSmith"). Only consult the raw cursor for wrapper runs.
+                if (recoveredText.Length == 0 && inWrapper
+                    && wrapperRunOrdinal >= 0 && wrapperRunOrdinal < rawWrapperTexts.Count)
+                    recoveredText = rawWrapperTexts[wrapperRunOrdinal];
+                // BUG-DUMP-SMARTTAG-BR: a wrapper run whose only content is a
+                // <w:br/> / <w:cr/> (a line break between two nested smartTags —
+                // e.g. the <br/> separating "123 Main St." from "Olympia, WA" in
+                // a multi-line address) carries no text, so the recovery above
+                // left it empty. Dropping it (the bare continue below) joined the
+                // two lines and compressed the block, drifting the page.
+                // Synthesize a typed break node so the inline line break survives
+                // the wrapper flatten; insert it at the wrapper run's true
+                // document position like the text-run synth path does.
+                if (recoveredText.Length == 0)
+                {
+                    var brkSep = unkRun.ChildElements.FirstOrDefault(c =>
+                        c.NamespaceUri == wNs && (c.LocalName == "br" || c.LocalName == "cr"));
+                    if (brkSep != null)
+                    {
+                        var brkNode = new DocumentNode { Type = "break", Path = $"{path}/r[{runIdx + 1}]" };
+                        var brkT = brkSep.GetAttributes()
+                            .FirstOrDefault(a => a.LocalName == "type" && a.NamespaceUri == wNs).Value;
+                        brkNode.Format["breakType"] = string.IsNullOrEmpty(brkT) ? "line" : brkT;
+                        var brkPos = descendantPos.TryGetValue(unkRun, out var bp) ? bp : int.MaxValue;
+                        int brkIdx = childPositions.FindIndex(cp => cp > brkPos);
+                        if (brkIdx < 0) brkIdx = node.Children.Count;
+                        node.Children.Insert(brkIdx, brkNode);
+                        childPositions.Insert(brkIdx, brkPos);
+                        runIdx++;
+                    }
+                    continue;
+                }
                 var synthNode = new DocumentNode
                 {
                     Type = "run",
-                    Text = sbInner.ToString(),
+                    Text = recoveredText,
                     Path = $"{path}/r[{runIdx + 1}]",
                 };
+                // BUG-DUMP-R29-SMARTTAG-RPR: carry the wrapped run's own rPr into
+                // the synthesized node. The unknown-subtree path previously emitted
+                // the run as bare text, dropping its bold/size/font/etc. A bold,
+                // 10pt "AND" inside a heading ("INSPECTION <smartTag>AND</smartTag>
+                // ACCEPTANCE") came back non-bold AND at the docDefaults 11pt — the
+                // taller mis-sized word grew the heading line, and across many such
+                // headings the extra height cascaded into whole-document pagination
+                // drift. The rPr is itself an OpenXmlUnknownElement, so map its
+                // children to the same canonical run keys RunToNode emits.
+                var unkRPr = unkRun.ChildElements.FirstOrDefault(c =>
+                    c.LocalName == "rPr" && c.NamespaceUri == wNs);
+                if (unkRPr != null)
+                {
+                    string? Attr(OpenXmlElement el, string n) => el.GetAttributes()
+                        .FirstOrDefault(a => a.LocalName == n && a.NamespaceUri == wNs).Value;
+                    bool ToggleOn(OpenXmlElement el)
+                    { var v = Attr(el, "val"); return v is null or "1" or "true" or "on"; }
+                    foreach (var ch in unkRPr.ChildElements)
+                    {
+                        if (ch.NamespaceUri != wNs) continue;
+                        switch (ch.LocalName)
+                        {
+                            case "b": synthNode.Format["bold"] = ToggleOn(ch); break;
+                            case "bCs": synthNode.Format["bold.cs"] = ToggleOn(ch); break;
+                            case "i": synthNode.Format["italic"] = ToggleOn(ch); break;
+                            case "iCs": synthNode.Format["italic.cs"] = ToggleOn(ch); break;
+                            case "caps": synthNode.Format["caps"] = ToggleOn(ch); break;
+                            case "smallCaps": synthNode.Format["smallcaps"] = ToggleOn(ch); break;
+                            case "strike": synthNode.Format["strike"] = ToggleOn(ch); break;
+                            case "sz":
+                                if (Attr(ch, "val") is { } sv && int.TryParse(sv, out var szi))
+                                    synthNode.Format["size"] = $"{szi / 2.0:0.##}pt";
+                                break;
+                            case "szCs":
+                                if (Attr(ch, "val") is { } scv && int.TryParse(scv, out var szci))
+                                    synthNode.Format["size.cs"] = $"{szci / 2.0:0.##}pt";
+                                break;
+                            case "color": if (Attr(ch, "val") is { } cv) synthNode.Format["color"] = cv; break;
+                            case "highlight": if (Attr(ch, "val") is { } hv) synthNode.Format["highlight"] = hv; break;
+                            case "u": if (Attr(ch, "val") is { } uv) synthNode.Format["underline"] = uv; break;
+                            case "rStyle": if (Attr(ch, "val") is { } rsv) synthNode.Format["rStyle"] = rsv; break;
+                            case "vertAlign":
+                                var va = Attr(ch, "val");
+                                if (va == "superscript") synthNode.Format["superscript"] = true;
+                                else if (va == "subscript") synthNode.Format["subscript"] = true;
+                                break;
+                            case "rFonts":
+                                if (Attr(ch, "ascii") is { } fa) synthNode.Format["font.latin"] = fa;
+                                else if (Attr(ch, "hAnsi") is { } fh) synthNode.Format["font.latin"] = fh;
+                                if (Attr(ch, "eastAsia") is { } fe) synthNode.Format["font.ea"] = fe;
+                                if (Attr(ch, "cs") is { } fc) synthNode.Format["font.cs"] = fc;
+                                break;
+                        }
+                    }
+                }
+                // BUG-DUMP-R35-2: mark a wrapper-flattened run so the emitter can
+                // surface a deterministic "wrapper flattened" warning (the inner
+                // run text/formatting is preserved; only the smartTag/customXml
+                // wrapper element is dropped — consistent with Word often
+                // stripping these and the project's flatten precedents).
+                if (inWrapper)
+                    synthNode.Format["_wrapperFlattened"] = true;
                 // BUG-DUMP7-10: preserve trackChange attribution from
                 // the typed w:ins/w:del ancestor so the round-trip
                 // re-emits the wrapper (mirrors the typed-Run branch
@@ -4339,8 +6006,47 @@ public partial class WordHandler
                         if (delAnc.Date?.Value is DateTime delAncDate)
                             synthNode.Format["revision.date"] = delAncDate.ToString("o");
                     }
+                    else
+                    {
+                        // BUG-DUMP-SMARTTAG-DELWRAP: when the tracked-change wrapper
+                        // sits INSIDE a <w:smartTag>/<w:customXml> (itself an
+                        // OpenXmlUnknownElement), the <w:ins>/<w:del>/<w:moveFrom>/
+                        // <w:moveTo> between the wrapper and this run also parses as
+                        // an OpenXmlUnknownElement — the typed Ancestors<> probes
+                        // above both miss it, so a deletion nested in a smartTag lost
+                        // its revision entirely and round-tripped as live <w:t> text
+                        // (delText silently un-deleted). Walk the unknown-element
+                        // ancestors for the w:ns revision wrapper and read its
+                        // w:author/w:date attributes by name.
+                        var revAnc = unkRun.Ancestors<DocumentFormat.OpenXml.OpenXmlUnknownElement>()
+                            .FirstOrDefault(a => a.NamespaceUri == wNs
+                                && a.LocalName is "ins" or "del" or "moveFrom" or "moveTo");
+                        if (revAnc != null)
+                        {
+                            string? RevAttr(string n) => revAnc.GetAttributes()
+                                .FirstOrDefault(a => a.LocalName == n && a.NamespaceUri == wNs).Value;
+                            synthNode.Format["revision.type"] = revAnc.LocalName;
+                            if (RevAttr("author") is { Length: > 0 } revAuthor)
+                                synthNode.Format["revision.author"] = revAuthor;
+                            if (RevAttr("date") is { Length: > 0 } revDate)
+                                synthNode.Format["revision.date"] = revDate;
+                            if (RevAttr("id") is { Length: > 0 } revId)
+                                synthNode.Format["revision.id"] = revId;
+                        }
+                    }
                 }
-                node.Children.Add(synthNode);
+                // BUG-DUMP-R29-SMARTTAG: insert at the wrapper run's true document
+                // position instead of appending at the tail, so a mid-paragraph
+                // smartTag/customXml run ("PRICE <AND> TERMS") replays in order.
+                // The /r[runIdx] path index keeps its tail numbering (typed runs
+                // already claimed /r[1..M]; these synth runs are emitted as plain
+                // `add r text=…` and never path-resolved, so the index is inert) —
+                // only the node.Children ORDER drives the emit sequence.
+                var wrapPos = descendantPos.TryGetValue(unkRun, out var wp) ? wp : int.MaxValue;
+                int insertIdx = childPositions.FindIndex(cp => cp > wrapPos);
+                if (insertIdx < 0) insertIdx = node.Children.Count;
+                node.Children.Insert(insertIdx, synthNode);
+                childPositions.Insert(insertIdx, wrapPos);
                 runIdx++;
             }
             // BUG-DUMP25-01: BookmarkStart children are now surfaced
@@ -4360,6 +6066,24 @@ public partial class WordHandler
                 node.Children.Add(ElementToNode(sdtR, $"{path}/sdt[{sdtRunIdx + 1}]", depth - 1));
                 sdtRunIdx++;
             }
+            // BUG-DUMP-BARE-BR: a <w:br/> / <w:cr/> that is a DIRECT child of
+            // <w:p> (not wrapped in a <w:r>) is schema-invalid, so the SDK loads
+            // it as an OpenXmlUnknownElement rather than a typed Break — and Word
+            // still renders the line break. The run walk above only enumerates
+            // <w:r> children, so these bare breaks were dropped, merging the lines
+            // on round-trip. Surface each as a typed break node (mirroring the
+            // smartTag-wrapped bare-break path) so the emitter replays it.
+            foreach (var bareBr in para.ChildElements)
+            {
+                if (bareBr.NamespaceUri != wNs ||
+                    (bareBr.LocalName != "br" && bareBr.LocalName != "cr"))
+                    continue;
+                var bareBrNode = new DocumentNode { Type = "break", Path = $"{path}/r[{node.Children.Count + 1}]" };
+                var bbType = bareBr.GetAttributes()
+                    .FirstOrDefault(a => a.LocalName == "type" && a.NamespaceUri == wNs).Value;
+                bareBrNode.Format["breakType"] = string.IsNullOrEmpty(bbType) ? "line" : bbType;
+                node.Children.Add(bareBrNode);
+            }
             // BUG-DUMP7-03 / BUG-DUMP8-03 / BUG-DUMP9-04: inline <m:oMath>
             // children (including those nested inside w:ins/w:del/w:hyperlink
             // wrappers) are now interleaved with runs at the top of this
@@ -4377,50 +6101,33 @@ public partial class WordHandler
             // /oMathPara[M] addressing.
             if (!IsOMathParaWrapperParagraph(para))
             {
+                // R4-bt-2: a display equation in a mixed-content paragraph is an
+                // m:oMathPara (M.Paragraph) child. Emit the RESOLVABLE
+                // oMathPara[N] segment — the resolver matches it by LocalName
+                // ("oMathPara"), so the old equation[N] segment listed here did
+                // not resolve via get/set/remove. Index among the paragraph's
+                // own oMathPara children (a separate counter from the inline
+                // oMath one) so the positional path matches what the resolver
+                // enumerates.
+                int mathParaIdx = 0;
                 foreach (var blockEq in para.Elements<M.Paragraph>())
                 {
-                    node.Children.Add(ElementToNode(blockEq, $"{path}/equation[{inlineEqIdx + 1}]", depth - 1));
-                    inlineEqIdx++;
+                    mathParaIdx++;
+                    node.Children.Add(ElementToNode(blockEq, $"{path}/oMathPara[{mathParaIdx}]", depth - 1));
                 }
             }
             // BUG-DUMP6-01: surface <w:fldSimple> children as typed `field`
             // nodes so WordBatchEmitter can re-emit `add field` with the
-            // instruction preserved. Without this, GetAllRuns descended
-            // into SimpleField and surfaced the inner display run as a
-            // plain run, silently dropping the w:instr attribute.
-            // BUG-DUMP9-03: w:fldSimple nested inside w:hyperlink is a
-            // grandchild of the paragraph and was silently dropped.
-            int fldSimpleIdx = 0;
-            // BUG-DUMP18-02: w:fldSimple inside w:hyperlink must surface
-            // as /…/p[N]/hyperlink[K]/field[M] so dump→batch replays the
-            // field INSIDE the hyperlink rather than alongside it. Mirrors
-            // BUG-DUMP15-04 hyperlink-scoped equation paths above.
-            foreach (var fld in para.Elements<SimpleField>())
-            {
-                var instr = fld.Instruction?.Value ?? "";
-                var displayText = string.Join("",
-                    fld.Descendants<Text>().Select(t => t.Text));
-                var fldNode = new DocumentNode
-                {
-                    Type = "field",
-                    Text = displayText,
-                    Path = $"{path}/field[{fldSimpleIdx + 1}]",
-                };
-                fldNode.Format["instruction"] = instr.Trim();
-                var instrUpper = instr.Trim().Split(' ', 2)[0].ToUpperInvariant();
-                if (!string.IsNullOrEmpty(instrUpper))
-                    fldNode.Format["fieldType"] = instrUpper.ToLowerInvariant();
-                // Cross-handler `evaluated` protocol — true whenever
-                // there's a readable cached result. dirty=true (Word
-                // re-renders on open) keeps evaluated=true since a value
-                // is still available; view issues field_cache_stale
-                // surfaces the dirty + cached combination separately.
-                var fldDirty = fld.Dirty?.Value == true;
-                if (fldDirty) fldNode.Format["dirty"] = true;
-                fldNode.Format["evaluated"] = displayText.Length > 0;
-                node.Children.Add(fldNode);
-                fldSimpleIdx++;
-            }
+            // instruction preserved. Without this, GetAllRuns descended into
+            // SimpleField and surfaced the inner display run as a plain run,
+            // silently dropping the w:instr attribute.
+            // BUG-DUMP-FLDSIMPLE-ORDER: direct-child fldSimple is now emitted
+            // INSIDE the positional `ordered` merge above (kind "fldSimple"),
+            // so it lands at its document position instead of the child tail.
+            // Only the hyperlink-NESTED fldSimple (a paragraph grandchild) is
+            // handled here — BUG-DUMP9-03 / BUG-DUMP18-02: it must surface as
+            // /…/p[N]/hyperlink[K]/field[M] so dump→batch replays the field
+            // INSIDE the hyperlink rather than alongside it.
             for (int hlI = 0; hlI < paraHyperlinks.Count; hlI++)
             {
                 var hl = paraHyperlinks[hlI];
@@ -4442,11 +6149,46 @@ public partial class WordHandler
                         fldNode.Format["fieldType"] = instrUpper.ToLowerInvariant();
                     var fldDirtyHl = fld.Dirty?.Value == true;
                     if (fldDirtyHl) fldNode.Format["dirty"] = true;
+                    // BUG-DUMP-R37-4: see sibling fldSimple branch above.
+                    if (fld.FieldLock?.Value == true) fldNode.Format["fldLock"] = true;
                     fldNode.Format["evaluated"] = displayText.Length > 0;
                     node.Children.Add(fldNode);
                     perHlFldIdx++;
                 }
             }
+        }
+        return node;
+    }
+
+    // A wpg:wgp group (e.g. a `diagram`) read back as a clean "group" node:
+    // the user-facing /body/group[N] path plus x/y/width/height, instead of the
+    // raw wgp/grpSpPr/wsp internals the generic builder would emit. Mirrors the
+    // pptx group readback so an agent can read the size, compute a target, and
+    // `set /body/group[N] --prop width/height`. Node text stays at /body/textbox[K].
+    private DocumentNode WgpGroupToNode(OpenXmlElement wgp, DocumentNode node, string path)
+    {
+        node.Type = "group";
+        node.Path = System.Text.RegularExpressions.Regex.Replace(path, @"/wgp\[(\d+)\]$", "/group[$1]");
+
+        OpenXmlElement? Child(OpenXmlElement? p, string local) =>
+            p?.ChildElements.FirstOrDefault(e => e.LocalName == local);
+
+        var ext = Child(Child(Child(wgp, "grpSpPr"), "xfrm"), "ext");
+        if (ext != null)
+        {
+            if (ReadUnqualifiedLong(ext, "cx") is { } cx) node.Format["width"] = Core.EmuConverter.FormatEmu(cx);
+            if (ReadUnqualifiedLong(ext, "cy") is { } cy) node.Format["height"] = Core.EmuConverter.FormatEmu(cy);
+        }
+        var anchor = wgp.Ancestors().FirstOrDefault(e => e.LocalName is "anchor" or "inline");
+        if (anchor != null)
+        {
+            long? PosOffset(string dir)
+            {
+                var off = Child(Child(anchor, dir), "posOffset");
+                return long.TryParse(off?.InnerText, out var v) ? v : null;
+            }
+            if (PosOffset("positionH") is { } x) node.Format["x"] = Core.EmuConverter.FormatEmu(x);
+            if (PosOffset("positionV") is { } y) node.Format["y"] = Core.EmuConverter.FormatEmu(y);
         }
         return node;
     }
@@ -4496,6 +6238,9 @@ public partial class WordHandler
             return SdtBlockToNode(sdtBlockNode, node);
         else if (element is SdtRun sdtRunNode)
             return SdtRunToNode(sdtRunNode, node);
+        else if (element.LocalName == "wgp"
+                 && element.NamespaceUri == "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup")
+            return WgpGroupToNode(element, node, path);
         else if (element.LocalName == "oMathPara" || element is M.Paragraph)
         {
             node.Type = "equation";
@@ -4513,10 +6258,49 @@ public partial class WordHandler
                     _ => jcVal // "left" | "center" | "right"
                 };
             }
+            // BUG-DUMP-EQDISPLAY-PPR: a display equation wrapped in <w:p> carries
+            // the paragraph's line spacing (e.g. line=360 / 1.5x) and before/after
+            // that set the equation line's height. The dump previously surfaced
+            // only mode/align/formula, so the wrapper paragraph's spacing was
+            // dropped on round-trip — the equation collapsed to single spacing,
+            // compressing the page and drifting later content across boundaries.
+            // Forward the wrapper pPr spacing so TryEmitDisplayEquation + AddEquation
+            // can re-apply it to the rebuilt wrapper paragraph.
+            if (element.Parent is Paragraph eqWrapP && eqWrapP.ParagraphProperties is { } eqWrapPpr)
+            {
+                // Granular spacing keys are kept for human-readable round-trips
+                // and back-compat, but the wrapper paragraph also carries a
+                // paragraph-mark <w:rPr> (font on the ¶ mark) and pStyle that
+                // co-determine the equation line's height. Re-applying only
+                // spacing+jc while dropping the mark rPr changed the line box and
+                // drifted pagination WORSE than dropping pPr entirely. Carry the
+                // whole pPr verbatim so AddEquation can restore it intact
+                // (CONSISTENCY(verbatim-ppr-supersede): same pattern as chart
+                // spPr / paragraph pPr verbatim round-trips).
+                node.Format["wrapperPpr"] = eqWrapPpr.OuterXml;
+                if (eqWrapPpr.SpacingBetweenLines is { } eqSp)
+                {
+                    if (eqSp.Before?.Value != null)
+                        node.Format["spaceBefore"] = SpacingConverter.FormatWordSpacing(eqSp.Before.Value);
+                    if (eqSp.After?.Value != null)
+                        node.Format["spaceAfter"] = SpacingConverter.FormatWordSpacing(eqSp.After.Value);
+                    if (eqSp.Line?.Value != null)
+                        node.Format["lineSpacing"] = SpacingConverter.FormatWordLineSpacing(
+                            eqSp.Line.Value, eqSp.LineRule?.InnerText);
+                    if (eqSp.LineRule?.HasValue == true)
+                        node.Format["lineRule"] = eqSp.LineRule.InnerText;
+                }
+                if (eqWrapPpr.Justification?.Val?.InnerText is { Length: > 0 } eqWrapJc)
+                    node.Format["wrapperAlign"] = eqWrapJc == "both" ? "justify" : eqWrapJc;
+            }
             // Extract LaTeX via FormulaParser
             var oMath = element.Descendants<M.OfficeMath>().FirstOrDefault();
             if (oMath != null)
             {
+                // BUG-DUMP-EQVERBATIM (display): carry the verbatim <m:oMath> so
+                // AddEquation rebuilds from it instead of the lossy LaTeX string,
+                // preserving every math-run <w:rPr> (rFonts="Cambria Math", sizes).
+                node.Format["xml"] = oMath.OuterXml;
                 try { node.Text = Core.FormulaParser.ToLatex(oMath); }
                 catch { node.Text = element.InnerText; }
             }
@@ -4601,9 +6385,57 @@ public partial class WordHandler
                 node.Format["trPrChange.author"] = trPrChange.Author!.Value!;
             if (trPrChange.Date?.Value is DateTime trDate)
                 node.Format["trPrChange.date"] = trDate.ToString("o");
+            // BUG-DUMP-R43-9: carry the verbatim prior-trPr snapshot.
+            var trPrev = trPrChange.GetFirstChild<PreviousTableRowProperties>();
+            if (trPrev != null && trPrev.HasChildren)
+                node.Format["trPrChange.beforeXml"] = trPrev.OuterXml;
+        }
+        // BUG-DUMP-R40-6: row-level tracked-change marker. <w:trPr><w:ins>/<w:del>
+        // marks the whole row as inserted/deleted with track-changes on (CT_TrPr,
+        // distinct from the run-level InsertedRun/DeletedRun wrapper). Previously
+        // unread, so the marker vanished on dump→batch and the inserted/deleted
+        // row lost its revision attribution. Surface via the same canonical
+        // revision.* creation keys the run reader uses (revision.type=ins|del +
+        // author/date/id) so the row emitter can re-emit <w:trPr><w:ins>/<w:del>.
+        var rowIns = trPr.GetFirstChild<Inserted>();
+        var rowDel = rowIns == null ? trPr.GetFirstChild<Deleted>() : null;
+        if (rowIns != null)
+        {
+            node.Format["revision.type"] = "ins";
+            if (!string.IsNullOrEmpty(rowIns.Author?.Value))
+                node.Format["revision.author"] = rowIns.Author!.Value!;
+            if (rowIns.Date?.Value is DateTime rowInsDate)
+                node.Format["revision.date"] = rowInsDate.ToString("o");
+            if (rowIns.Id?.Value is { } rowInsId)
+                node.Format["revision.id"] = rowInsId.ToString();
+        }
+        else if (rowDel != null)
+        {
+            node.Format["revision.type"] = "del";
+            if (!string.IsNullOrEmpty(rowDel.Author?.Value))
+                node.Format["revision.author"] = rowDel.Author!.Value!;
+            if (rowDel.Date?.Value is DateTime rowDelDate)
+                node.Format["revision.date"] = rowDelDate.ToString("o");
+            if (rowDel.Id?.Value is { } rowDelId)
+                node.Format["revision.id"] = rowDelId.ToString();
         }
         var rh = trPr.GetFirstChild<TableRowHeight>();
-        if (rh?.Val?.Value != null)
+        // BUG-DUMP-R34-FLOATHEIGHT: some editors write a NON-INTEGER trHeight
+        // (w:val="1821.8200000000002"). The SDK types @w:val as UInt16, so
+        // touching rh.Val.Value parses the string and throws FormatException —
+        // aborting the entire dump. Read the raw InnerText and parse tolerantly,
+        // rounding a fractional twip to the nearest integer.
+        long? rhTwips = null;
+        if (rh?.Val?.InnerText is { Length: > 0 } rhRaw)
+        {
+            if (long.TryParse(rhRaw, System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out var rhExact))
+                rhTwips = rhExact;
+            else if (double.TryParse(rhRaw, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var rhFloat))
+                rhTwips = (long)Math.Round(rhFloat);
+        }
+        if (rhTwips != null)
         {
             // BUG-DUMP-R25-1: emit row height as RAW TWIPS ("{n}dxa") not
             // 2-decimal cm. cm round-tripping drifted the val (302→300,
@@ -4611,21 +6443,37 @@ public partial class WordHandler
             // dxa is the same exact-twip convention already used for
             // colWidths/width readback (ParseTwips strips the "dxa" suffix
             // with no scaling). Set still accepts "2cm" on the input side.
-            node.Format["height"] = rh.Val.Value + "dxa";
+            node.Format["height"] = rhTwips.Value + "dxa";
             // BUG-DUMP-R25-1: round-trip the height rule faithfully. docx
             // CT_Height @w:hRule defaults to "auto" when absent — Word treats
             // an absent hRule as auto row-sizing. Only emit height.rule when
             // the source actually carried an explicit exact/atLeast; emitting
             // it for auto would let Add/Set inject a spurious atLeast.
-            if (rh.HeightType?.Value == HeightRuleValues.Exact)
+            if (rh?.HeightType?.Value == HeightRuleValues.Exact)
                 node.Format["height.rule"] = "exact";
-            else if (rh.HeightType?.Value == HeightRuleValues.AtLeast)
+            else if (rh?.HeightType?.Value == HeightRuleValues.AtLeast)
                 node.Format["height.rule"] = "atLeast";
         }
-        if (trPr.GetFirstChild<TableHeader>() != null)
+        // BUG-DUMP-R35-TRBOOL: these are CT_TrPr on/off toggles (CT_OnOff). An
+        // element with `w:val="0"` (or "false"/"off") means the toggle is OFF —
+        // NOT the same as the bare element, which is ON. Reading "present →
+        // true" flipped an explicit `<w:tblHeader w:val="0"/>` to header=true,
+        // so dump→batch re-emitted a bare `<w:tblHeader/>` (= ON). A first row
+        // wrongly marked tblHeader is treated by Word as a repeating header that
+        // it refuses to orphan at a page bottom, pushing the whole table to the
+        // next page (a blank page + reflow on a Canva-style title-block table).
+        // The bare element (no w:val) is ON; an explicit "0"/"false"/"off" is
+        // OFF — leave the key unset when OFF (false = absent default) so dump→
+        // batch never re-emits a bare ON element. See IsToggleOn(OpenXmlElement?).
+        if (IsToggleOn(trPr.GetFirstChild<TableHeader>()))
             node.Format["header"] = true;
-        if (trPr.GetFirstChild<CantSplit>() != null)
+        if (IsToggleOn(trPr.GetFirstChild<CantSplit>()))
             node.Format["cantSplit"] = true;
+        // BUG-DUMP-R37-3: <w:hidden/> marks the whole row not displayed/printed
+        // (CT_TrPr). Previously unread — a hidden row reappeared on dump→batch.
+        // Mirror the header/cantSplit toggle reads; Add/Set grow matching cases.
+        if (IsToggleOn(trPr.GetFirstChild<Hidden>()))
+            node.Format["hidden"] = true;
         // BUG-DUMP-R24-1: row-level <w:jc> in <w:trPr> horizontally positions
         // the WHOLE ROW on the page (CT_TrPr). Distinct from table-level
         // tblPr/jc and from cell/paragraph alignment — use canonical key
@@ -4642,7 +6490,67 @@ public partial class WordHandler
         var rowCnf = trPr.GetFirstChild<ConditionalFormatStyle>();
         if (rowCnf?.Val?.Value is string rowCnfVal && !string.IsNullOrEmpty(rowCnfVal))
             node.Format["cnfStyle"] = rowCnfVal;
+        // BUG-DUMP-R42-2: <w:gridBefore>/<w:gridAfter> (column-count skips) and
+        // their paired preferred widths <w:wBefore>/<w:wAfter> (CT_TrPr). A row
+        // skips N leading/trailing grid columns and reserves a preferred width
+        // for the skipped span — produces a ragged/indented table edge. Were
+        // previously unread, so dump→batch dropped the skip and collapsed the
+        // ragged edge into a full-width row. gridBefore/gridAfter carry an
+        // integer @w:val column count; wBefore/wAfter carry @w:w (twips) + @w:type
+        // (dxa/pct/auto/nil) — surfaced through the same unit-qualified width form
+        // the cell tcW reader emits (see FormatTableWidth) so the type round-trips
+        // losslessly. Add/Set grow matching cases (Add.Table.cs, Set.Element.cs).
+        var gridBefore = trPr.GetFirstChild<GridBefore>();
+        if (gridBefore?.Val?.Value is { } gbVal)
+            node.Format["gridBefore"] = gbVal.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var wBefore = trPr.GetFirstChild<WidthBeforeTableRow>();
+        if (wBefore != null && FormatTableWidth(wBefore.Width, wBefore.Type?.Value) is { } wBeforeStr)
+            node.Format["wBefore"] = wBeforeStr;
+        var gridAfter = trPr.GetFirstChild<GridAfter>();
+        if (gridAfter?.Val?.Value is { } gaVal)
+            node.Format["gridAfter"] = gaVal.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var wAfter = trPr.GetFirstChild<WidthAfterTableRow>();
+        if (wAfter != null && FormatTableWidth(wAfter.Width, wAfter.Type?.Value) is { } wAfterStr)
+            node.Format["wAfter"] = wAfterStr;
+        // BUG-DUMP-R62-ROWCELLSPACING: row-level <w:trPr><w:tblCellSpacing> sets
+        // the spacing BETWEEN cells for THIS row (CT_TrPr) — distinct from the
+        // table-level tblPr/tblCellSpacing read at ~line 2874. Previously unread,
+        // so a form-table whose every row carries cellSpacing="20" collapsed
+        // flush on dump→batch: each row shed its inter-cell gap, and the lost
+        // per-row height accumulated into a multi-row vertical drift that reflowed
+        // the whole document (all pages went red). Surface under the same
+        // `cellSpacing` key the table reader uses — the row node is distinct, so
+        // there's no collision — and let SetElementTableRow + RowOnlyKeys
+        // round-trip it.
+        if (trPr.GetFirstChild<TableCellSpacing>() is { } rowCellSpacing
+            && SafeWidth(rowCellSpacing.Width) is int rowCsW)
+            node.Format["cellSpacing"] = rowCsW;
     }
+
+    // BUG-DUMP-R42-2 / BUG-DUMP-R42-6: shared width readback for OOXML
+    // CT_TblWidth-shaped elements (tcW / wBefore / wAfter). Mirrors the cell
+    // tcW reader: pct stored as fifths-of-percent ('N%'), auto/nil round-trip
+    // as their bare type names, dxa as '{twips}dxa'. nil is a DISTINCT value
+    // from '0dxa' ("no preferred width" vs "1-twip explicit") — returning the
+    // literal "nil" keeps BUG-DUMP-R42-6's nil cell width from collapsing to
+    // dxa. Returns null when @w:w can't be parsed and the type isn't auto/nil.
+    private static string? FormatTableWidth(StringValue? rawWidth, TableWidthUnitValues? type)
+    {
+        if (type == TableWidthUnitValues.Nil) return "nil";
+        if (type == TableWidthUnitValues.Auto) return "auto";
+        var w = SafeWidth(rawWidth);
+        if (w is not int twips) return null;
+        if (type == TableWidthUnitValues.Pct)
+            return FormatPctWidth(twips);
+        return twips.ToString(System.Globalization.CultureInfo.InvariantCulture) + "dxa";
+    }
+
+    // OOXML stores pct widths in fifths-of-a-percent (5000 = 100%), so the
+    // exact percentage always fits in two decimals. Integer division here
+    // (720/50 → "14%") shaved up to 0.98% off every column on round-trip,
+    // which re-wraps cell text and reflows whole pages.
+    private static string FormatPctWidth(int fiftieths) =>
+        (fiftieths / 50.0).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "%";
 
     private static void ReadCellProps(TableCell cell, DocumentNode node)
     {
@@ -4659,6 +6567,43 @@ public partial class WordHandler
                     node.Format["tcPrChange.author"] = tcPrChange.Author!.Value!;
                 if (tcPrChange.Date?.Value is DateTime tcDate)
                     node.Format["tcPrChange.date"] = tcDate.ToString("o");
+                // BUG-DUMP-R43-9: carry the verbatim prior-tcPr snapshot so the
+                // Table emitter restores it (via revision.beforeXml) instead of
+                // re-stamping an empty <w:tcPr/> marker.
+                var tcPrev = tcPrChange.GetFirstChild<PreviousTableCellProperties>();
+                if (tcPrev != null && tcPrev.HasChildren)
+                    node.Format["tcPrChange.beforeXml"] = tcPrev.OuterXml;
+            }
+            // BUG-DUMP-R51-2: cell-level tracked insertion/deletion
+            // (<w:tcPr><w:cellIns>/<w:cellDel>) — marks a whole table cell as
+            // inserted/deleted under Track Changes (distinct from row-level
+            // <w:trPr><w:ins>/<w:del> and from run-level revisions on the cell's
+            // content). Previously unread, so a tracked cell insert/delete was
+            // dropped on dump→batch while row-level trIns/trDel survived. Surface
+            // it as cellRevision.type=ins|del + cellRevision.author/.date/.id so
+            // the Table emitter can re-stamp the marker; a distinct key namespace
+            // keeps it clear of the run-content revision.* on the cell's runs.
+            var cellIns = tcPr.GetFirstChild<CellInsertion>();
+            var cellDel = cellIns == null ? tcPr.GetFirstChild<CellDeletion>() : null;
+            if (cellIns != null)
+            {
+                node.Format["cellRevision.type"] = "ins";
+                if (!string.IsNullOrEmpty(cellIns.Author?.Value))
+                    node.Format["cellRevision.author"] = cellIns.Author!.Value!;
+                if (cellIns.Date?.Value is DateTime cellInsDate)
+                    node.Format["cellRevision.date"] = cellInsDate.ToString("o");
+                if (cellIns.Id?.Value is { } cellInsId)
+                    node.Format["cellRevision.id"] = cellInsId.ToString();
+            }
+            else if (cellDel != null)
+            {
+                node.Format["cellRevision.type"] = "del";
+                if (!string.IsNullOrEmpty(cellDel.Author?.Value))
+                    node.Format["cellRevision.author"] = cellDel.Author!.Value!;
+                if (cellDel.Date?.Value is DateTime cellDelDate)
+                    node.Format["cellRevision.date"] = cellDelDate.ToString("o");
+                if (cellDel.Id?.Value is { } cellDelId)
+                    node.Format["cellRevision.id"] = cellDelId.ToString();
             }
             // Borders (including diagonal)
             var cb = tcPr.TableCellBorders;
@@ -4702,19 +6647,67 @@ public partial class WordHandler
                 var shd = tcPr.Shading;
                 if (shd != null)
                 {
-                    // BUG-DUMP21-02 / BUG-R2-P3-11: emit only the canonical
-                    // shading.val/.fill/.color sub-keys. Previously also
-                    // emitted a legacy `fill` alias carrying the same value,
-                    // which violated the root CLAUDE.md "one canonical key per
-                    // semantic value" rule and showed up as duplicate output
-                    // for every shaded cell. shading.fill is the canonical key
-                    // (matches the OOXML attribute name).
+                    // The cell help schema declares `fill` as the canonical key
+                    // (set:true get:true, readback "#RRGGBB uppercase, or
+                    // 'gradient'") with shd/shading only as Set-side aliases.
+                    // A solid cell background is <w:shd w:val="clear"|"solid"
+                    // w:fill="RRGGBB"/> — fully expressible as a single `fill`
+                    // value, so emit the canonical key (matches sibling
+                    // color/align/valign round-trip; mirrors the gradient branch
+                    // above which already emits `fill`). The gradient/solidFill
+                    // branch above handles synthetic gradients.
+                    //
+                    // A real pattern shading (w:val = pct*/stripe/cross), a
+                    // separate pattern Color, or theme-linkage attrs cannot be
+                    // collapsed into one solid color — those keep the
+                    // shading.val/.fill/.color/.theme* detail keys (consumed by
+                    // the dump→batch fold in WordBatchEmitter.Filters.cs). When
+                    // shading.* detail is present, ExtractCellOnlyProps drops the
+                    // `fill` alias so they don't double-apply (BUG-DUMP21-02).
+                    //
+                    // <w:shd w:val="clear" w:fill="auto"/> is OOXML's "no
+                    // shading" — emit nothing (matches a cell with no shd).
                     var cShdVal = shd.Val?.InnerText;
                     var cShdFill = shd.Fill?.Value;
                     var cShdColor = shd.Color?.Value;
-                    if (!string.IsNullOrEmpty(cShdVal)) node.Format["shading.val"] = cShdVal;
-                    if (!string.IsNullOrEmpty(cShdFill)) node.Format["shading.fill"] = ParseHelpers.FormatHexColor(cShdFill);
-                    if (!string.IsNullOrEmpty(cShdColor)) node.Format["shading.color"] = ParseHelpers.FormatHexColor(cShdColor);
+                    bool hasFillColor = !string.IsNullOrEmpty(cShdFill)
+                        && !string.Equals(cShdFill, "auto", StringComparison.OrdinalIgnoreCase);
+                    bool isSolidVal = string.IsNullOrEmpty(cShdVal)
+                        || string.Equals(cShdVal, "clear", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(cShdVal, "solid", StringComparison.OrdinalIgnoreCase);
+                    bool hasPatternColor = !string.IsNullOrEmpty(cShdColor);
+                    bool hasTheme = shd.ThemeFill?.HasValue == true
+                        || shd.ThemeFillShade?.Value != null || shd.ThemeFillTint?.Value != null
+                        || shd.ThemeColor?.HasValue == true
+                        || shd.ThemeShade?.Value != null || shd.ThemeTint?.Value != null;
+
+                    // <w:shd w:val="clear" w:fill="auto"/> (and bare clear/solid
+                    // with no fill color, no pattern color, no theme) is OOXML's
+                    // "no shading" form — emit nothing, identical to a cell with
+                    // no <w:shd> at all (mirrors the batch-emitter
+                    // shadingIsEffectivelyNone skip).
+                    bool effectivelyNone = isSolidVal && !hasFillColor
+                        && !hasPatternColor && !hasTheme;
+
+                    if (effectivelyNone)
+                    {
+                        // intentionally emit no key
+                    }
+                    else if (isSolidVal && hasFillColor && !hasPatternColor && !hasTheme)
+                    {
+                        node.Format["fill"] = ParseHelpers.FormatHexColor(cShdFill!);
+                    }
+                    else
+                    {
+                        // Pattern / theme / pattern-color cell: keep the detail
+                        // keys verbatim (unchanged from before — emits shading.fill
+                        // even for the "auto" sentinel so the dump round-trip sees
+                        // the same shape).
+                        if (!string.IsNullOrEmpty(cShdVal)) node.Format["shading.val"] = cShdVal;
+                        if (!string.IsNullOrEmpty(cShdFill)) node.Format["shading.fill"] = ParseHelpers.FormatHexColor(cShdFill);
+                        if (hasPatternColor) node.Format["shading.color"] = ParseHelpers.FormatHexColor(cShdColor!);
+                        ReadShadingTheme(shd, node);
+                    }
                 }
             }
             // Width
@@ -4723,17 +6716,25 @@ public partial class WordHandler
             // fifths-of-percent, so divide by 50 and append '%' so dump→batch
             // can recognize and re-emit pct cell widths.
             // BUG-R4-05: emit width with explicit unit suffix (dxa/%) — root
-            // CLAUDE.md mandates unit-qualified width readback. Bare integer
+            // the project conventions mandates unit-qualified width readback. Bare integer
             // ("3000") is the historic bug.
             // BUG-R4B(BUG1): decimal-tolerant cell-width read.
             if (SafeWidth(tcPr.TableCellWidth?.Width) is int cwRaw)
             {
                 var cwType = tcPr.TableCellWidth!.Type?.Value;
-                if (cwType == TableWidthUnitValues.Pct)
-                    node.Format["width"] = (cwRaw / 50) + "%";
+                // BUG-DUMP-R42-6: type=nil ("no preferred width") is a DISTINCT
+                // value from "0dxa" (1-twip explicit). Previously both nil and
+                // a zero @w:w collapsed to "0dxa", so a nil cell width round-
+                // tripped to <w:tcW w:w="1" w:type="dxa"/> — changing the width
+                // semantics. Route through FormatTableWidth so nil/auto surface
+                // as their bare type names; only a true dxa zero stays "0dxa".
+                if (cwType == TableWidthUnitValues.Nil)
+                    node.Format["width"] = "nil";
+                else if (cwType == TableWidthUnitValues.Pct)
+                    node.Format["width"] = FormatPctWidth(cwRaw);
                 else if (cwType == TableWidthUnitValues.Auto)
                     node.Format["width"] = "auto";
-                else if (cwType == TableWidthUnitValues.Nil || cwRaw == 0)
+                else if (cwRaw == 0)
                     node.Format["width"] = "0dxa";
                 else
                     node.Format["width"] = cwRaw.ToString(System.Globalization.CultureInfo.InvariantCulture) + "dxa";
@@ -4758,16 +6759,21 @@ public partial class WordHandler
             if (mar != null)
             {
                 // BUG-R4B(BUG1): decimal-tolerant cell-margin reads.
+                // BUG-DUMP-R37-2: logical start/end margins (<w:start>/<w:end>,
+                // the bidi-aware spelling) were silently dropped — only the
+                // physical <w:left>/<w:right> variants were read. Fall back to
+                // StartMargin/EndMargin when the physical slot is absent,
+                // mirroring the HtmlPreview CSS reader (LeftMargin ?? StartMargin).
                 if (SafeWidth(mar.TopMargin?.Width) is int mT) node.Format["padding.top"] = mT;
                 if (SafeWidth(mar.BottomMargin?.Width) is int mB) node.Format["padding.bottom"] = mB;
-                if (SafeWidth(mar.LeftMargin?.Width) is int mL) node.Format["padding.left"] = mL;
-                if (SafeWidth(mar.RightMargin?.Width) is int mR) node.Format["padding.right"] = mR;
+                if (SafeWidth(mar.LeftMargin?.Width ?? mar.StartMargin?.Width) is int mL) node.Format["padding.left"] = mL;
+                if (SafeWidth(mar.RightMargin?.Width ?? mar.EndMargin?.Width) is int mR) node.Format["padding.right"] = mR;
             }
             // Text direction
             if (tcPr.TextDirection?.Val?.Value != null)
                 node.Format["textDirection"] = tcPr.TextDirection.Val.InnerText;
-            // No wrap
-            if (tcPr.NoWrap != null)
+            // No wrap (CT_OnOff — honor an explicit w:val="0" = OFF)
+            if (IsToggleOn(tcPr.NoWrap))
                 node.Format["nowrap"] = true;
             // BUG-R3-03: cnfStyle (conditional formatting bitfield).
             var cnfRead = tcPr.GetFirstChild<ConditionalFormatStyle>();
@@ -4778,10 +6784,21 @@ public partial class WordHandler
             // so any tcPr child outside the curated set was silently dropped on
             // dump→batch. Surface the two common toggles explicitly (mirrors the
             // row-level cantSplit/tblHeader reads); Add/Set already support both.
-            if (tcPr.GetFirstChild<HideMark>() != null)
+            if (IsToggleOn(tcPr.GetFirstChild<HideMark>()))
                 node.Format["hideMark"] = true;
-            if (tcPr.GetFirstChild<TableCellFitText>() != null)
+            if (IsToggleOn(tcPr.GetFirstChild<TableCellFitText>()))
                 node.Format["tcFitText"] = true;
+            // BUG-DUMP-R32-3: <w:cellMerge> is a tracked-change marker (a cell
+            // split/merge made under Track Changes) carrying
+            // vMerge/vMergeOrig/id/author/date. It's neither a curated tcPr key
+            // nor reachable through any FillUnknownChildProps fallback, so it was
+            // dropped SILENTLY on dump→batch — a tracked-change loss (unlike
+            // pPrChange/rPrChange which warn). Surface its verbatim OuterXml so
+            // the Table emitter can re-apply it via a raw-set into the cell's
+            // tcPr. Schema: cellMerge has no typed val/attr the curated setters
+            // model, so the raw XML is the faithful round-trip carrier.
+            if (tcPr.GetFirstChild<CellMerge>() is { } cellMergeEl)
+                node.Format["cellMerge.xml"] = cellMergeEl.OuterXml;
         }
         // BUG-R4-05: when no per-cell tcW is set, synthesize width from the
         // parent table's tblGrid/gridCol so Get always exposes a unit-qualified
@@ -4794,9 +6811,20 @@ public partial class WordHandler
             var parentRow = cell.Parent as TableRow;
             if (parentTbl != null && parentRow != null)
             {
-                var cellIdx = parentRow.Elements<TableCell>().ToList().IndexOf(cell);
+                // BUG-DUMP-GRIDIDX: the cell's GRID-COLUMN index is NOT its
+                // ordinal position in the row — a preceding cell with
+                // gridSpan>1 occupies multiple grid columns, so the starting
+                // grid column is the SUM of preceding cells' spans. Using the
+                // raw ordinal mis-reads the column width for every cell after
+                // a horizontally-merged one (and made the derived row total
+                // exceed tblGrid, overflowing the page on rebuild).
+                var rowCells = GetRowCellsFlattened(parentRow);
+                var cellPos = rowCells.IndexOf(cell);
+                var cellIdx = 0;
+                for (int ci = 0; ci < cellPos; ci++)
+                    cellIdx += (int)(rowCells[ci].TableCellProperties?.GridSpan?.Val?.Value ?? 1);
                 var gridCols = parentTbl.GetFirstChild<TableGrid>()?.Elements<GridColumn>().ToList();
-                if (gridCols != null && cellIdx >= 0 && cellIdx < gridCols.Count)
+                if (gridCols != null && cellPos >= 0 && cellIdx < gridCols.Count)
                 {
                     // Account for gridSpan — sum spanned cols.
                     var span = (tcPr?.GridSpan?.Val?.Value ?? 1);
@@ -4852,7 +6880,7 @@ public partial class WordHandler
             // CONSISTENCY(underline-color): backfilled from style Get edc8f884.
             if (rPr.Underline?.Color?.Value != null)
                 node.Format["underline.color"] = ParseHelpers.FormatHexColor(rPr.Underline.Color.Value);
-            if (rPr.Strike != null) node.Format["strike"] = true;
+            if (rPr.Strike != null) node.Format["strike"] = IsToggleOn(rPr.Strike);
             if (rPr.Highlight?.Val != null) node.Format["highlight"] = rPr.Highlight.Val.InnerText;
         }
     }
@@ -4875,6 +6903,15 @@ public partial class WordHandler
         // present so a source that omits it round-trips without re-stamping.
         if (pgBorders.OffsetFrom?.InnerText is { } off)
             node.Format["pgBorders.offsetFrom"] = off;
+        // BUG-DUMP-R44-5: zOrder (front/back — border drawn IN FRONT of vs
+        // BEHIND text) and display (allPages/firstPage/notFirstPage — which
+        // pages the page border appears on) are meaning-changing attributes that
+        // were dropped on round-trip. Surface only when present so a source that
+        // omits them round-trips without re-stamping the OOXML defaults.
+        if (pgBorders.ZOrder?.InnerText is { } z)
+            node.Format["pgBorders.zOrder"] = z;
+        if (pgBorders.Display?.InnerText is { } disp)
+            node.Format["pgBorders.display"] = disp;
     }
 
     private static void ReadBorder(BorderType? border, string key, DocumentNode node)
@@ -4887,6 +6924,87 @@ public partial class WordHandler
         if (border.Size?.Value is uint sz) node.Format[$"{key}.sz"] = sz;
         if (border.Color?.Value is { } c) node.Format[$"{key}.color"] = ParseHelpers.FormatHexColor(c);
         if (border.Space?.Value is uint sp) node.Format[$"{key}.space"] = sp;
+        // BUG-DUMP-R36-1: w:shadow (drop-shadow) / w:frame (border on the OUTSIDE
+        // edge of text) are render-relevant and were previously dropped on
+        // round-trip. Emit as .shadow / .frame sub-keys only when present so a
+        // plain border round-trips without a spurious shadow="false".
+        if (border.Shadow?.Value is bool sh) node.Format[$"{key}.shadow"] = sh;
+        if (border.Frame?.Value is bool fr) node.Format[$"{key}.frame"] = fr;
+        // BUG-DUMP-R41-2: w:themeColor / w:themeShade / w:themeTint encode the
+        // border's link to the theme color slot (accent1, …) plus the
+        // shade/tint applied to it. The resolved w:color hex was kept, but the
+        // theme linkage was dropped on round-trip — Word would no longer
+        // recolor the border when the document theme changes. Emit each as a
+        // sub-key only when present so a plain (non-themed) border keeps the
+        // legacy shape. Mirrors the run/shading themeFill readback below.
+        if (border.ThemeColor?.HasValue == true) node.Format[$"{key}.themeColor"] = border.ThemeColor.InnerText ?? "";
+        if (border.ThemeShade?.Value is { } tsh) node.Format[$"{key}.themeShade"] = tsh;
+        if (border.ThemeTint?.Value is { } tt) node.Format[$"{key}.themeTint"] = tt;
+    }
+
+    // BUG-DUMP-R41-4: surface the theme-linkage attributes on a <w:shd> under
+    // the shading.* namespace so they round-trip alongside the resolved fill.
+    // <w:shd> carries TWO theme slots: w:themeFill/themeFillShade/themeFillTint
+    // (the linkage for the FILL color) and w:themeColor/themeShade/themeTint
+    // (the linkage for the pattern COLOR). The resolved w:fill / w:color hex was
+    // kept, but the theme linkage was dropped — Word would no longer recolor
+    // the shading when the document theme changes. Emit each sub-key only when
+    // present so a plain (non-themed) shading keeps the legacy 3-key shape.
+    // WordBatchEmitter's shading fold appends these as `key=val` tail segments;
+    // ParseShadingValue strips them and ApplyShadingTheme re-stamps them.
+    // CONSISTENCY(shd-canonical-fill): emit a solid <w:shd> background as the
+    // canonical `fill` key, matching the table-cell shading reader (~line 5938).
+    // A solid background is <w:shd w:val="clear"|"solid" w:fill="RRGGBB"/> —
+    // fully expressible as one color, so emit `fill` (#RRGGBB uppercase via
+    // FormatHexColor). A real pattern (w:val = pct*/stripe/cross), a separate
+    // pattern color, or theme-linkage attrs cannot collapse to one solid color
+    // and keep the shading.val/.fill/.color/.theme* detail keys (consumed by the
+    // dump→batch fold in WordBatchEmitter.Filters.cs). <w:shd w:val="clear"
+    // w:fill="auto"/> ("no shading") emits nothing.
+    private static void ReadShadingCanonical(Shading shd, DocumentNode node)
+    {
+        var shdVal = shd.Val?.InnerText;
+        var shdFill = shd.Fill?.Value;
+        var shdColor = shd.Color?.Value;
+        bool hasFillColor = !string.IsNullOrEmpty(shdFill)
+            && !string.Equals(shdFill, "auto", StringComparison.OrdinalIgnoreCase);
+        bool isSolidVal = string.IsNullOrEmpty(shdVal)
+            || string.Equals(shdVal, "clear", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(shdVal, "solid", StringComparison.OrdinalIgnoreCase);
+        bool hasPatternColor = !string.IsNullOrEmpty(shdColor);
+        bool hasTheme = shd.ThemeFill?.HasValue == true
+            || shd.ThemeFillShade?.Value != null || shd.ThemeFillTint?.Value != null
+            || shd.ThemeColor?.HasValue == true
+            || shd.ThemeShade?.Value != null || shd.ThemeTint?.Value != null;
+
+        bool effectivelyNone = isSolidVal && !hasFillColor && !hasPatternColor && !hasTheme;
+
+        if (effectivelyNone)
+        {
+            // intentionally emit no key (matches no <w:shd> at all)
+        }
+        else if (isSolidVal && hasFillColor && !hasPatternColor && !hasTheme)
+        {
+            node.Format["fill"] = ParseHelpers.FormatHexColor(shdFill!);
+        }
+        else
+        {
+            // Pattern / theme / pattern-color: keep the detail keys verbatim.
+            if (!string.IsNullOrEmpty(shdVal)) node.Format["shading.val"] = shdVal;
+            if (!string.IsNullOrEmpty(shdFill)) node.Format["shading.fill"] = ParseHelpers.FormatHexColor(shdFill);
+            if (hasPatternColor) node.Format["shading.color"] = ParseHelpers.FormatHexColor(shdColor!);
+            ReadShadingTheme(shd, node);
+        }
+    }
+
+    private static void ReadShadingTheme(Shading shd, DocumentNode node)
+    {
+        if (shd.ThemeFill?.HasValue == true) node.Format["shading.themeFill"] = shd.ThemeFill.InnerText ?? "";
+        if (shd.ThemeFillShade?.Value is { } tfs) node.Format["shading.themeFillShade"] = tfs;
+        if (shd.ThemeFillTint?.Value is { } tft) node.Format["shading.themeFillTint"] = tft;
+        if (shd.ThemeColor?.HasValue == true) node.Format["shading.themeColor"] = shd.ThemeColor.InnerText ?? "";
+        if (shd.ThemeShade?.Value is { } tsh) node.Format["shading.themeShade"] = tsh;
+        if (shd.ThemeTint?.Value is { } tt) node.Format["shading.themeTint"] = tt;
     }
 
     // OOXML localNames that curated style/paragraph/run readers already map

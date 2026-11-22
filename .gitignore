@@ -5,3 +5,5 @@ __pycache__/
 extension/uv.lock
 node_modules/
 test-artifacts/
+dist/bioroffice-*.brxt
+dist/SHA256SUMS

@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using DocumentFormat.OpenXml;
@@ -138,7 +138,26 @@ internal static partial class ChartHelper
         var parts = cellPart.Split(':');
         for (int i = 0; i < parts.Length; i++)
             parts[i] = AddAbsoluteMarkers(parts[i]);
-        return sheetPart + string.Join(":", parts);
+        return QuoteSheetPart(sheetPart) + string.Join(":", parts);
+    }
+
+    /// <summary>
+    /// Quotes the sheet-name portion of a chart formula prefix (the part ending
+    /// with '!') when the name requires it — a leading digit, a space, a hyphen,
+    /// or any other non-word character. Unquoted references to such sheets break
+    /// in WPS and are non-compliant with the OOXML reference syntax. Reuses the
+    /// workbook-wide <see cref="ModernFunctionQualifier.QuoteSheetNameForRef"/>
+    /// so chart refs match cell formulas, print areas, and defined names; plain
+    /// names (Sheet1, 测试) stay unquoted. Already-quoted prefixes pass through.
+    /// </summary>
+    private static string QuoteSheetPart(string sheetPartWithBang)
+    {
+        if (string.IsNullOrEmpty(sheetPartWithBang) || sheetPartWithBang[^1] != '!')
+            return sheetPartWithBang;
+        var name = sheetPartWithBang[..^1];
+        if (name.Length == 0) return sheetPartWithBang;
+        if (name.Length >= 2 && name[0] == '\'' && name[^1] == '\'') return sheetPartWithBang;
+        return ModernFunctionQualifier.QuoteSheetNameForRef(name) + "!";
     }
 
     /// <summary>
@@ -167,7 +186,7 @@ internal static partial class ChartHelper
         for (int i = 0; i < parts.Length; i++)
             parts[i] = AddAbsoluteMarkers(parts[i]);
 
-        return sheetPart + string.Join(":", parts);
+        return QuoteSheetPart(sheetPart) + string.Join(":", parts);
     }
 
     private static string AddAbsoluteMarkers(string cellRef)
@@ -206,10 +225,44 @@ internal static partial class ChartHelper
         var extSeries = ParseSeriesDataExtended(properties);
         if (extSeries != null && extSeries.Count > 0 && extSeries.Any(s => s.ValuesRef != null || s.CategoriesRef != null))
         {
-            // Dotted syntax with references — return literal values where available, empty arrays for references
-            return extSeries.Select(s => (s.Name, s.Values ?? Array.Empty<double>())).ToList();
+            // Dotted syntax with references. Literal values may still ride
+            // alongside via `data=` / `series{N}=` (the batch emitter dumps
+            // both the cached point values AND the source cell-range ref) —
+            // merge them positionally so the built numLit carries the real
+            // data and the numRef rewrite preserves it as numCache. Without
+            // the merge a ref-bearing series came back with an EMPTY value
+            // list → numRef with no numCache → real PowerPoint silently
+            // renders a blank chart.
+            var literalSeries = ParseLiteralSeriesData(properties);
+            var merged = new List<(string name, double[] values)>(extSeries.Count);
+            for (int i = 0; i < extSeries.Count; i++)
+            {
+                var s = extSeries[i];
+                var name = s.Name;
+                var vals = s.Values ?? Array.Empty<double>();
+                if (i < literalSeries.Count)
+                {
+                    if (vals.Length == 0) vals = literalSeries[i].values;
+                    if (!properties.ContainsKey($"series{i + 1}.name")
+                        && literalSeries[i].name.Length > 0)
+                        name = literalSeries[i].name;
+                }
+                merged.Add((name, vals));
+            }
+            for (int i = extSeries.Count; i < literalSeries.Count; i++)
+                merged.Add(literalSeries[i]);
+            return merged;
         }
 
+        return ParseLiteralSeriesData(properties);
+    }
+
+    /// <summary>
+    /// Parse literal series data from `data=Name1:v1,v2;...` or the legacy
+    /// `series{N}=Name:v1,v2` / dotted `series{N}.values=v1,v2` keys.
+    /// </summary>
+    private static List<(string name, double[] values)> ParseLiteralSeriesData(Dictionary<string, string> properties)
+    {
         var result = new List<(string name, double[] values)>();
 
         if (properties.TryGetValue("data", out var dataStr))
@@ -233,7 +286,10 @@ internal static partial class ChartHelper
 
             foreach (var seriesPart in seriesParts)
             {
-                var colonIdx = seriesPart.IndexOf(':');
+                // Split on the LAST colon: the value list is colon-free, so the
+                // rightmost colon separates a (possibly colon-containing) series
+                // name from its values, e.g. "Persons (Data year: 2021):1,2,3".
+                var colonIdx = seriesPart.LastIndexOf(':');
                 if (colonIdx < 0) continue;
                 var name = seriesPart[..colonIdx].Trim();
                 var valStr = seriesPart[(colonIdx + 1)..].Trim();
@@ -291,7 +347,10 @@ internal static partial class ChartHelper
                 result.Add(($"Series {i}", Array.Empty<double>()));
                 continue;
             }
-            var colonIdx = seriesStr.IndexOf(':');
+            // Split on the LAST colon: values are colon-free comma numbers, so
+            // the rightmost colon separates a (possibly colon-containing) series
+            // name from its values (e.g. "Persons (Data year: 2021):1,2,3").
+            var colonIdx = seriesStr.LastIndexOf(':');
             if (colonIdx < 0)
             {
                 var vals = ParseSeriesValues(seriesStr, $"series{i}");
@@ -324,6 +383,11 @@ internal static partial class ChartHelper
         {
             var hasName = properties.TryGetValue($"series{i}.name", out var nameStr);
             var hasValues = properties.TryGetValue($"series{i}.values", out var valuesStr);
+            // `series{N}.valuesRef=<range>` carries the source cell-range ref
+            // WITHOUT displacing literal values (unlike `.values=<range>`).
+            // The batch emitter dumps it from the Reader's per-series
+            // Format["valuesRef"] so dump→replay rebuilds numRef + numCache.
+            var hasValuesRef = properties.TryGetValue($"series{i}.valuesRef", out var valuesRefStr);
             var hasCats = properties.TryGetValue($"series{i}.categories", out var catsStr);
             var hasBubbleSize = properties.TryGetValue($"series{i}.bubbleSize", out var bsStr);
             var hasBubbleSizeRef = properties.ContainsKey($"series{i}.bubbleSizeRef");
@@ -341,7 +405,7 @@ internal static partial class ChartHelper
                 legacyRangeRef = legacyStr;
             }
 
-            if (!hasName && !hasValues && !hasCats && !hasBubbleSize && !hasBubbleSizeRef && legacyRangeRef == null) continue;
+            if (!hasName && !hasValues && !hasValuesRef && !hasCats && !hasBubbleSize && !hasBubbleSizeRef && legacyRangeRef == null) continue;
 
             var info = new SeriesInfo { Name = nameStr ?? $"Series {i}" };
 
@@ -355,6 +419,12 @@ internal static partial class ChartHelper
             else if (legacyRangeRef != null)
             {
                 info.ValuesRef = NormalizeRangeReference(legacyRangeRef);
+            }
+
+            if (info.ValuesRef == null && !string.IsNullOrEmpty(valuesRefStr)
+                && IsRangeReference(valuesRefStr))
+            {
+                info.ValuesRef = NormalizeRangeReference(valuesRefStr);
             }
 
             if (!string.IsNullOrEmpty(catsStr))
@@ -396,6 +466,12 @@ internal static partial class ChartHelper
     /// </summary>
     internal static string? ParseCategoriesRef(Dictionary<string, string> properties)
     {
+        // Explicit `categoriesRef=<range>` (the Reader/batch-emitter form:
+        // literal labels in `categories=` for the strCache, the source cell
+        // range here) wins over range-form `categories=`.
+        if (properties.TryGetValue("categoriesRef", out var catRefStr)
+            && IsRangeReference(catRefStr))
+            return NormalizeRangeReference(catRefStr);
         if (!properties.TryGetValue("categories", out var catStr)) return null;
         if (IsRangeReference(catStr)) return NormalizeRangeReference(catStr);
         return null;
@@ -415,6 +491,12 @@ internal static partial class ChartHelper
                 var dottedKey = $"series{i}.name";
                 if (!properties.ContainsKey(dottedKey))
                     properties[dottedKey] = nameVal;
+                // Remove the flat key so SetChartProperties' dispatch loop
+                // doesn't also iterate it — the legacy `series{N}=` branch
+                // does int.TryParse on the suffix ("2Name") and reports it
+                // as unsupported. TryGetValue above already marked the
+                // original input consumed for handler-as-truth tracking.
+                properties.Remove(flatKey);
             }
         }
     }
@@ -439,6 +521,53 @@ internal static partial class ChartHelper
         return catStr.Split(',').Select(c => c.Trim()).ToArray();
     }
 
+    // BUG-DUMP-R36-3: series indices (0-based) whose dump carried per-point
+    // <c:dPt> styling (and/or a verbatim series <c:spPr>) but NO series-level
+    // fill key (series{N}.color / .gradient / .spPr). For these the source had
+    // no series-level <c:spPr>; the chart builder must therefore NOT inject the
+    // Office accent1 default — doing so plants a spurious solidFill that a
+    // partial-dPt series would visibly show. Mirrors the spec "only emit a
+    // series spPr when one was actually captured". Fresh `add chart` (no dPt
+    // keys) is unaffected and keeps its default palette.
+    internal static HashSet<int> SeriesWithNoCapturedFill(Dictionary<string, string> properties)
+    {
+        var result = new HashSet<int>();
+        foreach (var kv in properties)
+        {
+            var k = kv.Key;
+            if (!k.StartsWith("series", StringComparison.OrdinalIgnoreCase)) continue;
+            int dot = k.IndexOf('.');
+            if (dot <= 6) continue;
+            var mid = k.Substring(6, dot - 6);
+            if (!int.TryParse(mid, out var idx1) || idx1 < 1) continue;
+            var sub = k.Substring(dot + 1);
+            // A series carrying verbatim per-point styling (dPt) or a verbatim
+            // series spPr is the replay signal. We only flag it for default
+            // suppression when it does NOT also carry a series-level fill key.
+            if (!sub.Equals("dPt", StringComparison.OrdinalIgnoreCase)
+                && !sub.Equals("spPr", StringComparison.OrdinalIgnoreCase)
+                && !sub.Equals("inheritFill", StringComparison.OrdinalIgnoreCase)) continue;
+            // `series{N}.inheritFill=true`: the dump saw a source series with
+            // no <c:spPr> at all — the fill is theme-inherited, so the replay
+            // must not pin a DefaultSeriesColors palette entry over it. The
+            // TryGetValue registers the key as consumed (handler-as-truth
+            // tracking doesn't fire on Dictionary-typed foreach iteration).
+            if (sub.Equals("inheritFill", StringComparison.OrdinalIgnoreCase))
+                properties.TryGetValue(k, out _);
+            int idx0 = idx1 - 1;
+            // A series{N}.spPr key IS a captured series fill — keep it (the
+            // verbatim spPr is applied post-build), so do not flag spPr-bearing
+            // series. Only dPt-only series (no series-level fill) get flagged.
+            if (sub.Equals("spPr", StringComparison.OrdinalIgnoreCase)) continue;
+            bool hasSeriesFill =
+                properties.ContainsKey($"series{idx1}.color")
+                || properties.ContainsKey($"series{idx1}.gradient")
+                || properties.ContainsKey($"series{idx1}.spPr");
+            if (!hasSeriesFill) result.Add(idx0);
+        }
+        return result;
+    }
+
     internal static string[]? ParseSeriesColors(Dictionary<string, string> properties)
     {
         // CONSISTENCY(chart-series-color): Add path accepts both the
@@ -459,6 +588,13 @@ internal static partial class ChartHelper
             if (!k.EndsWith(".color", StringComparison.OrdinalIgnoreCase)) continue;
             var mid = k.Substring(6, k.Length - 6 - ".color".Length);
             if (!int.TryParse(mid, out var idx) || idx < 1) continue;
+            // Mark this series{N}.color key consumed. A `foreach` over a
+            // Dictionary<>-typed parameter binds to the base struct enumerator,
+            // which bypasses TrackingPropertyDictionary's consumption tracking
+            // (only TryGetValue/ContainsKey/indexer route through the recording
+            // comparer). Without this ContainsKey, the Add path reports an
+            // applied series color as UNSUPPORTED and exits non-zero.
+            _ = properties.ContainsKey(k);
             if (!string.IsNullOrWhiteSpace(kv.Value))
                 dotted[idx] = kv.Value.Trim();
         }
@@ -496,6 +632,9 @@ internal static partial class ChartHelper
             if (!k.EndsWith(".color", StringComparison.OrdinalIgnoreCase)) continue;
             var mid = k.Substring(6, k.Length - 6 - ".color".Length);
             if (!int.TryParse(mid, out var idx) || idx < 1) continue;
+            // Mark consumed — see ParseSeriesColors: foreach over a
+            // Dictionary<>-typed param bypasses the tracking enumerator.
+            _ = properties.ContainsKey(k);
             if (!string.IsNullOrWhiteSpace(kv.Value))
                 dotted[idx] = kv.Value.Trim();
         }

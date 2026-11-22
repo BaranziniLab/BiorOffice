@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using DocumentFormat.OpenXml;
@@ -70,6 +70,16 @@ public partial class ExcelHandler
         var sheetName = segments[0];
         var hostWorksheet = FindWorksheet(sheetName)
             ?? throw SheetNotFoundException(sheetName);
+
+        // Validate the anchor BEFORE creating any parts. The anchor was only
+        // checked deep inside AddSlicerDrawingAnchor (step 8), after the
+        // SlicerCachePart, SlicersPart, workbook extLst slicerCache entry and
+        // DefinedName sentinel were all created — so a bad anchor left those
+        // orphaned plus a schema-invalid worksheet (<x:drawing> after extLst)
+        // despite exit 1.
+        if (properties.TryGetValue("anchor", out var slAnchorPre) && !string.IsNullOrWhiteSpace(slAnchorPre)
+            && !TryParseCellRangeAnchor(slAnchorPre, out _, out _, out _, out _))
+            throw new ArgumentException($"Invalid anchor: '{slAnchorPre}'. Expected e.g. 'B2' or 'B2:F7'.");
 
         // 1. Resolve pivot table reference ---------------------------------
         // R26-3: also accept `tableName=` as a user-friendly alias — when the
@@ -266,7 +276,17 @@ public partial class ExcelHandler
         slicersContainer.Save(slicersPart);
 
         // 8. Add drawing anchor --------------------------------------------
-        AddSlicerDrawingAnchor(hostWorksheet, slicerName, properties);
+        // CONSISTENCY(slicer-drawing-binds-cache-name): the drawing's
+        // <sle:slicer name="..."/> must carry the slicer CACHE name, not the
+        // slicer's display name. Excel resolves the on-sheet slicer graphic by
+        // cache name; a display name that differs from the cache name leaves
+        // the graphic dangling and Excel rejects the whole workbook on open
+        // (0x800A03EC "We found a problem"), even though the SDK validator
+        // passes. Excel-authored reference files always emit the cache name
+        // here (they happen to name the slicer == cache, hiding the
+        // distinction). Pass cacheName so the binding resolves regardless of
+        // the user-chosen display name.
+        AddSlicerDrawingAnchor(hostWorksheet, cacheName, properties);
 
         SaveWorksheet(hostWorksheet);
         workbookPart.Workbook!.Save();
@@ -524,10 +544,89 @@ public partial class ExcelHandler
         list.Append(new X14.SlicerRef { Id = slicersPartRelId });
     }
 
+    // ==================== Removal helpers ====================
+
+    /// <summary>
+    /// Reverse of RegisterSlicerListInWorksheet: drop the x14:slicerRef whose
+    /// Id matches the removed SlicersPart rel id, and prune the now-empty
+    /// slicerList extension (and the worksheet extLst) when nothing remains.
+    /// </summary>
+    private void RemoveSlicerListFromWorksheet(WorksheetPart worksheetPart, string slicersPartRelId)
+    {
+        var worksheet = GetSheet(worksheetPart);
+        var extList = worksheet.GetFirstChild<WorksheetExtensionList>();
+        if (extList == null) return;
+        var ext = extList.Elements<WorksheetExtension>()
+            .FirstOrDefault(e => e.Uri?.Value == SlicerListExtUri);
+        if (ext == null) return;
+        var list = ext.GetFirstChild<X14.SlicerList>();
+        if (list != null)
+        {
+            foreach (var sref in list.Elements<X14.SlicerRef>()
+                .Where(r => r.Id?.Value == slicersPartRelId).ToList())
+                sref.Remove();
+            if (!list.Elements<X14.SlicerRef>().Any())
+                ext.Remove();
+        }
+        else ext.Remove();
+        if (!extList.HasChildren) extList.Remove();
+    }
+
+    /// <summary>
+    /// Reverse of RegisterSlicerCacheInWorkbook: drop the x14:slicerCache whose
+    /// Id matches the removed SlicerCachePart rel id, and prune the now-empty
+    /// slicerCaches extension (and the workbook extLst) when nothing remains.
+    /// </summary>
+    private void RemoveSlicerCacheFromWorkbook(WorkbookPart workbookPart, string slicerCachePartRelId)
+    {
+        var workbook = workbookPart.Workbook!;
+        var extList = workbook.GetFirstChild<WorkbookExtensionList>();
+        if (extList == null) return;
+        var ext = extList.Elements<WorkbookExtension>()
+            .FirstOrDefault(e => e.Uri?.Value == SlicerCachesExtUri);
+        if (ext == null) return;
+        var caches = ext.GetFirstChild<X14.SlicerCaches>();
+        if (caches != null)
+        {
+            foreach (var c in caches.Elements<X14.SlicerCache>()
+                .Where(c => c.Id?.Value == slicerCachePartRelId).ToList())
+                c.Remove();
+            if (!caches.Elements<X14.SlicerCache>().Any())
+                ext.Remove();
+        }
+        else ext.Remove();
+        if (!extList.HasChildren) extList.Remove();
+    }
+
+    /// <summary>
+    /// Reverse of AddSlicerDrawingAnchor: locate and remove the drawing anchor
+    /// whose sle:slicer binds to <paramref name="slicerCacheName"/>. Falls back
+    /// to a raw-XML name match because the sle:slicer often reloads inside an
+    /// AlternateContent block the strongly-typed descendant walk can miss.
+    /// </summary>
+    private void RemoveSlicerDrawingAnchor(WorksheetPart worksheetPart, string slicerCacheName)
+    {
+        var drawingsPart = worksheetPart.DrawingsPart;
+        var wsDrawing = drawingsPart?.WorksheetDrawing;
+        if (wsDrawing == null) return;
+        var anchor = wsDrawing.Elements<XDR.TwoCellAnchor>().FirstOrDefault(a =>
+            a.Descendants<Sle.Slicer>().Any(s => s.Name?.Value == slicerCacheName)
+            || (a.InnerXml.Contains(SlicerDrawingNsUri)
+                && a.InnerXml.Contains($"name=\"{slicerCacheName}\"")));
+        if (anchor == null) return;
+        anchor.Remove();
+        wsDrawing.Save();
+    }
+
     // ==================== Drawing anchor ====================
 
+    // NOTE: slicerCacheName (not the slicer display name) is used for the
+    // graphicFrame cNvPr name and the <sle:slicer name>. Excel binds the
+    // on-sheet slicer graphic to the slicer CACHE by name; using the display
+    // name breaks the binding and corrupts the workbook on open. See the
+    // CONSISTENCY(slicer-drawing-binds-cache-name) note at the call site.
     private void AddSlicerDrawingAnchor(
-        WorksheetPart worksheetPart, string slicerName, Dictionary<string, string> properties)
+        WorksheetPart worksheetPart, string slicerCacheName, Dictionary<string, string> properties)
     {
         var worksheet = GetSheet(worksheetPart);
         var drawingsPart = worksheetPart.DrawingsPart ?? worksheetPart.AddNewPart<DrawingsPart>();
@@ -560,8 +659,8 @@ public partial class ExcelHandler
         // let anchor= win.
         if (properties.TryGetValue("anchor", out var slAnchorStr) && !string.IsNullOrWhiteSpace(slAnchorStr))
         {
-            if (properties.ContainsKey("width") || properties.ContainsKey("height")
-                || properties.ContainsKey("x") || properties.ContainsKey("y"))
+            if (properties.ContainsKey("width") | properties.ContainsKey("height")
+                | properties.ContainsKey("x") | properties.ContainsKey("y"))
                 Console.Error.WriteLine(
                     "Warning: 'x'/'y'/'width'/'height' are ignored when 'anchor' is provided (anchor defines the full rectangle).");
             if (!TryParseCellRangeAnchor(slAnchorStr, out var sxFrom, out var syFrom, out var sxTo, out var syTo))
@@ -638,7 +737,7 @@ public partial class ExcelHandler
         var fallbackId = nextId + 1;
 
         graphicFrame.NonVisualGraphicFrameProperties = new XDR.NonVisualGraphicFrameProperties(
-            new XDR.NonVisualDrawingProperties { Id = nextId, Name = slicerName },
+            new XDR.NonVisualDrawingProperties { Id = nextId, Name = slicerCacheName },
             new XDR.NonVisualGraphicFrameDrawingProperties());
         graphicFrame.Transform = new XDR.Transform(
             new A.Offset { X = 0L, Y = 0L },
@@ -646,7 +745,7 @@ public partial class ExcelHandler
 
         var graphic = new A.Graphic();
         var graphicData = new A.GraphicData { Uri = SlicerDrawingNsUri };
-        var sleSlicer = new Sle.Slicer { Name = slicerName };
+        var sleSlicer = new Sle.Slicer { Name = slicerCacheName };
         sleSlicer.AddNamespaceDeclaration("sle", SlicerDrawingNsUri);
         graphicData.Append(sleSlicer);
         graphic.Append(graphicData);
@@ -655,7 +754,7 @@ public partial class ExcelHandler
         choice.Append(graphicFrame);
 
         var fallback = new AlternateContentFallback();
-        fallback.Append(BuildSlicerFallbackShape(fallbackId, slicerName));
+        fallback.Append(BuildSlicerFallbackShape(fallbackId, slicerCacheName));
 
         altContent.Append(choice);
         altContent.Append(fallback);

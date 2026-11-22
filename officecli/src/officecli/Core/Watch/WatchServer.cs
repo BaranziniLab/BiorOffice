@@ -1,8 +1,8 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 //
 // CONSISTENCY(watch-isolation): this file does not reference OfficeCli.Handlers, does not open files,
-// does not write to disk. See CLAUDE.md "Watch Server Rules". To relax this red line,
+// does not write to disk. See the project conventions "Watch Server Rules". To relax this red line,
 // grep "CONSISTENCY(watch-isolation)" and review every file in the watch subsystem project-wide.
 
 using System.Net;
@@ -20,9 +20,14 @@ namespace OfficeCli.Core;
 /// </summary>
 internal class WatchServer : IDisposable
 {
-    private readonly string _filePath;
-    private readonly string _pipeName;
-    private readonly int _port;
+    // _filePath/_pipeName are mutable because POST /api/switch retargets the
+    // server to a different document in place (port and SSE connections
+    // survive). All writes happen under _switchLock; reads are lock-free
+    // (reference assignment is atomic; a stale read is as benign as a request
+    // racing the switch).
+    private string _filePath;
+    private string _pipeName;
+    private int _port; // mutable: --port 0 binds an ephemeral port, resolved after Start()
     private readonly TcpListener _tcpListener;
     private readonly List<NetworkStream> _sseClients = new();
     private readonly object _sseLock = new();
@@ -45,6 +50,10 @@ internal class WatchServer : IDisposable
     private readonly object _shutdownLock = new();
     private Task? _shutdownTask;
 
+    // Serializes POST /api/switch so two concurrent switches can't interleave
+    // their pipe/marker/state swaps.
+    private readonly SemaphoreSlim _switchLock = new(1, 1);
+
     // Current selection — paths of elements selected in any connected browser.
     // Single shared list (last-write-wins): all browsers viewing the same file see
     // the same selection. CLI reads this via the named pipe "get-selection" command.
@@ -52,7 +61,7 @@ internal class WatchServer : IDisposable
     // CONSISTENCY(path-stability): selection and mark share the same naive positional addressing
     // contract — no fingerprinting, no drift detection. To upgrade to stable IDs,
     // grep "CONSISTENCY(path-stability)" and update every deferred site project-wide in one pass.
-    // See CLAUDE.md "Design Principles".
+    // See the project conventions "Design Principles".
     private List<string> _currentSelection = new();
     private readonly object _selectionLock = new();
 
@@ -63,7 +72,7 @@ internal class WatchServer : IDisposable
     // CONSISTENCY(path-stability): element-deletion / position-drift handling deliberately matches
     // selection — naive positional addressing, no fingerprint, no drift detection. `stale` is only
     // set when the client reports a path-resolution failure or a `find` miss.
-    // See CLAUDE.md "Design Principles" + "Watch Server Rules".
+    // See the project conventions "Design Principles" + "Watch Server Rules".
     // To migrate to stable-ID paths, grep "CONSISTENCY(path-stability)" and update every deferred
     // site (selection / mark / any future path consumer) project-wide — never patch mark alone.
     private readonly List<WatchMark> _currentMarks = new();
@@ -87,7 +96,7 @@ internal class WatchServer : IDisposable
     {
         var core = LoadWatchResource("Resources.watch-sse-core.js");
         var overlay = LoadWatchResource("Resources.watch-overlay.js");
-        return $"<script>\n{core}\n</script>\n<script>\n{overlay}\n</script>";
+        return $"<script{PreviewCsp.NonceAttr}>\n{core}\n</script>\n<script{PreviewCsp.NonceAttr}>\n{overlay}\n</script>";
     });
 
     // Test access: allows tests to verify SSE script content without reflection on a const field.
@@ -127,12 +136,14 @@ internal class WatchServer : IDisposable
         _idleTimeout = idleTimeout ?? ResolveIdleTimeout();
         _tcpListener = new TcpListener(IPAddress.Loopback, _port);
         if (!string.IsNullOrEmpty(initialHtml))
-            _currentHtml = initialHtml;
+            _currentHtml = PreviewCsp.Rebind(initialHtml, PreviewCsp.ExtractNonce(initialHtml), PreviewCsp.Nonce);
     }
 
     public static string GetWatchPipeName(string filePath)
     {
-        var fullPath = Path.GetFullPath(filePath);
+        // CONSISTENCY(path-identity): symlink-resolved so `watch test.pptx` and
+        // `set /tmp/dir/test.pptx …` name the same pipe (see PathIdentity).
+        var fullPath = PathIdentity.Canonical(filePath);
         if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
             fullPath = fullPath.ToUpperInvariant();
         var hash = Convert.ToHexString(
@@ -156,25 +167,42 @@ internal class WatchServer : IDisposable
     /// Check if another watch process is already running for this file.
     /// Returns the port number if running, or null if not.
     ///
-    /// Implementation: reads the on-disk marker file ({pid}\n{port}\n) and
-    /// validates the pid is still alive. Replaces the pre-1.0.51 pipe ping
-    /// probe, which cost ~100ms and falsely reported "not watching" when
-    /// the pipe server was momentarily busy with another connection.
+    /// Implementation: reads the on-disk marker file
+    /// ({pid}\n{port}\n{startTicksUtc}\n) and validates the pid is still
+    /// alive AND is the same process incarnation that wrote the marker
+    /// (start-time comparison — a bare pid check accepts an unrelated
+    /// process that got the crashed writer's pid recycled to it, which
+    /// made this report a dead watch as live forever). Legacy two-line
+    /// markers ({pid}\n{port}\n) fall back to the bare pid check.
+    /// Replaces the pre-1.0.51 pipe ping probe, which cost ~100ms and
+    /// falsely reported "not watching" when the pipe server was
+    /// momentarily busy with another connection.
     /// </summary>
     public static int? GetExistingWatchPort(string filePath)
     {
         var markerPath = GetWatchMarkerPath(filePath);
         try
         {
-            if (!File.Exists(markerPath)) return null;
+            var info = new FileInfo(markerPath);
+            if (!info.Exists) return null;
+            // The marker path is predictable ($TMPDIR/officecli-watch-<hash>.port),
+            // so on a shared temp dir a local attacker can plant a symlink there.
+            // Only a regular file we could have written is a trustworthy marker:
+            // never read through (or delete) a symlink / reparse point (CWE-59).
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0) return null;
             var lines = File.ReadAllLines(markerPath);
             if (lines.Length < 2) return null;
             if (!int.TryParse(lines[0], out var pid)) return null;
             if (!int.TryParse(lines[1], out var port)) return null;
-            if (!IsProcessAlive(pid))
+            long? startTicksUtc = null;
+            if (lines.Length >= 3 && long.TryParse(lines[2], out var ticks))
+                startTicksUtc = ticks;
+            if (!IsProcessAlive(pid, startTicksUtc))
             {
-                // Stale marker — writer crashed or was killed without cleanup.
-                // Best-effort remove so the caller can start a fresh watch.
+                // Stale marker — writer crashed or was killed without cleanup
+                // (possibly with its pid since recycled to an unrelated
+                // process). Best-effort remove so the caller can start a
+                // fresh watch.
                 try { File.Delete(markerPath); } catch { }
                 return null;
             }
@@ -191,24 +219,79 @@ internal class WatchServer : IDisposable
         return GetExistingWatchPort(filePath).HasValue;
     }
 
-    private static bool IsProcessAlive(int pid)
+    private static bool IsProcessAlive(int pid, long? expectedStartTicksUtc)
     {
         try
         {
             using var p = System.Diagnostics.Process.GetProcessById(pid);
-            return !p.HasExited;
+            if (p.HasExited) return false;
+            if (expectedStartTicksUtc.HasValue)
+            {
+                try
+                {
+                    if (!StartTicksMatch(p.StartTime.ToUniversalTime().Ticks, expectedStartTicksUtc.Value))
+                        return false; // pid recycled by an unrelated process
+                }
+                catch
+                {
+                    // StartTime unreadable — typically the pid was recycled to
+                    // another user's process. Markers are 0600 files written by
+                    // the same user, so an unverifiable identity means a
+                    // recycled pid, not our watch: treat as dead.
+                    return false;
+                }
+            }
+            return true;
         }
         catch (ArgumentException) { return false; }
         catch (InvalidOperationException) { return false; }
     }
+
+    // Process start-time identity check, tolerant of platform jitter. On Linux
+    // Process.StartTime is derived from /proc/<pid>/stat jiffies + boot time,
+    // and the same live process yields a slightly different tick count when
+    // read by another process (~hundreds of microseconds) than the value it
+    // recorded for itself — so an EXACT tick comparison wrongly reports a live
+    // watch as dead, deleting its marker and breaking watch on Linux (regression
+    // from the pid-only check). Windows/macOS read a precise kernel creation
+    // timestamp that is stable across readers. A 2-second tolerance absorbs the
+    // Linux jitter while still rejecting a recycled pid, whose unrelated process
+    // started seconds-to-hours after the crashed writer.
+    internal static readonly long StartTicksTolerance = TimeSpan.FromSeconds(2).Ticks;
+
+    internal static bool StartTicksMatch(long actualTicks, long expectedTicks)
+        => Math.Abs(actualTicks - expectedTicks) <= StartTicksTolerance;
 
     private void WriteMarker()
     {
         var markerPath = GetWatchMarkerPath(_filePath);
         try
         {
-            File.WriteAllText(markerPath,
-                $"{System.Diagnostics.Process.GetCurrentProcess().Id}\n{_port}\n");
+            // Refuse to follow a pre-planted symlink at the predictable marker
+            // path: a local attacker who creates the marker as a symlink to a
+            // victim-writable file would otherwise have us truncate that file
+            // (CWE-59 symlink-follow). FileMode.CreateNew maps to O_CREAT|O_EXCL,
+            // which by POSIX fails — without following — when the path already
+            // exists, including when it is a symlink. A stale regular marker from
+            // a dead writer was cleared by GetExistingWatchPort just above; if a
+            // squatter still holds the name we simply skip the marker (IsWatching
+            // then reports false — fail-safe, no clobber).
+            // Third line: this process's start time (UTC ticks), so the
+            // liveness check can tell "our writer" from "an unrelated process
+            // that got the pid recycled to it after our writer crashed".
+            using var self = System.Diagnostics.Process.GetCurrentProcess();
+            var bytes = Encoding.UTF8.GetBytes(
+                $"{self.Id}\n{_port}\n{self.StartTime.ToUniversalTime().Ticks}\n");
+            var opts = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+            };
+            if (!OperatingSystem.IsWindows())
+                opts.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; // 0600
+            using var fs = new FileStream(markerPath, opts);
+            fs.Write(bytes);
         }
         catch { /* best-effort; IsWatching just reports false if marker absent */ }
     }
@@ -237,6 +320,12 @@ internal class WatchServer : IDisposable
         var token = linkedCts.Token;
 
         _tcpListener.Start();
+        // --port 0 asks the OS for an ephemeral port; resolve the real one
+        // before it reaches the marker file and the printed URL, otherwise
+        // both would say 0 and per-file discovery (mark/goto/unwatch,
+        // IsWatching) breaks.
+        if (_port == 0)
+            _port = ((IPEndPoint)_tcpListener.LocalEndpoint!).Port;
         WriteMarker();
         Console.WriteLine($"Watch: http://localhost:{_port}");
         Console.WriteLine($"Watching: {_filePath}");
@@ -452,8 +541,12 @@ internal class WatchServer : IDisposable
     {
         while (!token.IsCancellationRequested)
         {
+            // Re-read per iteration: /api/switch changes _pipeName and then
+            // kicks the pending WaitForConnectionAsync with a dummy connect,
+            // so the next iteration listens on the new document's pipe.
+            var pipeName = _pipeName;
             var server = new System.IO.Pipes.NamedPipeServerStream(
-                _pipeName, System.IO.Pipes.PipeDirection.InOut,
+                pipeName, System.IO.Pipes.PipeDirection.InOut,
                 System.IO.Pipes.NamedPipeServerStream.MaxAllowedServerInstances,
                 System.IO.Pipes.PipeTransmissionMode.Byte,
                 System.IO.Pipes.PipeOptions.Asynchronous);
@@ -576,6 +669,13 @@ internal class WatchServer : IDisposable
         {
             var msg = JsonSerializer.Deserialize(json, WatchMessageJsonContext.Default.WatchMessage);
             if (msg == null) return;
+
+            // The HTML was rendered by another process under ITS script nonce.
+            // The browser tab enforces this server's nonce, so re-stamp before
+            // the HTML is cached, diffed or pushed to clients.
+            var senderNonce = msg.Nonce ?? PreviewCsp.ExtractNonce(msg.FullHtml);
+            if (msg.FullHtml != null) msg.FullHtml = PreviewCsp.Rebind(msg.FullHtml, senderNonce, PreviewCsp.Nonce);
+            if (msg.Html != null) msg.Html = PreviewCsp.Rebind(msg.Html, senderNonce, PreviewCsp.Nonce);
 
             // Scroll-only event: broadcast a CSS selector to all SSE clients
             // without touching the cached HTML, version, or marks. Used by the
@@ -845,7 +945,7 @@ internal class WatchServer : IDisposable
     // the mark is flipped to Stale=true with MatchedText=[]. Same
     // limitations as selection. grep "CONSISTENCY(path-stability)" for
     // all deferred sites that should move together if we ever switch
-    // to stable IDs. See CLAUDE.md "Watch Server Rules".
+    // to stable IDs. See the project conventions "Watch Server Rules".
     //
     // watch-isolation: this code runs pure-regex string-scraping on
     // the html snapshot already cached in _currentHtml. It does not
@@ -1403,12 +1503,107 @@ internal class WatchServer : IDisposable
 
         if (patches.Count == 0) return null; // no changes
 
+        // A block's <wb>…<we> markers can straddle a structural container, so its
+        // captured content is structurally unbalanced — it opens a container it
+        // never closes, or closes one it never opened. Known cases:
+        //   • a paragraph with an inline <w:br type="page"/> — its span includes
+        //     </page-body></page></page-wrapper><div class="page-wrapper">…<page-body>
+        //     (page count is unchanged, so the section-count guard misses it);
+        //   • a list — the <ol>/<ul> opens in the list block but the matching
+        //     </ol>/</ul> closes inside the NEXT block's span;
+        //   • multi-column / drop-cap wrappers split across blocks the same way.
+        // Re-applying such a payload via innerHTML corrupts the live DOM (the
+        // sibling-walk in wordPatchUpdate can't cross the container boundary):
+        // an injected page-wrapper nests a page inside a page; an orphaned
+        // </ol> wipes the list. Detect the straddle on the patch payload and
+        // fall back to a full refresh, which rebuilds the structure correctly.
+        foreach (var p in patches)
+            if (WordPatchPayloadStraddlesStructure(p.Html))
+                return null;
+
         // If more than 60% of blocks changed (and enough blocks to matter), fallback to full refresh
         var totalBlocks = Math.Max(oldBlocks.Count, newBlocks.Count);
         if (totalBlocks >= 5 && patches.Count > totalBlocks * 0.6)
             return null;
 
         return patches;
+    }
+
+    // Matches any HTML start/end tag: group1 = "/" for an end tag, group2 = tag
+    // name, group3 = "/" for an explicit self-close (<x/>). Comments (<!-- -->)
+    // and the XML/doctype declarations don't match — group2 requires a leading
+    // ASCII letter. Attribute values never contain a raw '>' (the renderer
+    // HTML-encodes them), so a greedy `[^>]*?` to the tag's own '>' is safe.
+    private static readonly System.Text.RegularExpressions.Regex _htmlTagRx =
+        new(@"<(/?)([a-zA-Z][a-zA-Z0-9:-]*)\b[^>]*?(/?)>",
+            System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    // Tags excluded from the balance count. Two groups, same reason — neither
+    // can make a block straddle a structural boundary:
+    //   • void elements — never carry children (<br>, <img>, <col> …);
+    //   • inline elements — the renderer always opens AND closes them within a
+    //     single run/paragraph render, so they are self-contained inside one
+    //     block by construction. Skipping them also hardens the balance count
+    //     against malformed inline markup buried in an attribute value (a raw
+    //     '>' the real renderer would have encoded as &gt;).
+    // Everything NOT in this set is treated as a potential block-level container
+    // and counted — so a future block container the renderer starts emitting is
+    // covered without editing this list. grep CONSISTENCY(word-patch-straddle).
+    private static readonly HashSet<string> _inlineOrVoidHtmlTags = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // void
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+        // inline / phrasing
+        "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "dfn", "em",
+        "font", "i", "kbd", "label", "mark", "q", "rp", "rt", "ruby", "s",
+        "samp", "small", "span", "strong", "sub", "sup", "time", "u", "var",
+    };
+
+    /// <summary>
+    /// True when a Word block-diff patch payload is unsafe to splice into the
+    /// live DOM incrementally — i.e. the source block's &lt;wb&gt;/&lt;we&gt;
+    /// markers straddle a structural element.
+    ///
+    /// Root invariant (not a list of known cases): the client splice
+    /// (wordPatchUpdate) walks DOM *siblings* between the &lt;wb&gt; and
+    /// &lt;we&gt; markers. That only works when both markers sit at the same DOM
+    /// depth, which holds **iff** the captured payload is a well-balanced HTML
+    /// fragment with no leading orphan-close. So we test exactly that, over
+    /// EVERY element tag — no enumeration of containers (page-wrapper, ol/ul,
+    /// multi-column / drop-cap div, table, …). Any present-or-future renderer
+    /// shape that straddles a container is rejected, and the caller falls back
+    /// to a full refresh. CONSISTENCY(word-patch-straddle).
+    /// </summary>
+    internal static bool WordPatchPayloadStraddlesStructure(string? html)
+    {
+        if (string.IsNullOrEmpty(html)) return false;
+
+        var depth = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Text.RegularExpressions.Match m in _htmlTagRx.Matches(html))
+        {
+            var tag = m.Groups[2].Value;
+            if (m.Groups[3].Value == "/") continue;            // explicit self-close <x/>
+            if (_inlineOrVoidHtmlTags.Contains(tag)) continue; // inline / void — never straddles
+
+            if (m.Groups[1].Value == "/")
+            {
+                // A close whose matching open was never seen in this payload —
+                // it lives in a sibling block (e.g. </ol> after a list block,
+                // </page-wrapper> from a mid-paragraph page break). The markers
+                // are at different DOM depths → unsafe.
+                var d = depth.GetValueOrDefault(tag) - 1;
+                if (d < 0) return true;
+                depth[tag] = d;
+            }
+            else
+            {
+                depth[tag] = depth.GetValueOrDefault(tag) + 1;
+            }
+        }
+        // Any element left open at the end straddles into the next block.
+        foreach (var d in depth.Values) if (d != 0) return true;
+        return false;
     }
 
     private void SendSseWordPatch(List<WordPatch> patches, int version, int baseVersion, string? scrollTo)
@@ -1740,7 +1935,7 @@ internal class WatchServer : IDisposable
                 return;
             }
 
-            if (requestLine.StartsWith("POST /api/edit", StringComparison.Ordinal))
+            if (requestLine.StartsWith("POST /api/send", StringComparison.Ordinal))
             {
                 if (!IsOriginAllowed(headers))
                 {
@@ -1748,7 +1943,71 @@ internal class WatchServer : IDisposable
                     client.Close();
                     return;
                 }
-                await HandlePostEditAsync(stream, headers, bodyPrefix, token);
+                await HandlePostSendAsync(stream, headers, bodyPrefix, WantsJson(requestLine), token);
+                client.Close();
+                return;
+            }
+
+            if (requestLine.StartsWith("POST /api/batch", StringComparison.Ordinal))
+            {
+                if (!IsOriginAllowed(headers))
+                {
+                    await WriteForbiddenAsync(stream, ForbiddenOriginMessage(headers), token);
+                    client.Close();
+                    return;
+                }
+                await HandlePostBatchAsync(stream, headers, bodyPrefix, WantsJson(requestLine), token);
+                client.Close();
+                return;
+            }
+
+            // GET /api/status — current document identity + version, so an SSE
+            // client that reconnects (or an embedder like the editor) can
+            // self-correct after missing a doc-switched event. Read-only; the
+            // host gate above is the only guard, same as GET / and /events.
+            if (requestLine.StartsWith("GET /api/status", StringComparison.Ordinal))
+            {
+                await HandleGetStatusAsync(stream, token);
+                client.Close();
+                return;
+            }
+
+            // POST /api/switch — retarget this server to another document in
+            // place (port and SSE connections survive; clients get a
+            // doc-switched event). See HandlePostSwitchAsync for semantics.
+            if (requestLine.StartsWith("POST /api/switch", StringComparison.Ordinal))
+            {
+                if (!IsOriginAllowed(headers))
+                {
+                    await WriteForbiddenAsync(stream, ForbiddenOriginMessage(headers), token);
+                    client.Close();
+                    return;
+                }
+                await HandlePostSwitchAsync(stream, headers, bodyPrefix, token);
+                client.Close();
+                return;
+            }
+
+            // Wrong verb on the endpoints above → 405, mirroring the
+            // /api/selection guard (BUG-TESTER-R503): an API client using the
+            // wrong method must not silently receive the HTML preview page.
+            if (requestLine.Contains(" /api/status"))
+            {
+                var msg405 = Encoding.UTF8.GetBytes("Method Not Allowed: /api/status only accepts GET");
+                var hdr405 = Encoding.UTF8.GetBytes(
+                    $"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {msg405.Length}\r\nConnection: close\r\n\r\n");
+                await stream.WriteAsync(hdr405, token);
+                await stream.WriteAsync(msg405, token);
+                client.Close();
+                return;
+            }
+            if (requestLine.Contains(" /api/switch"))
+            {
+                var msg405 = Encoding.UTF8.GetBytes("Method Not Allowed: /api/switch only accepts POST");
+                var hdr405 = Encoding.UTF8.GetBytes(
+                    $"HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {msg405.Length}\r\nConnection: close\r\n\r\n");
+                await stream.WriteAsync(hdr405, token);
+                await stream.WriteAsync(msg405, token);
                 client.Close();
                 return;
             }
@@ -1785,7 +2044,10 @@ internal class WatchServer : IDisposable
 
             // Default: serve current HTML (GET / and everything else)
             var html = string.IsNullOrEmpty(_currentHtml)
-                ? InjectSseScript(WaitingHtml)
+                // The waiting page gets the policy too: the tab never reloads when
+                // the first real render arrives (the body is swapped in place), so
+                // whatever policy this first response carries is the tab's policy.
+                ? InjectSseScript(WaitingHtml.Replace("<meta charset=\"utf-8\">", "<meta charset=\"utf-8\">" + PreviewCsp.MetaTag))
                 : InjectSseScript(_currentHtml);
             var bodyBytes = Encoding.UTF8.GetBytes(html);
             var header = Encoding.UTF8.GetBytes(
@@ -1840,18 +2102,44 @@ internal class WatchServer : IDisposable
         return _allowedHosts.Contains(ExtractHostname(host));
     }
 
+    private static readonly HashSet<string> _builtinLoopbackHosts =
+        new(StringComparer.OrdinalIgnoreCase) { "localhost", "127.0.0.1", "[::1]", "::1" };
+
     /// <summary>
-    /// True if a state-changing request's Origin is absent or names a loopback host.
-    /// Absent Origin (server-side proxy hop, or a same-origin navigation that omits
-    /// it) is allowed; a present cross-origin Origin is rejected (CSRF defense).
+    /// True if a state-changing request may proceed given its Origin.
+    /// Absent Origin (a non-browser client, or a same-origin navigation that
+    /// omits it) is allowed. A present Origin must be the SAME ORIGIN the
+    /// request was addressed to — same host and same port as the Host header.
+    /// Comparing the hostname alone treated every local web server as this
+    /// one: a page served from http://localhost:9999 is a different origin
+    /// from the preview on http://localhost:26315, yet it could POST to
+    /// /api/batch. The one exception is a host the user configured through
+    /// OFFICECLI_WATCH_ALLOWED_HOSTS (a reverse proxy, where the browser's
+    /// Origin is the proxy and Host may be rewritten); built-in loopback
+    /// names never take that exception. Scheme is not compared, so a
+    /// TLS-terminating proxy keeps working.
     /// </summary>
     internal static bool IsOriginAllowed(Dictionary<string, string> headers)
     {
         if (!headers.TryGetValue("Origin", out var origin) || string.IsNullOrWhiteSpace(origin))
             return true;
-        if (Uri.TryCreate(origin.Trim(), UriKind.Absolute, out var u))
-            return _allowedHosts.Contains(u.Host) || _allowedHosts.Contains($"[{u.Host}]");
-        return false;
+        if (!Uri.TryCreate(origin.Trim(), UriKind.Absolute, out var u) || string.IsNullOrEmpty(u.Host))
+            return false;
+
+        var originHost = u.HostNameType == UriHostNameType.IPv6 && !u.Host.StartsWith('[') ? $"[{u.Host}]" : u.Host;
+        if (!_allowedHosts.Contains(originHost)) return false;
+
+        if (headers.TryGetValue("Host", out var hostHeader) && !string.IsNullOrWhiteSpace(hostHeader))
+        {
+            var reqHost = ExtractHostname(hostHeader);
+            var rest = hostHeader.Trim()[reqHost.Length..];
+            var reqPort = rest.StartsWith(':') && int.TryParse(rest[1..], out var hp) ? hp : 80;
+            if (string.Equals(originHost, reqHost, StringComparison.OrdinalIgnoreCase) && u.Port == reqPort)
+                return true;
+        }
+
+        // Not the same origin: only an explicitly configured proxy host passes.
+        return !_builtinLoopbackHosts.Contains(originHost);
     }
 
     private static string ForbiddenHostMessage(Dictionary<string, string> headers)
@@ -1882,35 +2170,46 @@ internal class WatchServer : IDisposable
     /// Read the HTTP request line and headers, plus any body bytes that arrived in the
     /// same TCP read. Returns (requestLine, headers, bodyPrefix). Caller is responsible
     /// for reading the rest of the body using Content-Length if needed.
+    ///
+    /// The body prefix comes back as raw BYTES, not text: a UTF-8 sequence can
+    /// straddle the boundary between this read and the caller's, and decoding
+    /// each half on its own turns both into U+FFFD. Decoding happens once, in
+    /// ReadPostBodyAsync, over the assembled payload.
     /// </summary>
-    private static async Task<(string requestLine, Dictionary<string, string> headers, string bodyPrefix)>
+    private static async Task<(string requestLine, Dictionary<string, string> headers, byte[] bodyPrefix)>
         ReadHttpRequestHeaderAsync(NetworkStream stream, CancellationToken token)
     {
         var buffer = new byte[8192];
-        var sb = new StringBuilder();
+        var raw = new MemoryStream();
         int headerEnd = -1;
         while (headerEnd < 0)
         {
             var n = await stream.ReadAsync(buffer.AsMemory(), token);
             if (n == 0) break;
-            sb.Append(Encoding.UTF8.GetString(buffer, 0, n));
-            headerEnd = sb.ToString().IndexOf("\r\n\r\n", StringComparison.Ordinal);
-            if (sb.Length > 32 * 1024) break; // safety cap
+            raw.Write(buffer, 0, n);
+            // Rescan from 3 bytes before the new data so a terminator split
+            // across reads is still found. Bounded by the 32 KB cap below.
+            var scanFrom = Math.Max(0, (int)raw.Length - n - 3);
+            var found = raw.GetBuffer().AsSpan(scanFrom, (int)raw.Length - scanFrom).IndexOf("\r\n\r\n"u8);
+            if (found >= 0) headerEnd = scanFrom + found;
+            if (raw.Length > 32 * 1024) break; // safety cap
         }
 
-        var raw = sb.ToString();
+        var rawBytes = raw.GetBuffer();
+        var total = (int)raw.Length;
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (headerEnd < 0)
         {
             // No header terminator — treat the whole thing as a single line
-            var firstLine = raw;
-            var crlf = raw.IndexOf("\r\n", StringComparison.Ordinal);
-            if (crlf >= 0) firstLine = raw[..crlf];
-            return (firstLine, headers, "");
+            var all = Encoding.UTF8.GetString(rawBytes, 0, total);
+            var firstLine = all;
+            var crlf = all.IndexOf("\r\n", StringComparison.Ordinal);
+            if (crlf >= 0) firstLine = all[..crlf];
+            return (firstLine, headers, Array.Empty<byte>());
         }
 
-        var headerSection = raw[..headerEnd];
-        var bodyPrefix = raw[(headerEnd + 4)..];
+        var headerSection = Encoding.UTF8.GetString(rawBytes, 0, headerEnd);
+        var bodyPrefix = rawBytes.AsSpan(headerEnd + 4, total - (headerEnd + 4)).ToArray();
         var lines = headerSection.Split("\r\n");
         var requestLine = lines.Length > 0 ? lines[0] : "";
         for (int i = 1; i < lines.Length; i++)
@@ -1929,61 +2228,66 @@ internal class WatchServer : IDisposable
     // Prevents slow-loris style stalls (Content-Length advertised, body never sent).
     private static readonly TimeSpan PostBodyReadTimeout = TimeSpan.FromSeconds(3);
 
-    private async Task HandlePostSelectionAsync(NetworkStream stream, Dictionary<string, string> headers, string bodyPrefix, CancellationToken token)
+    /// <summary>
+    /// Assemble a POST body from the bytes that arrived with the headers plus
+    /// whatever Content-Length says is still on the wire, then decode the whole
+    /// payload as UTF-8 exactly once.
+    ///
+    /// Decoding per socket read instead splits any multi-byte sequence that
+    /// straddles a read boundary into two independent fragments, and each
+    /// fragment decodes to U+FFFD — a large CJK payload came back from a
+    /// 200 OK with characters silently replaced, and the replacements went
+    /// straight into the document. Every /api POST shares this path so the
+    /// bound checks stay identical across endpoints.
+    ///
+    /// Bounded by MaxSelectionBodyBytes (FUZZER-001 slow-loris) and
+    /// PostBodyReadTimeout. A prefix overshooting Content-Length is trimmed:
+    /// otherwise extra bytes could be smuggled in the header segment
+    /// (FUZZER-002). A request with no Content-Length keeps the prefix as-is.
+    /// </summary>
+    private static async Task<string> ReadPostBodyAsync(
+        NetworkStream stream, Dictionary<string, string> headers, byte[] bodyPrefix, CancellationToken token)
+    {
+        int contentLength = -1;
+        if (headers.TryGetValue("Content-Length", out var clStr) && int.TryParse(clStr, out var parsedCl))
+        {
+            if (parsedCl < 0 || parsedCl > MaxSelectionBodyBytes)
+                throw new InvalidDataException("body too large");
+            contentLength = parsedCl;
+        }
+
+        if (contentLength < 0) return Encoding.UTF8.GetString(bodyPrefix);
+        if (bodyPrefix.Length >= contentLength) return Encoding.UTF8.GetString(bodyPrefix, 0, contentLength);
+
+        var body = new byte[contentLength];
+        bodyPrefix.CopyTo(body, 0);
+        int have = bodyPrefix.Length;
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        readCts.CancelAfter(PostBodyReadTimeout);
+        try
+        {
+            while (have < contentLength)
+            {
+                var n = await stream.ReadAsync(body.AsMemory(have, contentLength - have), readCts.Token);
+                if (n == 0) break;
+                have += n;
+            }
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            throw new InvalidDataException("body read timed out");
+        }
+        return Encoding.UTF8.GetString(body, 0, have);
+    }
+
+    private async Task HandlePostSelectionAsync(NetworkStream stream, Dictionary<string, string> headers, byte[] bodyPrefix, CancellationToken token)
     {
         int statusCode = 204;
         string statusText = "No Content";
-        string body = bodyPrefix;
 
         try
         {
-            // Reject runaway Content-Length up front (covers FUZZER-001 slow-loris).
-            int contentLength = -1;
-            if (headers.TryGetValue("Content-Length", out var clStr) && int.TryParse(clStr, out var parsedCl))
-            {
-                if (parsedCl < 0 || parsedCl > MaxSelectionBodyBytes)
-                    throw new InvalidDataException("body too large");
-                contentLength = parsedCl;
-            }
-
-            // If the bodyPrefix already exceeds Content-Length, trim it. Without this,
-            // an attacker could smuggle extra bytes by sending a long body in the same
-            // TCP segment as the headers (FUZZER-002).
-            var prefixBytes = Encoding.UTF8.GetByteCount(body);
-            if (contentLength >= 0 && prefixBytes > contentLength)
-            {
-                var prefBytes = Encoding.UTF8.GetBytes(body);
-                body = Encoding.UTF8.GetString(prefBytes, 0, contentLength);
-                prefixBytes = contentLength;
-            }
-
-            // Read any missing tail bytes, bounded by both size and time.
-            if (contentLength > prefixBytes)
-            {
-                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                readCts.CancelAfter(PostBodyReadTimeout);
-                var sb = new StringBuilder(body, contentLength);
-                int have = prefixBytes;
-                var buf = new byte[8192];
-                try
-                {
-                    while (have < contentLength)
-                    {
-                        var toRead = Math.Min(buf.Length, contentLength - have);
-                        var n = await stream.ReadAsync(buf.AsMemory(0, toRead), readCts.Token);
-                        if (n == 0) break;
-                        sb.Append(Encoding.UTF8.GetString(buf, 0, n));
-                        have += n;
-                        if (have > MaxSelectionBodyBytes)
-                            throw new InvalidDataException("body too large");
-                    }
-                }
-                catch (OperationCanceledException) when (!token.IsCancellationRequested)
-                {
-                    throw new InvalidDataException("body read timed out");
-                }
-                body = sb.ToString();
-            }
+            var body = await ReadPostBodyAsync(stream, headers, bodyPrefix, token);
 
             // Expected JSON: {"paths": ["/slide[1]/shape[2]", ...]}
             var req = JsonSerializer.Deserialize(body, WatchSelectionJsonContext.Default.SelectionRequest);
@@ -2032,47 +2336,28 @@ internal class WatchServer : IDisposable
     }
 
     /// <summary>
-    /// Handle POST /api/edit — spawn officecli set as a child process to modify the file.
-    /// The set command will notify the watch server via named pipe, triggering an SSE refresh.
-    /// WatchServer never opens the file directly (see CLAUDE.md "Watch Server Rules").
+    /// Handle POST /api/send — spawn officecli set/add/remove as a child process
+    /// to modify the file, mirroring the SDKs' send(item) (one batch-item, this
+    /// call's own status is the result). That command auto-notifies the watch
+    /// server via named pipe, triggering an SSE refresh. WatchServer never opens
+    /// the file directly — widening this beyond `set` must stay a child-process
+    /// spawn, not an in-process handler call, so this can never become a second
+    /// writer racing a live resident.
     /// </summary>
-    private async Task HandlePostEditAsync(NetworkStream stream, Dictionary<string, string> headers, string bodyPrefix, CancellationToken token)
+    private async Task HandlePostSendAsync(NetworkStream stream, Dictionary<string, string> headers, byte[] bodyPrefix, bool json, CancellationToken token)
     {
-        int statusCode = 204;
-        string statusText = "No Content";
         try
         {
-            // Read body (same pattern as selection handler)
-            int contentLength = 0;
-            if (headers.TryGetValue("Content-Length", out var clStr) && int.TryParse(clStr, out var cl))
-                contentLength = cl;
-            if (contentLength > MaxSelectionBodyBytes) throw new InvalidDataException("body too large");
+            var body = await ReadPostBodyAsync(stream, headers, bodyPrefix, token);
 
-            var body = bodyPrefix;
-            if (contentLength > body.Length)
-            {
-                var sb = new StringBuilder(body);
-                var buf = new byte[4096];
-                int have = Encoding.UTF8.GetByteCount(body);
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                cts.CancelAfter(PostBodyReadTimeout);
-                while (have < contentLength)
-                {
-                    var n = await stream.ReadAsync(buf, cts.Token);
-                    if (n == 0) break;
-                    sb.Append(Encoding.UTF8.GetString(buf, 0, n));
-                    have += n;
-                }
-                body = sb.ToString();
-            }
-
-            // Parse: {"path": "...", "prop": "text", "value": "Hello"}
-            // or:    {"path": "...", "props": {"x": "10pt", "y": "20pt"}}
+            // Same batch-item vocabulary as CLI batch / the SDKs' send(item)
+            // {"command": "set"|"add"|"remove", ...}.
+            // Bare {"path", "props"} or legacy {"path", "prop", "value"} with
+            // no "command" field default to "set" for pre-existing callers.
             using var doc = System.Text.Json.JsonDocument.Parse(body);
             var root = doc.RootElement;
-            var path = root.GetProperty("path").GetString() ?? "";
+            var command = root.TryGetProperty("command", out var cmdEl) ? cmdEl.GetString() ?? "set" : "set";
 
-            // Spawn officecli set as child process
             var exe = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
                 ?? (OperatingSystem.IsWindows() ? "officecli.exe" : "officecli");
             var psi = new System.Diagnostics.ProcessStartInfo
@@ -2080,41 +2365,604 @@ internal class WatchServer : IDisposable
                 FileName = exe,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                // CONSISTENCY(child-stream-encoding): see BlankDocCreator.
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                StandardErrorEncoding = System.Text.Encoding.UTF8,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            psi.ArgumentList.Add("set");
-            psi.ArgumentList.Add(_filePath);
-            psi.ArgumentList.Add(path);
-            if (root.TryGetProperty("props", out var propsEl) && propsEl.ValueKind == System.Text.Json.JsonValueKind.Object)
+
+            switch (command.ToLowerInvariant())
             {
-                foreach (var kv in propsEl.EnumerateObject())
+                case "add":
                 {
-                    psi.ArgumentList.Add("--prop");
-                    psi.ArgumentList.Add($"{kv.Name}={kv.Value.GetString() ?? ""}");
+                    // Accept the canonical batch-item key "path" (used by /api/batch,
+                    // the SDKs) as well
+                    // as the legacy "parent". /api/send must accept the same item shape
+                    // as /api/batch (see HandlePostBatchAsync doc) — otherwise `add`
+                    // diverges per backend and a `path`-shaped item throws a raw
+                    // KeyNotFoundException instead of running.
+                    var parent = (root.TryGetProperty("path", out var addPathEl) ? addPathEl.GetString() : null)
+                        ?? (root.TryGetProperty("parent", out var addParentEl) ? addParentEl.GetString() : null)
+                        ?? "";
+                    psi.ArgumentList.Add("add");
+                    psi.ArgumentList.Add(_filePath);
+                    psi.ArgumentList.Add(parent);
+                    // --from clones an existing element (shape/slide); it is
+                    // mutually exclusive with --type/--prop (see `add`), so when
+                    // present it is the whole command.
+                    if (root.TryGetProperty("from", out var fromEl) && fromEl.GetString() is { } from)
+                    {
+                        psi.ArgumentList.Add("--from");
+                        psi.ArgumentList.Add(from);
+                    }
+                    else
+                    {
+                        if (root.TryGetProperty("type", out var typeEl) && typeEl.GetString() is { } type)
+                        {
+                            psi.ArgumentList.Add("--type");
+                            psi.ArgumentList.Add(type);
+                        }
+                        AppendProps(psi, root);
+                    }
+                    // Position hints apply to both clone and typed add.
+                    AppendPositionArgs(psi, root);
+                    break;
+                }
+                case "remove":
+                {
+                    var path = root.GetProperty("path").GetString() ?? "";
+                    psi.ArgumentList.Add("remove");
+                    psi.ArgumentList.Add(_filePath);
+                    psi.ArgumentList.Add(path);
+                    break;
+                }
+                case "get":
+                {
+                    // Read-only: spawn `officecli get <path>` (served from the
+                    // resident's current in-memory state). Used by the editor to
+                    // read a property's prior value / capture an element before
+                    // deletion for undo. Still a child process — no in-process
+                    // document access, so the watch red line holds.
+                    var path = root.GetProperty("path").GetString() ?? "";
+                    psi.ArgumentList.Add("get");
+                    psi.ArgumentList.Add(_filePath);
+                    psi.ArgumentList.Add(path);
+                    break;
+                }
+                case "move":
+                {
+                    var path = root.GetProperty("path").GetString() ?? "";
+                    psi.ArgumentList.Add("move");
+                    psi.ArgumentList.Add(_filePath);
+                    psi.ArgumentList.Add(path);
+                    if (root.TryGetProperty("to", out var toEl) && toEl.GetString() is { } to)
+                    { psi.ArgumentList.Add("--to"); psi.ArgumentList.Add(to); }
+                    AppendPositionArgs(psi, root);
+                    break;
+                }
+                case "swap":
+                {
+                    var path1 = root.GetProperty("path").GetString() ?? "";
+                    // Canonical second path is "path2"; accept legacy "to".
+                    var path2 = root.TryGetProperty("path2", out var p2El) ? p2El.GetString() ?? ""
+                        : root.TryGetProperty("to", out var toEl2) ? toEl2.GetString() ?? "" : "";
+                    psi.ArgumentList.Add("swap");
+                    psi.ArgumentList.Add(_filePath);
+                    psi.ArgumentList.Add(path1);
+                    psi.ArgumentList.Add(path2);
+                    break;
+                }
+                case "set":
+                default:
+                {
+                    var path = root.GetProperty("path").GetString() ?? "";
+                    psi.ArgumentList.Add("set");
+                    psi.ArgumentList.Add(_filePath);
+                    psi.ArgumentList.Add(path);
+                    if (root.TryGetProperty("props", out var propsEl) && propsEl.ValueKind == System.Text.Json.JsonValueKind.Object)
+                    {
+                        AppendProps(psi, root);
+                    }
+                    else
+                    {
+                        // Legacy shape: {"path", "prop", "value"} (single property, no "props" object).
+                        var prop = root.GetProperty("prop").GetString() ?? "text";
+                        var value = root.GetProperty("value").GetString() ?? "";
+                        psi.ArgumentList.Add("--prop");
+                        psi.ArgumentList.Add($"{prop}={PropValueForArgv(prop, value)}");
+                    }
+                    break;
                 }
             }
-            else
-            {
-                var prop = root.GetProperty("prop").GetString() ?? "text";
-                var value = root.GetProperty("value").GetString() ?? "";
-                psi.ArgumentList.Add("--prop");
-                psi.ArgumentList.Add($"{prop}={value}");
-            }
+
+            // --json is the CLI's opt-in for the structured envelope; omit it
+            // for plain text. The flag only changes what officecli prints, i.e.
+            // what ends up inside the comm envelope's `message`.
+            if (json) psi.ArgumentList.Add("--json");
+
+            string output = "";
             using var proc = System.Diagnostics.Process.Start(psi);
             if (proc != null)
             {
+                // Drain stderr concurrently: it is redirected (so it MUST be
+                // read) but never surfaced — a child that fills the ~64KB pipe
+                // buffer with warnings would otherwise deadlock this request.
+                var drainErr = proc.StandardError.ReadToEndAsync(token);
+                output = await proc.StandardOutput.ReadToEndAsync(token);
                 await proc.WaitForExitAsync(token);
-                // set command auto-notifies watch via named pipe → SSE refresh
+                _ = await drainErr;
+                // command auto-notifies watch via named pipe → SSE refresh
+            }
+            await WriteCommEnvelopeAsync(stream, true, output.TrimEnd('\n', '\r'), token);
+        }
+        catch (System.Exception ex)
+        {
+            await WriteCommEnvelopeAsync(stream, false, ex.Message, token);
+        }
+    }
+
+    /// <summary>
+    /// Handle POST /api/batch — spawn officecli batch as a child process,
+    /// mirroring the SDKs' batch(items). The posted
+    /// body is a JSON array of the same batch-item shape /api/send accepts;
+    /// `officecli batch --commands` already takes that array verbatim, so
+    /// unlike /api/send there is no per-command arg-building here — the
+    /// whole body passes straight through. Same child-process-spawn
+    /// constraint as /api/send — never touch the document in-process.
+    /// </summary>
+    private async Task HandlePostBatchAsync(NetworkStream stream, Dictionary<string, string> headers, byte[] bodyPrefix, bool json, CancellationToken token)
+    {
+        try
+        {
+            var body = await ReadPostBodyAsync(stream, headers, bodyPrefix, token);
+
+            var exe = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
+                ?? (OperatingSystem.IsWindows() ? "officecli.exe" : "officecli");
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = exe,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                // CONSISTENCY(child-stream-encoding): see BlankDocCreator.
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                StandardErrorEncoding = System.Text.Encoding.UTF8,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("batch");
+            psi.ArgumentList.Add(_filePath);
+            psi.ArgumentList.Add("--commands");
+            psi.ArgumentList.Add(body);
+            // --json opts into the structured envelope; omit for plain text.
+            if (json) psi.ArgumentList.Add("--json");
+
+            string output = "";
+            using var proc = System.Diagnostics.Process.Start(psi);
+            if (proc != null)
+            {
+                // Drain stderr concurrently: it is redirected (so it MUST be
+                // read) but never surfaced — a child that fills the ~64KB pipe
+                // buffer with warnings would otherwise deadlock this request.
+                var drainErr = proc.StandardError.ReadToEndAsync(token);
+                output = await proc.StandardOutput.ReadToEndAsync(token);
+                await proc.WaitForExitAsync(token);
+                _ = await drainErr;
+                // batch auto-notifies watch via named pipe → SSE refresh
+            }
+            await WriteCommEnvelopeAsync(stream, true, output.TrimEnd('\n', '\r'), token);
+        }
+        catch (System.Exception ex)
+        {
+            await WriteCommEnvelopeAsync(stream, false, ex.Message, token);
+        }
+    }
+
+    /// <summary>Lowercase extension without the dot: pptx / docx / xlsx.</summary>
+    private static string FormatOf(string filePath)
+        => Path.GetExtension(filePath).TrimStart('.').ToLowerInvariant();
+
+    /// <summary>{"file":..,"name":..,"fmt":..,"version":N} for /api/status,
+    /// the /api/switch 200 body, and the doc-switched SSE event.</summary>
+    private string BuildStatusJson()
+    {
+        var file = _filePath;
+        var sb = new StringBuilder();
+        sb.Append("{\"file\":");
+        AppendJsonString(sb, file);
+        sb.Append(",\"name\":");
+        AppendJsonString(sb, Path.GetFileName(file));
+        sb.Append(",\"fmt\":");
+        AppendJsonString(sb, FormatOf(file));
+        sb.Append(",\"version\":").Append(_version);
+        sb.Append('}');
+        return sb.ToString();
+    }
+
+    private static async Task WriteJsonResponseAsync(NetworkStream stream, int statusCode, string reason, string json, CancellationToken token)
+    {
+        var body = Encoding.UTF8.GetBytes(json);
+        var header = Encoding.UTF8.GetBytes(
+            $"HTTP/1.1 {statusCode} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+        await stream.WriteAsync(header, token);
+        await stream.WriteAsync(body, token);
+    }
+
+    private async Task HandleGetStatusAsync(NetworkStream stream, CancellationToken token)
+    {
+        _lastActivityTime = DateTime.UtcNow;
+        await WriteJsonResponseAsync(stream, 200, "OK", BuildStatusJson(), token);
+    }
+
+    /// <summary>
+    /// Handle POST /api/switch {"file": "/abs/path.docx"} — retarget this
+    /// server to another document IN PLACE: the port stays, live SSE
+    /// connections stay, clients get a doc-switched event (built-in preview
+    /// script reacts with location.reload; embedders reset their own state).
+    ///
+    /// Switch is atomic from the client's point of view: the new document's
+    /// HTML is fully rendered BEFORE any state is swapped, so on any failure
+    /// (bad request 400, missing file 404, already watched elsewhere 409,
+    /// render failure 500) the current document keeps serving untouched and
+    /// no connection is dropped. The 409 body includes the occupying watch's
+    /// port so an embedder can reuse that server instead of erroring.
+    ///
+    /// Rendering follows the same red line as /api/send / /api/batch: spawn
+    /// an officecli child process (`view file html --out tmp`) and take
+    /// its baked HTML — resident-first routing lives inside the CLI
+    /// (TryResident), and WatchServer itself never opens the document.
+    /// </summary>
+    private async Task HandlePostSwitchAsync(NetworkStream stream, Dictionary<string, string> headers, byte[] bodyPrefix, CancellationToken token)
+    {
+        try
+        {
+            var body = await ReadPostBodyAsync(stream, headers, bodyPrefix, token);
+
+            string? requested;
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(body);
+                requested = doc.RootElement.TryGetProperty("file", out var fileEl) ? fileEl.GetString() : null;
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                await WriteJsonResponseAsync(stream, 400, "Bad Request",
+                    "{\"error\":\"body must be JSON: {\\\"file\\\": \\\"/abs/path\\\"}\"}", token);
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(requested))
+            {
+                await WriteJsonResponseAsync(stream, 400, "Bad Request",
+                    "{\"error\":\"missing required field: file\"}", token);
+                return;
+            }
+
+            var newPath = Path.GetFullPath(requested);
+            var fmt = FormatOf(newPath);
+            if (fmt is not ("pptx" or "docx" or "xlsx"))
+            {
+                await WriteJsonResponseAsync(stream, 400, "Bad Request",
+                    "{\"error\":\"unsupported file type — expected .pptx, .docx or .xlsx\"}", token);
+                return;
+            }
+            if (!File.Exists(newPath))
+            {
+                var sb404 = new StringBuilder("{\"error\":");
+                AppendJsonString(sb404, $"file not found: {newPath}");
+                sb404.Append('}');
+                await WriteJsonResponseAsync(stream, 404, "Not Found", sb404.ToString(), token);
+                return;
+            }
+
+            // Same-file no-op guard is intentionally NOT here: re-switching to
+            // the current file is a supported "force refresh + reset marks"
+            // gesture and takes the same path below (pipe/marker swap degrades
+            // to a no-op because the names come out identical).
+
+            // Target already held by ANOTHER live watch → 409 with its port so
+            // the caller can reuse that server. Same single-consumer constraint
+            // as the startup duplicate check in RunAsync: the per-file update
+            // pipe cannot have two listeners. This is a pre-render fast-fail
+            // only — the render below takes seconds, so the swap re-derives
+            // pipe identity under _switchLock instead of trusting this value.
+            if (GetWatchPipeName(newPath) != _pipeName)
+            {
+                var occupied = GetExistingWatchPort(newPath);
+                if (occupied.HasValue)
+                {
+                    await WriteJsonResponseAsync(stream, 409, "Conflict",
+                        $"{{\"error\":\"file is already watched by another process\",\"port\":{occupied.Value}}}", token);
+                    return;
+                }
+            }
+
+            // Render the new document BEFORE touching any state. Child process
+            // + --out tempfile: stdout noise (e.g. skill-refresh notices) can
+            // never corrupt the HTML, and stderr is drained to avoid pipe-full
+            // deadlock, same as /api/send.
+            var tmpOut = Path.Combine(Path.GetTempPath(), $"officecli_switch_{Guid.NewGuid():N}.html");
+            string html;
+            try
+            {
+                var exe = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
+                    ?? (OperatingSystem.IsWindows() ? "officecli.exe" : "officecli");
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = exe,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    // CONSISTENCY(child-stream-encoding): see BlankDocCreator.
+                    StandardOutputEncoding = System.Text.Encoding.UTF8,
+                    StandardErrorEncoding = System.Text.Encoding.UTF8,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                psi.ArgumentList.Add("view");
+                psi.ArgumentList.Add(newPath);
+                psi.ArgumentList.Add("html"); // mode is positional: view <file> <mode>
+                psi.ArgumentList.Add("--out");
+                psi.ArgumentList.Add(tmpOut);
+
+                string renderErr = "";
+                int exitCode = -1;
+                using (var proc = System.Diagnostics.Process.Start(psi))
+                {
+                    if (proc != null)
+                    {
+                        using var renderCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        renderCts.CancelAfter(TimeSpan.FromSeconds(120));
+                        var drainErr = proc.StandardError.ReadToEndAsync(renderCts.Token);
+                        var drainOut = proc.StandardOutput.ReadToEndAsync(renderCts.Token);
+                        try
+                        {
+                            await proc.WaitForExitAsync(renderCts.Token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            try { proc.Kill(entireProcessTree: true); } catch { }
+                            throw new InvalidOperationException("render timed out after 120s");
+                        }
+                        renderErr = await drainErr;
+                        _ = await drainOut;
+                        exitCode = proc.ExitCode;
+                    }
+                }
+                if (exitCode != 0 || !File.Exists(tmpOut))
+                {
+                    var reason = string.IsNullOrWhiteSpace(renderErr) ? $"render exited {exitCode}" : renderErr.Trim();
+                    throw new InvalidOperationException(reason);
+                }
+                html = await File.ReadAllTextAsync(tmpOut, token);
+                // Rendered by a child process under its own script nonce.
+                html = PreviewCsp.Rebind(html, PreviewCsp.ExtractNonce(html), PreviewCsp.Nonce);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var sb500 = new StringBuilder("{\"error\":");
+                AppendJsonString(sb500, $"failed to render {Path.GetFileName(newPath)}: {ex.Message}");
+                sb500.Append('}');
+                await WriteJsonResponseAsync(stream, 500, "Internal Server Error", sb500.ToString(), token);
+                return;
+            }
+            finally
+            {
+                try { if (File.Exists(tmpOut)) File.Delete(tmpOut); } catch { }
+            }
+
+            // HTML in hand — swap state. Serialized so concurrent switches
+            // can't interleave their pipe/marker swaps.
+            await _switchLock.WaitAsync(token);
+            try
+            {
+                // Re-derive pipe identity NOW, under the lock. The pre-render
+                // check ran seconds ago; a concurrent switch may have
+                // retargeted this server since. Acting on a stale latch split
+                // identity from content: a same-file force-refresh that lost
+                // the race skipped the _filePath/_pipeName update (gated) yet
+                // still overwrote _currentHtml (unconditional), leaving status
+                // reporting one document while GET / served another until the
+                // next switch.
+                var oldPipeName = _pipeName;
+                var newPipeName = GetWatchPipeName(newPath);
+                var pipeChanged = newPipeName != oldPipeName;
+                if (pipeChanged)
+                {
+                    DeleteMarker(); // old file's marker — call before _filePath changes
+                    _filePath = newPath;
+                    _pipeName = newPipeName;
+                    // Kick the pipe listener out of WaitForConnectionAsync on the
+                    // old name so its next iteration listens on the new one
+                    // (same dummy-connect trick as StopAsync — cancellation alone
+                    // is not reliable cross-platform).
+                    try
+                    {
+                        using var kick = new System.IO.Pipes.NamedPipeClientStream(
+                            ".", oldPipeName, System.IO.Pipes.PipeDirection.InOut);
+                        kick.Connect(500);
+                    }
+                    catch { }
+                    // Old pipe's Unix socket file is now stale (BUG-BT-003).
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        try
+                        {
+                            var sockPath = Path.Combine(Path.GetTempPath(), "CoreFxPipe_" + oldPipeName);
+                            if (File.Exists(sockPath)) File.Delete(sockPath);
+                        }
+                        catch { }
+                    }
+                    WriteMarker(); // new file's marker
+                }
+                else
+                {
+                    // Same pipe — still track the requested path verbatim.
+                    // Pipe names case-fold the path on Windows/macOS, so equal
+                    // names don't guarantee equal strings, and identity must
+                    // always match the content installed below.
+                    _filePath = newPath;
+                }
+
+                // Marks/selection are per-document positional state — never
+                // carried across a switch (paths from the old document are
+                // meaningless in the new one). Same-file re-switch also resets:
+                // "switch always resets marks" is the documented contract.
+                lock (_marksLock)
+                {
+                    _currentMarks.Clear();
+                    _marksVersion++;
+                }
+                lock (_selectionLock) { _currentSelection.Clear(); }
+
+                _version = 0;
+                _currentHtml = html;
+                _lastActivityTime = DateTime.UtcNow;
+                Console.WriteLine($"Watching: {_filePath}");
+            }
+            finally
+            {
+                _switchLock.Release();
+            }
+
+            // Notify SSE clients: named event (not "update") so legacy update
+            // handlers never mis-parse it. Built-in preview script reloads;
+            // embedders reset marks/selection/scroll and re-fetch.
+            BroadcastSseNamed("doc-switched", BuildStatusJson());
+
+            await WriteJsonResponseAsync(stream, 200, "OK", BuildStatusJson(), token);
+        }
+        catch (System.Exception ex)
+        {
+            try
+            {
+                var sbErr = new StringBuilder("{\"error\":");
+                AppendJsonString(sbErr, ex.Message);
+                sbErr.Append('}');
+                await WriteJsonResponseAsync(stream, 500, "Internal Server Error", sbErr.ToString(), token);
+            }
+            catch { /* client gone mid-error — nothing to do */ }
+        }
+    }
+
+    /// <summary>
+    /// Broadcast an SSE message under a custom event name. BroadcastSse
+    /// hardcodes "event: update" (the DOM-swap channel); doc-switched must be
+    /// a distinct event so pre-existing update listeners ignore it.
+    /// </summary>
+    private void BroadcastSseNamed(string eventName, string json)
+    {
+        lock (_sseLock)
+        {
+            var dead = new List<NetworkStream>();
+            foreach (var client in _sseClients)
+            {
+                try
+                {
+                    var data = Encoding.UTF8.GetBytes($"event: {eventName}\ndata: {json}\n\n");
+                    client.Write(data);
+                    client.Flush();
+                }
+                catch
+                {
+                    dead.Add(client);
+                }
+            }
+            foreach (var d in dead) _sseClients.Remove(d);
+        }
+    }
+
+    /// <summary>
+    /// Parse the <c>?json</c> query flag off the request line. Absent, or any
+    /// value other than <c>0</c>/<c>false</c> =&gt; true (structured, the
+    /// default); <c>?json=0</c> / <c>?json=false</c> =&gt; plain text. Mirrors
+    /// the CLI's <c>--json</c> opt-in.
+    /// </summary>
+    private static bool WantsJson(string requestLine)
+    {
+        int q = requestLine.IndexOf('?');
+        if (q < 0) return true;
+        int sp = requestLine.IndexOf(' ', q);
+        string query = sp < 0 ? requestLine.Substring(q + 1) : requestLine.Substring(q + 1, sp - q - 1);
+        foreach (var pair in query.Split('&'))
+        {
+            int eq = pair.IndexOf('=');
+            string k = eq < 0 ? pair : pair.Substring(0, eq);
+            if (k == "json")
+            {
+                string v = eq < 0 ? "1" : pair.Substring(eq + 1);
+                return !(v == "0" || v.Equals("false", System.StringComparison.OrdinalIgnoreCase));
             }
         }
-        catch
+        return true;
+    }
+
+    /// <summary>
+    /// Write the /api/send + /api/batch response as a communication envelope:
+    /// <c>{ "success": bool, "message"|"error": string }</c>. <c>success</c>
+    /// reflects the transport/process layer only (did the request reach
+    /// officecli and run without crashing) — NOT officecli's business verdict,
+    /// which rides inside <c>message</c> (its own <c>--json</c> envelope, or
+    /// plain text). Callers unwrap this: on success take <c>message</c>
+    /// (officecli's raw stdout); on failure, <c>error</c>. Always HTTP 200 —
+    /// the envelope's <c>success</c> is the status signal.
+    /// </summary>
+    private static async Task WriteCommEnvelopeAsync(NetworkStream stream, bool success, string content, CancellationToken token)
+    {
+        // Trim/AOT-safe JSON build via Utf8JsonWriter (no reflection) — mirrors
+        // CommandBuilder.PrintBatchResults. `content` is escaped by WriteString.
+        byte[] bodyBytes;
+        using (var ms = new System.IO.MemoryStream())
         {
-            statusCode = 400; statusText = "Bad Request";
+            using (var w = new System.Text.Json.Utf8JsonWriter(ms))
+            {
+                w.WriteStartObject();
+                w.WriteBoolean("success", success);
+                w.WriteString(success ? "message" : "error", content);
+                w.WriteEndObject();
+            }
+            bodyBytes = ms.ToArray();
         }
-        var resp = Encoding.UTF8.GetBytes(
-            $"HTTP/1.1 {statusCode} {statusText}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        await stream.WriteAsync(resp, token);
+        var header = Encoding.UTF8.GetBytes(
+            $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
+        await stream.WriteAsync(header, token);
+        await stream.WriteAsync(bodyBytes, token);
+    }
+
+    private static void AppendProps(System.Diagnostics.ProcessStartInfo psi, System.Text.Json.JsonElement root)
+    {
+        if (!root.TryGetProperty("props", out var propsEl) || propsEl.ValueKind != System.Text.Json.JsonValueKind.Object)
+            return;
+        foreach (var kv in propsEl.EnumerateObject())
+        {
+            psi.ArgumentList.Add("--prop");
+            psi.ArgumentList.Add($"{kv.Name}={PropValueForArgv(kv.Name, kv.Value.GetString() ?? "")}");
+        }
+    }
+
+    /// <summary>
+    /// CONSISTENCY(text-escape-boundary): props reach this server as JSON, where
+    /// a backslash is already the final character the caller wants. The child CLI
+    /// resolves C-escapes in text-valued props, so handing the value over bare
+    /// resolves it a second time — a shape whose text is the path C:\temp\new.docx
+    /// came out as "C:" + TAB + "emp" + newline + "ew.docx". /api/batch passes the
+    /// same JSON through untouched, so without this the two endpoints disagreed on
+    /// what one item means. Double the backslashes for exactly the keys the child
+    /// resolves, leaving paths, colors and numbers alone.
+    /// </summary>
+    private static string PropValueForArgv(string key, string value)
+        => OfficeCli.CommandBuilder.KeyTakesCEscapes(key) ? TextEscape.Protect(value) : value;
+
+    /// <summary>
+    /// Append the shared insert-position hints (--index / --after / --before)
+    /// that add and move accept. Order-neutral; officecli resolves precedence.
+    /// </summary>
+    private static void AppendPositionArgs(System.Diagnostics.ProcessStartInfo psi, System.Text.Json.JsonElement root)
+    {
+        if (root.TryGetProperty("index", out var idxEl) && idxEl.ValueKind == System.Text.Json.JsonValueKind.Number)
+        { psi.ArgumentList.Add("--index"); psi.ArgumentList.Add(idxEl.GetInt32().ToString(System.Globalization.CultureInfo.InvariantCulture)); }
+        if (root.TryGetProperty("after", out var afEl) && afEl.GetString() is { } af)
+        { psi.ArgumentList.Add("--after"); psi.ArgumentList.Add(af); }
+        if (root.TryGetProperty("before", out var beEl) && beEl.GetString() is { } be)
+        { psi.ArgumentList.Add("--before"); psi.ArgumentList.Add(be); }
     }
 
     private void BroadcastSelectionUpdate(List<string> paths)

@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Text.RegularExpressions;
@@ -107,7 +107,10 @@ public partial class PowerPointHandler
         List<string> unsupported;
         if (chartPart != null)
         {
+            // #452: keep an embedded chart workbook in step with the data.
+            var embeddedData = ChartEmbeddedDataSync.Capture(chartPart);
             unsupported = ChartHelper.SetChartProperties(chartPart, chartProps);
+            ChartEmbeddedDataSync.Restore(chartPart, embeddedData);
         }
         else if (extChartPart != null)
         {

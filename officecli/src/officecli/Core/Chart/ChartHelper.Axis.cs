@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using DocumentFormat.OpenXml;
@@ -16,6 +16,41 @@ internal static partial class ChartHelper
     // Per schemas/help/pptx/chart-axis.json. Shared across Pptx / Word / Excel handlers.
 
     /// <summary>
+    /// A scatter / bubble plot area: no category or date axis, two (or more)
+    /// value axes — the horizontal one carries X, the vertical one Y.
+    /// </summary>
+    private static bool IsXyPlotArea(C.PlotArea plotArea) =>
+        !plotArea.Elements<C.CategoryAxis>().Any()
+        && !plotArea.Elements<C.DateAxis>().Any()
+        && plotArea.Elements<C.ValueAxis>().Skip(1).Any();
+
+    private static bool IsVerticalAxis(C.ValueAxis axis)
+    {
+        var pos = axis.GetFirstChild<C.AxisPosition>()?.Val;
+        return pos?.HasValue == true
+            && (pos.Value == C.AxisPositionValues.Left || pos.Value == C.AxisPositionValues.Right);
+    }
+
+    /// <summary>
+    /// The primary VALUE axis — the target of the chart-level axisMin / axisMax /
+    /// axisNumFmt / majorUnit / gridlines / axisTitle shortcuts and of
+    /// axis[@role=value]. On every chart with a category (or date) axis it is
+    /// the first valAx, as before. On a scatter / bubble chart both axes are
+    /// valAx and the FIRST one is the horizontal X axis, so "first valAx" put a
+    /// value-axis bound on X and the plot came out blank (#502); there it is the
+    /// first VERTICAL valAx (Y), matching what Excel and PowerPoint call the
+    /// value axis.
+    /// </summary>
+    internal static C.ValueAxis? PrimaryValueAxis(C.PlotArea? plotArea)
+    {
+        if (plotArea == null) return null;
+        if (IsXyPlotArea(plotArea))
+            return plotArea.Elements<C.ValueAxis>().FirstOrDefault(IsVerticalAxis)
+                ?? plotArea.Elements<C.ValueAxis>().FirstOrDefault();
+        return plotArea.Elements<C.ValueAxis>().FirstOrDefault();
+    }
+
+    /// <summary>
     /// Locate the C.* axis element in the plot area corresponding to the given role.
     /// Returns null if not present.
     /// </summary>
@@ -25,11 +60,16 @@ internal static partial class ChartHelper
         {
             case "category":
                 return (OpenXmlElement?)plotArea.Elements<C.CategoryAxis>().FirstOrDefault()
-                    ?? plotArea.Elements<C.DateAxis>().FirstOrDefault();
+                    ?? (OpenXmlElement?)plotArea.Elements<C.DateAxis>().FirstOrDefault()
+                    ?? (IsXyPlotArea(plotArea)
+                        ? plotArea.Elements<C.ValueAxis>().FirstOrDefault(a => !IsVerticalAxis(a))
+                        : null);
             case "value":
-                return plotArea.Elements<C.ValueAxis>().FirstOrDefault();
+                return PrimaryValueAxis(plotArea);
             case "value2":
-                return plotArea.Elements<C.ValueAxis>().Skip(1).FirstOrDefault();
+                return IsXyPlotArea(plotArea)
+                    ? plotArea.Elements<C.ValueAxis>().Where(IsVerticalAxis).Skip(1).FirstOrDefault()
+                    : plotArea.Elements<C.ValueAxis>().Skip(1).FirstOrDefault();
             case "series":
                 return plotArea.Elements<C.SeriesAxis>().FirstOrDefault();
             default:
@@ -92,9 +132,22 @@ internal static partial class ChartHelper
         var deleted = deleteEl?.Val?.Value == true;
         node.Format["visible"] = (!deleted).ToString().ToLowerInvariant();
 
-        // Scaling min/max — only meaningful on value axes
+        // Date-axis base time unit (days/months/years) — drives the tick
+        // spacing of the plotted range; a years-based source replayed as
+        // days renders hairline bars.
+        if (axis is C.DateAxis dateAxEl)
+        {
+            var btu = dateAxEl.GetFirstChild<C.BaseTimeUnit>()?.Val;
+            if (btu?.HasValue == true)
+                node.Format["baseTimeUnit"] = btu.InnerText;
+        }
+
+        // Scaling min/max — meaningful on value axes and on a DateAxis
+        // (its min/max are date serials that window the plotted range).
         if (role.Equals("value", StringComparison.OrdinalIgnoreCase)
-            || role.Equals("value2", StringComparison.OrdinalIgnoreCase))
+            || role.Equals("value2", StringComparison.OrdinalIgnoreCase)
+            || (role.Equals("category", StringComparison.OrdinalIgnoreCase)
+                && axis is C.DateAxis))
         {
             var scaling = axis.GetFirstChild<C.Scaling>();
             var minEl = scaling?.GetFirstChild<C.MinAxisValue>();
@@ -204,17 +257,59 @@ internal static partial class ChartHelper
         var chart = chartPart.ChartSpace?.GetFirstChild<C.Chart>();
         var plotArea = chart?.GetFirstChild<C.PlotArea>();
         var targetAxis = plotArea != null ? FindAxisByRole(plotArea, normalizedRole) : null;
+        // The path names an axis the chart does not have (axis[@role=value2]
+        // on a single-axis chart, …). Get already reports it as not found; Set
+        // used to fall back to the chart-level shortcuts, which always target
+        // the PRIMARY value axis, and reported success while rewriting it.
+        if (plotArea != null && targetAxis == null)
+            throw new ArgumentException($"Axis with role '{normalizedRole}' not found on this chart.");
 
         foreach (var (key, value) in properties)
         {
-            var lower = key.ToLowerInvariant();
+            // #503: the chart-level shortcuts axisMin / axisMax / axisNumFmt /
+            // axisNumberFormat name the path axis's own min / max / format.
+            // Unrecognised here, they fell through to the chart-level setter,
+            // which always targets the PRIMARY value axis — so on an
+            // axis[@role=value2] path they silently rewrote the other axis.
+            var lower = key.ToLowerInvariant() switch
+            {
+                "axismin" => "min",
+                "axismax" => "max",
+                "axisnumfmt" or "axisnumberformat" => "format",
+                var k => k,
+            };
             switch (lower)
             {
                 case "title":
+                case "axistitle":
+                case "vtitle":
                     // Map role → existing axis-title keys already handled by SetChartProperties.
-                    // category/series → cattitle; value/value2 → axistitle.
+                    // category/series → cattitle; value → axistitle (primary value axis).
+                    // The common alias `axisTitle` (and `vtitle`) must route here
+                    // too — otherwise it falls through to the default and always
+                    // targets the PRIMARY value axis, clobbering it for role=value2.
                     if (normalizedRole is "category" or "series")
                         translated["cattitle"] = value;
+                    // CONSISTENCY(chart/axis-role-write): the legacy `axistitle`
+                    // key always targets the PRIMARY value axis. For role=value2
+                    // that would overwrite the primary axis's title and leave the
+                    // secondary untouched — write directly to the resolved
+                    // secondary axis instead (mirrors min/max/crosses below).
+                    else if (normalizedRole == "value2" && targetAxis is OpenXmlCompositeElement titleAx2)
+                    {
+                        titleAx2.RemoveAllChildren<C.Title>();
+                        if (!value.Equals("none", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ParseHelpers.ValidateXmlText(value, "axisTitle");
+                            var insertAfter = (OpenXmlElement?)titleAx2.GetFirstChild<C.MinorGridlines>()
+                                ?? (OpenXmlElement?)titleAx2.GetFirstChild<C.MajorGridlines>()
+                                ?? titleAx2.GetFirstChild<C.AxisPosition>();
+                            var newTitle = BuildChartTitle(value);
+                            if (insertAfter != null) titleAx2.InsertAfter(newTitle, insertAfter);
+                            else titleAx2.AppendChild(newTitle);
+                        }
+                        directlyHandled.Add(key);
+                    }
                     else
                         translated["axistitle"] = value;
                     break;
@@ -224,13 +319,25 @@ internal static partial class ChartHelper
                     // always targets the primary value axis. For role=value2 we must
                     // write to the secondary axis directly to mirror BuildAxisNode's
                     // Skip(1) read path. Same for max/crosses/crossesat below.
-                    if (normalizedRole == "value2" && targetAxis is OpenXmlCompositeElement minAx2)
+                    // Category (date) and series axes must also write directly:
+                    // the legacy `axismin` fallback targets the primary VALUE
+                    // axis, which would clobber the wrong scaling.
+                    if (normalizedRole is "value2" or "category" or "series"
+                        && targetAxis is OpenXmlCompositeElement minAx2)
                     {
                         var scaling = minAx2.GetFirstChild<C.Scaling>();
                         if (scaling != null)
                         {
+                            var minV = ParseHelpers.SafeParseDouble(value, "min");
+                            // A log-scaled axis cannot have min <= 0 (Excel
+                            // refuses the file, 0x800A03EC).
+                            if (minV <= 0 && scaling.GetFirstChild<C.LogBase>() != null)
+                                throw new ArgumentException(
+                                    $"min={value} is invalid on a log-scaled axis: a logarithmic axis minimum must be greater than 0.");
                             scaling.RemoveAllChildren<C.MinAxisValue>();
-                            scaling.AppendChild(new C.MinAxisValue { Val = ParseHelpers.SafeParseDouble(value, "min") });
+                            // CT_Scaling order: logBase, orientation, max, min —
+                            // min is last, so append is always valid.
+                            scaling.AppendChild(new C.MinAxisValue { Val = minV });
                         }
                         directlyHandled.Add(key);
                     }
@@ -241,7 +348,8 @@ internal static partial class ChartHelper
                     break;
 
                 case "max":
-                    if (normalizedRole == "value2" && targetAxis is OpenXmlCompositeElement maxAx2)
+                    if (normalizedRole is "value2" or "category" or "series"
+                        && targetAxis is OpenXmlCompositeElement maxAx2)
                     {
                         var scaling = maxAx2.GetFirstChild<C.Scaling>();
                         if (scaling != null)
@@ -266,13 +374,15 @@ internal static partial class ChartHelper
                     {
                         // Same-type only — see ChartHelper.Setter.cs case "crosses"
                         // for the mutual-remove bug rationale.
-                        crsAx2.RemoveAllChildren<C.Crosses>();
+                        // Validate BEFORE mutating (atomicity).
                         var crossVal = value.ToLowerInvariant() switch
                         {
                             "max" => C.CrossesValues.Maximum,
                             "min" => C.CrossesValues.Minimum,
-                            _ => C.CrossesValues.AutoZero
+                            "autozero" => C.CrossesValues.AutoZero,
+                            _ => throw new ArgumentException($"Invalid 'crosses' value: '{value}'. Valid: autoZero, max, min.")
                         };
+                        crsAx2.RemoveAllChildren<C.Crosses>();
                         var newCrosses = new C.Crosses { Val = crossVal };
                         var crsAnchor = crsAx2.GetFirstChild<C.CrossesAt>() as OpenXmlElement
                             ?? crsAx2.GetFirstChild<C.CrossBetween>() as OpenXmlElement;
@@ -290,8 +400,9 @@ internal static partial class ChartHelper
                     if (normalizedRole == "value2" && targetAxis is OpenXmlCompositeElement crsAtAx2)
                     {
                         // Same-type only.
+                        var crossesAtVal2 = ParseHelpers.SafeParseDouble(value, "crossesAt");
                         crsAtAx2.RemoveAllChildren<C.CrossesAt>();
-                        var newCrossesAt = new C.CrossesAt { Val = ParseHelpers.SafeParseDouble(value, "crossesAt") };
+                        var newCrossesAt = new C.CrossesAt { Val = crossesAtVal2 };
                         var cbBefore2 = crsAtAx2.GetFirstChild<C.CrossBetween>();
                         if (cbBefore2 != null) crsAtAx2.InsertBefore(newCrossesAt, cbBefore2);
                         else crsAtAx2.AppendChild(newCrossesAt);
@@ -407,28 +518,47 @@ internal static partial class ChartHelper
                         var scaling = axLb.GetFirstChild<C.Scaling>();
                         if (scaling != null)
                         {
-                            scaling.RemoveAllChildren<C.LogBase>();
+                            // Resolve+validate BEFORE mutating so a bad numeric
+                            // base doesn't wipe the prior valid log scale.
+                            double? newLogBase;
                             if (value.Equals("true", StringComparison.OrdinalIgnoreCase) ||
                                 value.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
-                                value.Equals("log", StringComparison.OrdinalIgnoreCase) ||
-                                value == "1")
+                                value.Equals("log", StringComparison.OrdinalIgnoreCase))
                             {
-                                scaling.PrependChild(new C.LogBase { Val = 10d });
+                                // "1" was historically truthy shorthand here too;
+                                // routed through SafeParseDouble + range-check below
+                                // so logBase=1 surfaces as ArgumentException.
+                                newLogBase = 10d;
                             }
-                            else if (!value.Equals("none", StringComparison.OrdinalIgnoreCase) &&
-                                     !value.Equals("linear", StringComparison.OrdinalIgnoreCase) &&
-                                     !value.Equals("false", StringComparison.OrdinalIgnoreCase) &&
-                                     !value.Equals("no", StringComparison.OrdinalIgnoreCase) &&
-                                     value != "0")
+                            else if (value.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+                                     value.Equals("linear", StringComparison.OrdinalIgnoreCase) ||
+                                     value.Equals("false", StringComparison.OrdinalIgnoreCase) ||
+                                     value.Equals("no", StringComparison.OrdinalIgnoreCase))
+                            {
+                                newLogBase = null; // remove log scale (linear)
+                            }
+                            else
+                            // "0" dropped as a falsy synonym for the same
+                            // reason as the Setter.cs site — falls into the
+                            // range check below and throws.
                             {
                                 var logVal = ParseHelpers.SafeParseDouble(value, "logBase");
-                                // ST_LogBase: minInclusive=2.0, maxExclusive=1000.0 — reject
-                                // fractional and out-of-band values so Excel doesn't silently
+                                // ST_LogBase: minInclusive=2.0, maxInclusive=1000.0 — reject
+                                // out-of-band values so Excel doesn't silently
                                 // ghost-rewrite the chart back to linear.
-                                if (logVal < 2.0 || logVal >= 1000.0)
-                                    throw new ArgumentException($"Invalid logBase '{value}': must be in the OOXML range [2, 1000) (ST_LogBase).");
-                                scaling.PrependChild(new C.LogBase { Val = logVal });
+                                if (logVal < 2.0 || logVal > 1000.0)
+                                    throw new ArgumentException($"Invalid logBase '{value}': must be in the OOXML range [2, 1000] (ST_LogBase).");
+                                newLogBase = logVal;
                             }
+                            // A log scale requires axis min > 0 (Excel refuses
+                            // the file, 0x800A03EC).
+                            if (newLogBase != null
+                                && scaling.GetFirstChild<C.MinAxisValue>()?.Val?.Value is { } curMin && curMin <= 0)
+                                throw new ArgumentException(
+                                    $"logBase cannot be enabled while the axis minimum ({curMin}) is <= 0: a logarithmic axis minimum must be greater than 0.");
+                            scaling.RemoveAllChildren<C.LogBase>();
+                            if (newLogBase != null)
+                                scaling.PrependChild(new C.LogBase { Val = newLogBase.Value });
                         }
                     }
                     directlyHandled.Add(key);
@@ -447,6 +577,50 @@ internal static partial class ChartHelper
                         var nfBefore = axNf.GetFirstChild<C.MajorTickMark>();
                         if (nfBefore != null) axNf.InsertBefore(nf, nfBefore);
                         else axNf.AppendChild(nf);
+
+                        // Date axis: real PowerPoint only engages date-axis
+                        // layout when the CATEGORY numCache carries a
+                        // date-looking formatCode — with "General" it renders
+                        // an empty plot. Propagate the axis format into every
+                        // series' cat numCache/numLit formatCode.
+                        if (axNf is C.DateAxis && plotArea != null)
+                        {
+                            foreach (var catData in plotArea
+                                .Descendants<C.CategoryAxisData>())
+                            {
+                                var cache = (OpenXmlCompositeElement?)catData
+                                        .GetFirstChild<C.NumberReference>()
+                                        ?.GetFirstChild<C.NumberingCache>()
+                                    ?? catData.GetFirstChild<C.NumberLiteral>();
+                                var fc = cache?.GetFirstChild<C.FormatCode>();
+                                if (fc != null) fc.Text = value;
+                            }
+                        }
+                    }
+                    directlyHandled.Add(key);
+                    break;
+                }
+
+                case "basetimeunit":
+                {
+                    // Date-axis base time unit round-trip (days/months/years).
+                    if (targetAxis is C.DateAxis daxBtu)
+                    {
+                        var btuVal = value.Trim().ToLowerInvariant() switch
+                        {
+                            "days" or "day" => (C.TimeUnitValues?)C.TimeUnitValues.Days,
+                            "months" or "month" => C.TimeUnitValues.Months,
+                            "years" or "year" => C.TimeUnitValues.Years,
+                            _ => null,
+                        };
+                        if (btuVal == null)
+                            throw new ArgumentException($"Invalid baseTimeUnit '{value}': expected days, months, or years.");
+                        daxBtu.RemoveAllChildren<C.BaseTimeUnit>();
+                        var btuEl = new C.BaseTimeUnit { Val = btuVal.Value };
+                        // CT_DateAx: …auto?, lblOffset?, baseTimeUnit?, majorUnit?…
+                        var btuBefore = (OpenXmlElement?)daxBtu.GetFirstChild<C.MajorUnit>();
+                        if (btuBefore != null) daxBtu.InsertBefore(btuEl, btuBefore);
+                        else daxBtu.AppendChild(btuEl);
                     }
                     directlyHandled.Add(key);
                     break;
@@ -493,8 +667,11 @@ internal static partial class ChartHelper
                     if (normalizedRole != "category") { directlyHandled.Add(key); break; }
                     if (targetAxis is OpenXmlCompositeElement axTls)
                     {
+                        var tlsVal = ParseHelpers.SafeParseInt(value, "tickLabelSkip");
+                        if (tlsVal < 1 || tlsVal > 65535)
+                            throw new ArgumentException($"Invalid 'tickLabelSkip' value: '{value}'. Must be an integer 1..65535 (OOXML ST_Skip).");
                         axTls.RemoveAllChildren<C.TickLabelSkip>();
-                        axTls.AppendChild(new C.TickLabelSkip { Val = ParseHelpers.SafeParseInt(value, "tickLabelSkip") });
+                        axTls.AppendChild(new C.TickLabelSkip { Val = tlsVal });
                     }
                     directlyHandled.Add(key);
                     break;
@@ -655,37 +832,13 @@ internal static partial class ChartHelper
             var axisAfter = plotArea != null ? FindAxisByRole(plotArea, normalizedRole) : null;
             var axisTitle = (axisAfter as OpenXmlCompositeElement)?.GetFirstChild<C.Title>();
 
-            // R52 bt-2: when title.size / title.bold / title.font / title.color
-            // is set on an axis whose title element is missing, auto-create an
-            // empty <c:title> block on the resolved axis. Previously these keys
-            // were silently shoveled into the unsupported list — asymmetric with
-            // the Get side (which surfaces the same keys via DefaultRunProperties
-            // on a present-but-empty title) and indistinguishable from a true
-            // unknown-key reject. Mirrors BuildChartTitle's empty-title shape.
-            if (axisTitle == null && axisAfter is OpenXmlCompositeElement axHost)
-            {
-                axisTitle = new C.Title(
-                    new C.ChartText(
-                        new C.RichText(
-                            new Drawing.BodyProperties(),
-                            new Drawing.ListStyle(),
-                            new Drawing.Paragraph(
-                                new Drawing.ParagraphProperties(
-                                    new Drawing.DefaultRunProperties()),
-                                new Drawing.Run(
-                                    new Drawing.RunProperties { Language = "en-US" },
-                                    new Drawing.Text(string.Empty))))),
-                    new C.Overlay { Val = false });
-                // Schema order: ...title, numFmt, majorTickMark... — title sits
-                // after MinorGridlines / MajorGridlines / AxisPosition. Match
-                // the insertion site used by axistitle/cattitle in
-                // SetChartProperties so PowerPoint accepts the result.
-                var insertAfter = (OpenXmlElement?)axHost.GetFirstChild<C.MinorGridlines>()
-                    ?? (OpenXmlElement?)axHost.GetFirstChild<C.MajorGridlines>()
-                    ?? axHost.GetFirstChild<C.AxisPosition>();
-                if (insertAfter != null) axHost.InsertAfter(axisTitle, insertAfter);
-                else axHost.AppendChild(axisTitle);
-            }
+            // Styling needs a title to style: no empty <c:title> is fabricated
+            // to carry the style (it renders as nothing). Same precondition
+            // rule as the chart-level title.* keys.
+            if (axisTitle == null)
+                throw new CliException(
+                    $"'{pendingAxisTitleStyling.Keys.First()}' styles the axis title, but this axis has no title. Pass title=<text> in the same command (title is applied first).")
+                { Code = "invalid_value", Suggestion = "Add --prop title=<text> to the same set command, or set title first." };
 
             foreach (var (axKey, axVal) in pendingAxisTitleStyling)
             {

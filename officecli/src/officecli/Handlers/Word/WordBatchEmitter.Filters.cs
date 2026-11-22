@@ -1,4 +1,4 @@
-// Copyright 2025 OfficeCLI (officecli.ai)
+// Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
 // SPDX-License-Identifier: Apache-2.0
 
 using OfficeCli.Core;
@@ -14,6 +14,17 @@ public static partial class WordBatchEmitter
     private static readonly HashSet<string> SkipKeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "basedOn.path",
+        // Read-side convenience derived from a mermaid picture's alt-text
+        // (`alt=mermaid:<source>`). The alt already carries + round-trips the
+        // source, so re-emitting `mermaid=<source>` too would double the payload
+        // and add an inert prop AddPicture ignores. Storage is alt; drop the mirror.
+        "mermaid",
+        // Comment resolved-state (done) + reply-parent (parentId) are readback
+        // keys backed by word/commentsExtended.xml, which the dump round-trips
+        // verbatim via a raw `/commentsExtended replace`. Emitting them as typed
+        // `add comment` props too would double-apply and break the dump
+        // fixed-point — the raw replace is the single source of truth.
+        "done", "parentId", "resolved",
         "paraId", "textId", "rsidR", "rsidRDefault", "rsidRPr", "rsidP", "rsidTr",
         // Paragraph Get emits `style`, `styleId`, and `styleName` — all three
         // carry the same value (style id, repeated). AddParagraph only
@@ -43,6 +54,18 @@ public static partial class WordBatchEmitter
         // TryEmitDateFieldRun only (routes the run to a verbatim raw-set
         // passthrough); never replayed as an Add/Set property.
         "_hasDateField",
+        // BUG-DUMP-R47-2: internal flag set by RunToNode when a run contains
+        // <w:softHyphen/>/<w:noBreakHyphen/>. Consumed by TryEmitHyphenRun; the
+        // /body path raw-sets the verbatim run, the header/footer/cell path now
+        // emits the run text (glyph-degraded) through EmitPlainOrHyperlinkRun —
+        // which runs FilterEmittableProps, so the marker must be stripped here.
+        "_hasHyphen",
+        // BUG-DUMP-R35-2: internal flag set by Navigation on a run synthesized
+        // from inside a <w:smartTag>/<w:customXml> wrapper. Consumed by
+        // EmitPlainOrHyperlinkRun (drives the deterministic "wrapper flattened"
+        // warning); the inner run text/formatting is preserved but the wrapper
+        // element is dropped. Never replayed as an Add/Set property.
+        "_wrapperFlattened",
         // BUG-DUMP26-01: Navigation stamps this flag when numId/numLevel come
         // from ResolveNumPrFromStyle (paragraph inherits numbering through its
         // style). EmitParagraph consumes the flag to drop the inherited
@@ -54,6 +77,10 @@ public static partial class WordBatchEmitter
         // by TryEmitFieldRun (routes the field to a verbatim raw-set chain);
         // never replayed as an Add/Set property.
         "_richFieldResult", "_fieldSlicePaths",
+        // BUG-DUMP-H78: internal flag forcing the field-slice raw-set to use the
+        // contiguous sibling-range extractor (captures a <w:del> wrapper inside a
+        // live field result). Consumed by TryEmitFieldRun; never replayed.
+        "_fieldSliceForceRange",
         // BUG-DUMP-R26-7: flag set when a field cached result wraps a hyperlink
         // (external rel) the typed path can't preserve — drives a deterministic
         // warning in TryEmitFieldRun. Never replayed as an Add/Set property.
@@ -71,6 +98,43 @@ public static partial class WordBatchEmitter
         // downgrade to Exact (which clips tall glyphs).
     };
 
+    // Shared allowlist for forwarding a note/comment FIRST paragraph's direct
+    // paragraph-level formatting onto its `add footnote|endnote|comment` op.
+    // Both EmitNoteReference (footnote/endnote) and the comment emit used to
+    // carry byte-identical copies of this switch; they diverged only on numPr:
+    // notes rebuild a list item via AddFootnote/AddEndnote, so they forward
+    // numId/numLevel (allowNumPr=true), while AddComment has no numPr rebuild
+    // path, so comments keep them out (allowNumPr=false). Callers still own the
+    // numInherited guard and the !props.ContainsKey dedupe.
+    // BUG-DUMP-NOTE-PBDR / -PPR-SWEEP / -NUMPR consolidated here.
+    private static bool IsForwardableNoteFirstParaKey(string k, bool allowNumPr)
+    {
+        if (k.StartsWith("markRPr.", StringComparison.OrdinalIgnoreCase)
+            || k.StartsWith("pbdr.", StringComparison.OrdinalIgnoreCase))
+            return true;
+        switch (k)
+        {
+            case "shading": case "shd":
+            case "lineSpacing": case "lineRule": case "spaceBefore": case "spaceAfter":
+            case "spaceBeforeLines": case "spaceAfterLines": case "alignment": case "align":
+            case "direction": case "leftIndent": case "rightIndent": case "firstLine":
+            case "indent": case "firstLineIndent": case "hangingIndent":
+            case "hanging": case "contextualSpacing": case "spaceBeforeAuto": case "spaceAfterAuto":
+            case "keepNext": case "keepLines": case "pageBreakBefore": case "widowControl":
+            case "suppressLineNumbers": case "suppressAutoHyphens": case "suppressOverlap":
+            case "kinsoku": case "wordWrap": case "overflowPunct": case "topLinePunct":
+            case "autoSpaceDE": case "autoSpaceDN": case "adjustRightInd": case "snapToGrid":
+            case "mirrorIndents": case "textAlignment": case "outlineLvl": case "textboxTightWrap":
+                return true;
+            // notes-only: AddFootnote/AddEndnote rebuild a direct <w:numPr>; a
+            // comment's apply path has no equivalent, so it stays opt-in.
+            case "numId": case "numLevel":
+                return allowNumPr;
+            default:
+                return false;
+        }
+    }
+
     private static Dictionary<string, string> FilterEmittableProps(Dictionary<string, object?> raw)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -82,7 +146,9 @@ public static partial class WordBatchEmitter
         // the 2-segment key applies an empty-style border and the 3-segment
         // subkeys hit unsupported (BUG BT-6: Title/Intense Quote lose bottom
         // border on round-trip). Fold the 4 keys into one before validation.
-        var pbdrFold = new Dictionary<string, (string? style, string? sz, string? color, string? space)>(
+        // BUG-DUMP-R36-1: fold tuple carries shadow/frame so the compound
+        // string can append them as segments 5/6 (STYLE;SIZE;COLOR;SPACE;SHADOW;FRAME).
+        var pbdrFold = new Dictionary<string, BorderFold>(
             StringComparer.OrdinalIgnoreCase);
         foreach (var (key, val) in raw)
         {
@@ -101,6 +167,13 @@ public static partial class WordBatchEmitter
                     case "sz": cur.sz = sval; break;
                     case "color": cur.color = sval; break;
                     case "space": cur.space = sval; break;
+                    case "shadow": cur.shadow = sval; break;
+                    case "frame": cur.frame = sval; break;
+                    // BUG-DUMP-R41-2: theme linkage sub-keys (ReadBorder emits
+                    // .themeColor / .themeShade / .themeTint).
+                    case "themecolor": cur.themeColor = sval; break;
+                    case "themeshade": cur.themeShade = sval; break;
+                    case "themetint": cur.themeTint = sval; break;
                 }
             }
             pbdrFold[side] = cur;
@@ -119,7 +192,7 @@ public static partial class WordBatchEmitter
         // partial spec here and prepend an explicit `border=none` wipe so
         // genuine three-line / banner-line tables round-trip with the same
         // visible result. CONSISTENCY(border-default-overlay).
-        var borderFold = new Dictionary<string, (string? style, string? sz, string? color, string? space)>(
+        var borderFold = new Dictionary<string, BorderFold>(
             StringComparer.OrdinalIgnoreCase);
         foreach (var (key, val) in raw)
         {
@@ -138,6 +211,13 @@ public static partial class WordBatchEmitter
                     case "sz": cur.sz = sval; break;
                     case "color": cur.color = sval; break;
                     case "space": cur.space = sval; break;
+                    case "shadow": cur.shadow = sval; break;
+                    case "frame": cur.frame = sval; break;
+                    // BUG-DUMP-R41-2: theme linkage sub-keys (ReadBorder emits
+                    // .themeColor / .themeShade / .themeTint).
+                    case "themecolor": cur.themeColor = sval; break;
+                    case "themeshade": cur.themeShade = sval; break;
+                    case "themetint": cur.themeTint = sval; break;
                 }
             }
             borderFold[side] = cur;
@@ -153,12 +233,21 @@ public static partial class WordBatchEmitter
         bool shadingPresent = false;
         {
             string? sVal = null, sFill = null, sColor = null;
+            // BUG-DUMP-R41-4: theme-linkage attrs surfaced by ReadShadingTheme.
+            string? sThemeFill = null, sThemeFillShade = null, sThemeFillTint = null;
+            string? sThemeColor = null, sThemeShade = null, sThemeTint = null;
             foreach (var (k, v) in raw)
             {
                 if (v == null) continue;
                 if (string.Equals(k, "shading.val", StringComparison.OrdinalIgnoreCase)) sVal = v.ToString();
                 else if (string.Equals(k, "shading.fill", StringComparison.OrdinalIgnoreCase)) sFill = v.ToString();
                 else if (string.Equals(k, "shading.color", StringComparison.OrdinalIgnoreCase)) sColor = v.ToString();
+                else if (string.Equals(k, "shading.themeFill", StringComparison.OrdinalIgnoreCase)) sThemeFill = v.ToString();
+                else if (string.Equals(k, "shading.themeFillShade", StringComparison.OrdinalIgnoreCase)) sThemeFillShade = v.ToString();
+                else if (string.Equals(k, "shading.themeFillTint", StringComparison.OrdinalIgnoreCase)) sThemeFillTint = v.ToString();
+                else if (string.Equals(k, "shading.themeColor", StringComparison.OrdinalIgnoreCase)) sThemeColor = v.ToString();
+                else if (string.Equals(k, "shading.themeShade", StringComparison.OrdinalIgnoreCase)) sThemeShade = v.ToString();
+                else if (string.Equals(k, "shading.themeTint", StringComparison.OrdinalIgnoreCase)) sThemeTint = v.ToString();
             }
             // shading.val="clear" with no fill/color is OOXML's "no shading"
             // form (<w:shd w:val="clear" w:fill="auto"/>). Emitting bare
@@ -175,7 +264,9 @@ public static partial class WordBatchEmitter
             // the raw `shading.val=clear` etc. don't leak through as
             // UNSUPPORTED top-level props on Add. Only the real-shading
             // case populates shadingFolded; effectively-none emits nothing.
-            if (sVal != null || sFill != null || sColor != null)
+            bool anyTheme = sThemeFill != null || sThemeFillShade != null || sThemeFillTint != null
+                || sThemeColor != null || sThemeShade != null || sThemeTint != null;
+            if (sVal != null || sFill != null || sColor != null || anyTheme)
                 shadingPresent = true;
             if (!shadingIsEffectivelyNone && shadingPresent)
             {
@@ -188,6 +279,16 @@ public static partial class WordBatchEmitter
                     shadingFolded = $"{val};{sFill}";
                 else
                     shadingFolded = val;
+                // BUG-DUMP-R41-4: append theme-linkage as backward-compatible
+                // `key=val` tail segments. ParseShadingValue (Set side) strips
+                // any `=`-bearing segment via ExtractThemeTail, so a non-themed
+                // shading keeps the exact legacy VAL;FILL[;COLOR] shape.
+                if (sThemeFill != null) shadingFolded += $";themeFill={sThemeFill}";
+                if (sThemeFillShade != null) shadingFolded += $";themeFillShade={sThemeFillShade}";
+                if (sThemeFillTint != null) shadingFolded += $";themeFillTint={sThemeFillTint}";
+                if (sThemeColor != null) shadingFolded += $";themeColor={sThemeColor}";
+                if (sThemeShade != null) shadingFolded += $";themeShade={sThemeShade}";
+                if (sThemeTint != null) shadingFolded += $";themeTint={sThemeTint}";
             }
         }
 
@@ -235,11 +336,16 @@ public static partial class WordBatchEmitter
         // than 0". Drop the zero-value pair on emit so the replayed
         // paragraph/style inherits the carrier's default — same visible
         // result as the source's "no minimum" semantics.
+        // lineSpacing="0pt" (w:line=0) now round-trips: with
+        // lineRule=atLeast it means "no minimum line height" and dropping it
+        // re-rendered those paragraphs at the style default height. Only the
+        // degenerate multiplier forms (0x/0%) are still dropped — those have
+        // no defined rendering.
         bool dropLineSpacingZero = false;
         if (raw.TryGetValue("lineSpacing", out var lsVal) && lsVal is string lsStr)
         {
             var t = lsStr.Trim();
-            if (t == "0" || t == "0pt" || t == "0.0pt" || t == "0x" || t == "0%")
+            if (t == "0x" || t == "0%")
                 dropLineSpacingZero = true;
         }
 
@@ -277,19 +383,7 @@ public static partial class WordBatchEmitter
                 var side = $"{parts[0]}.{parts[1]}";
                 if (pbdrFold.TryGetValue(side, out var folded) && folded.style != null)
                 {
-                    // ParseBorderValue format: STYLE[;SIZE[;COLOR[;SPACE]]] — empties
-                    // for missing intermediates so positional parts stay aligned.
-                    var sz = folded.sz ?? "";
-                    var col = folded.color ?? "";
-                    var sp = folded.space ?? "";
-                    var v = folded.style!;
-                    if (folded.sz != null || folded.color != null || folded.space != null)
-                        v += ";" + sz;
-                    if (folded.color != null || folded.space != null)
-                        v += ";" + col;
-                    if (folded.space != null)
-                        v += ";" + sp;
-                    result[key] = v;
+                    result[key] = FoldBorderValue(folded);
                 }
                 continue;
             }
@@ -305,17 +399,7 @@ public static partial class WordBatchEmitter
                 var bside = $"{bparts[0]}.{bparts[1]}";
                 if (borderFold.TryGetValue(bside, out var folded) && folded.style != null)
                 {
-                    var sz = folded.sz ?? "";
-                    var col = folded.color ?? "";
-                    var sp = folded.space ?? "";
-                    var v = folded.style!;
-                    if (folded.sz != null || folded.color != null || folded.space != null)
-                        v += ";" + sz;
-                    if (folded.color != null || folded.space != null)
-                        v += ";" + col;
-                    if (folded.space != null)
-                        v += ";" + sp;
-                    result[key] = v;
+                    result[key] = FoldBorderValue(folded);
                 }
                 continue;
             }
@@ -414,5 +498,41 @@ public static partial class WordBatchEmitter
         var bounded = pt < 0.5 ? 0.5 : 4000.0;
         clamped = bounded.ToString(System.Globalization.CultureInfo.InvariantCulture) + "pt";
         return true;
+    }
+
+    // BUG-DUMP-R36-1: fold a captured border tuple into ParseBorderValue's
+    // positional form STYLE[;SIZE[;COLOR[;SPACE[;SHADOW[;FRAME]]]]]. A trailing
+    // segment is only emitted when it (or a later segment) is present, so plain
+    // borders keep the legacy 4-field (or shorter) shape and never gain a
+    // spurious shadow="false"/frame="false" on replay. Empty intermediates keep
+    // positional alignment.
+    // BUG-DUMP-R41-2: theme linkage (themeColor/themeShade/themeTint) is
+    // appended as backward-compatible `key=val` tail segments AFTER the
+    // positional fields. The Set-side ExtractThemeTail harvests any `=`-bearing
+    // segment, so a value with no theme keys keeps the exact legacy positional
+    // shape and a plain border round-trips byte-identically.
+    private static string FoldBorderValue(BorderFold f)
+    {
+        bool hasTheme = f.themeColor != null || f.themeShade != null || f.themeTint != null;
+        bool hasSz = f.sz != null, hasCol = f.color != null, hasSp = f.space != null,
+             hasSh = f.shadow != null, hasFr = f.frame != null;
+        var v = f.style!;
+        if (hasSz || hasCol || hasSp || hasSh || hasFr) v += ";" + (f.sz ?? "");
+        if (hasCol || hasSp || hasSh || hasFr) v += ";" + (f.color ?? "");
+        if (hasSp || hasSh || hasFr) v += ";" + (f.space ?? "");
+        if (hasSh || hasFr) v += ";" + (f.shadow ?? "");
+        if (hasFr) v += ";" + (f.frame ?? "");
+        if (f.themeColor != null) v += ";themeColor=" + f.themeColor;
+        if (f.themeShade != null) v += ";themeShade=" + f.themeShade;
+        if (f.themeTint != null) v += ";themeTint=" + f.themeTint;
+        return v;
+    }
+
+    // BUG-DUMP-R41-2: border-side fold tuple. Promoted from an inline tuple
+    // type so the theme-linkage slots (themeColor/themeShade/themeTint) can be
+    // added without re-spelling the 9-field tuple at every use site.
+    private struct BorderFold
+    {
+        public string? style, sz, color, space, shadow, frame, themeColor, themeShade, themeTint;
     }
 }
