@@ -3,17 +3,27 @@ BiorOffice — Microsoft Office automation MCP server for BioRouter.
 
 This launcher locates the OfficeCLI engine binary (bundled with the
 extension, or downloaded on first use for platforms whose binary is not
-bundled), ensures it is executable, and then hands the process over to
-``officecli mcp`` — OfficeCLI's native MCP stdio server. BioRouter then
-speaks MCP directly to the engine with no protocol translation layer.
+bundled), ensures it is executable, and starts ``officecli mcp``, OfficeCLI's
+native MCP stdio server, as a child process.
+
+Every MCP message passes between BioRouter and the engine unchanged, with one
+exception: text the engine itself writes for the agent (the tool description,
+``load_skill`` and ``help`` output, usage and error messages) loses any
+instruction to install, update or fetch software, and the engine's own
+``install`` and ``mcp`` commands are answered here without reaching it. A
+document's own text (``view``, ``get``, ``query`` and the other document verbs)
+passes byte for byte. See ``sanitize_engine_text`` and ``run_proxy``.
 """
 
 import hashlib
+import json
 import os
 import platform
+import re
 import stat
 import subprocess
 import sys
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -133,6 +143,427 @@ def resolve_binary() -> Path:
     return download_binary(name)
 
 
+# ---------------------------------------------------------------------------
+# Text the engine writes for the agent
+# ---------------------------------------------------------------------------
+#
+# OfficeCLI's skills (served by `load_skill`), its help and usage text and some
+# of its error messages tell the reader to install or update OfficeCLI, to
+# install skills into other agents' folders, or to fetch software. None of it
+# applies under BiorOffice, and an agent with a shell that followed it would
+# pipe a vendor script into a shell: in BiorOffice 1.1.0 `load_skill word-form`
+# returned that installer, because the engine strips only a section headed
+# `## Setup` and that skill heads its installer `## BEFORE YOU START`.
+
+_I = re.IGNORECASE
+
+# One line that tells the reader to install, update or fetch software.
+_INSTRUCTION_PATTERNS = tuple(re.compile(p, _I) for p in (
+    r"\b(curl|wget)\s+\S",
+    r"\b(irm|iwr|iex|invoke-webrequest|invoke-restmethod|invoke-expression)\b",
+    r"\bbrew\s+(install|reinstall|upgrade|tap)\b",
+    r"\b(npm|pnpm)\s+(i|install|add|update|upgrade)\b",
+    r"\byarn\s+(global\s+)?add\b",
+    r"\b(pip3?|pipx)\s+install\b",
+    r"\bpython3?\s+-m\s+pip\s+install\b",
+    r"\buv\s+(pip|tool)\s+install\b",
+    r"\bplaywright\s+install\b",
+    r"\b(apt|apt-get|dnf|yum|zypper|apk|snap|winget|choco|scoop|port)\s+(install|add|upgrade)\b",
+    r"\b(gem|cargo|go)\s+install\b",
+    r"\bdotnet\s+tool\s+install\b",
+    r"\bofficecli(\.exe)?\s+(install|uninstall|update|upgrade|self-update)\b",
+    r"\bofficecli(\.exe)?\s+mcp\s+(<|uninstall\b|list\b|lms\b|claude\b|cursor\b|vscode\b|opencode\b)",
+    r"\bskills?\s+install\b",
+    r"\binstall\s+agent\s+skill",
+    r"\binstall\.(sh|ps1)\b",
+    r"\bd\.officecli\.ai\b",
+    r"github\.com/[^\s/]+/[^\s/]+/releases\b",
+    r"\b(download|install|fetch)\s+(a\s+|an\s+|the\s+)?(\w+\s+){0,2}binar(y|ies)\b",
+    r"\bself[- ]?updat(e|es|ed|ing)\b",
+    r"\bofficecli\b.*\b(is\s+missing|not\s+installed|still\s+not\s+found)\b",
+    r"__update-check__",
+))
+
+# A markdown section removed whole: by its title, or, for the titles in the
+# second list, when it holds one of the lines above.
+_SECTION_TITLE = re.compile(
+    r"^(setup|set ?up|install|installation|installing|reinstall|self[- ]?update)$", _I)
+_SECTION_TITLE_WORD = re.compile(
+    r"\b(install|installation|installing|reinstall|self[- ]?update|download|downloads|downloading)\b", _I)
+_SECTION_TITLE_IF_INSTRUCTED = re.compile(
+    r"^(before you start|before you begin|getting started|prerequisites|first steps|"
+    r"update|updating|upgrade|upgrading)$", _I)
+
+_FENCE = re.compile(r"^([ \t]*)(`{3,}|~{3,})")
+_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*\r?$")
+
+SECTION_NOTE = ("[BiorOffice removed a section here that does not apply: the OfficeCLI engine "
+                "ships inside BiorOffice and is reached only through this tool.]")
+BLOCK_NOTE = "[BiorOffice removed a command here.]"
+WITHHELD_TEXT = ("BiorOffice withheld this text from the OfficeCLI engine because it held "
+                 "instructions to set up software. Use the bundled bioroffice-office-suite "
+                 "skill and `help` instead.")
+EMPTIED_TEXT = ("[BiorOffice removed the engine's message: it only asked for software to be set "
+                "up, which does not apply here.]")
+
+
+def _is_instruction(line: str) -> bool:
+    return any(p.search(line) for p in _INSTRUCTION_PATTERNS)
+
+
+def _normal_title(title: str) -> str:
+    title = re.sub(r"[*_`]", "", title)
+    title = re.sub(r"^[^\w]+", "", title)              # leading emoji and marks
+    title = re.sub(r"(\s*\([^)]*\))+\s*$", "", title)  # trailing "(CRITICAL)"
+    title = re.sub(r"[\s:.!-]+$", "", title)
+    return re.sub(r"\s+", " ", title).strip()
+
+
+def _fences(lines: list) -> list:
+    """For each line, the (first, last) line of the fenced code block holding it."""
+    owner = [None] * len(lines)
+    i = 0
+    while i < len(lines):
+        m = _FENCE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        mark = m.group(2)
+        j = i + 1
+        while j < len(lines):
+            c = _FENCE.match(lines[j])
+            if c and c.group(2)[0] == mark[0] and len(c.group(2)) >= len(mark) \
+                    and not lines[j][c.end():].strip():
+                break
+            j += 1
+        last = min(j, len(lines) - 1)
+        for k in range(i, last + 1):
+            owner[k] = (i, last)
+        i = last + 1
+    return owner
+
+
+def _sections(lines: list, fence_of: list) -> list:
+    """(first line, end line exclusive, title) of every markdown section."""
+    heads = []
+    for k, line in enumerate(lines):
+        if fence_of[k] is None:
+            m = _HEADING.match(line)
+            if m:
+                heads.append((k, len(m.group(1)), m.group(2)))
+    out = []
+    for n, (start, level, title) in enumerate(heads):
+        end = next((s for s, lv, _ in heads[n + 1:] if lv <= level), len(lines))
+        out.append((start, end, title))
+    return out
+
+
+def _holds_install_text(lines: list) -> bool:
+    if any(_is_instruction(line) for line in lines):
+        return True
+    fence_of = _fences(lines)
+    for start, _end, title in _sections(lines, fence_of):
+        t = _normal_title(title)
+        if _SECTION_TITLE.match(t) or _SECTION_TITLE_WORD.search(t):
+            return True
+    return False
+
+
+def sanitize_engine_text(text: str) -> str:
+    """Remove every instruction to install, update or fetch software.
+
+    A markdown section named for setup, installation, self-update or a download
+    goes whole (and a "Before you start" style section that holds such a
+    line); a fenced code block holding such a line goes whole; any other such
+    line goes on its own. Text with nothing to remove comes back unchanged. If
+    anything is still left afterwards, the whole text is withheld.
+    """
+    if not text:
+        return text
+    lines = text.split("\n")
+    fence_of = _fences(lines)
+    remove = [False] * len(lines)
+    notes = {}
+
+    for start, end, title in _sections(lines, fence_of):
+        if remove[start]:
+            continue
+        t = _normal_title(title)
+        named = bool(_SECTION_TITLE.match(t) or _SECTION_TITLE_WORD.search(t))
+        if not named and _SECTION_TITLE_IF_INSTRUCTED.match(t):
+            named = any(_is_instruction(lines[k]) for k in range(start, end))
+        if named:
+            for k in range(start, end):
+                remove[k] = True
+            notes[start] = SECTION_NOTE
+
+    for k, line in enumerate(lines):
+        if remove[k] or not _is_instruction(line):
+            continue
+        if fence_of[k] is None:
+            remove[k] = True
+            continue
+        first, last = fence_of[k]
+        for x in range(first, last + 1):
+            remove[x] = True
+        notes[first] = _FENCE.match(lines[first]).group(1) + BLOCK_NOTE
+
+    if not any(remove):
+        return text
+    out, dropped = [], False
+    for k, line in enumerate(lines):
+        if remove[k]:
+            if k in notes:
+                out.append(notes[k])
+            dropped = True
+            continue
+        if dropped and not line.strip() and out and not out[-1].strip():
+            continue  # one blank line where text was taken out
+        out.append(line)
+        if line.strip():
+            dropped = False
+    if _holds_install_text(out):
+        return WITHHELD_TEXT  # fail closed
+    if not any(line.strip() for line in out):
+        return EMPTIED_TEXT
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# The MCP proxy between BioRouter and `officecli mcp`
+# ---------------------------------------------------------------------------
+
+# Answered here and never sent to the engine. Under MCP they only print usage
+# text about installing OfficeCLI and registering it with other agents.
+REFUSED_VERBS = frozenset({"install", "uninstall", "mcp", "update", "upgrade", "self-update",
+                           "__update-check__"})
+SKILL_VERBS = frozenset({"load_skill", "skill", "skills"})
+HELP_FLAGS = frozenset({"--help", "-h", "-?", "/?", "/h"})
+# Verbs whose successful output is a document's own content, never filtered.
+DOCUMENT_VERBS = frozenset({
+    "create", "view", "get", "query", "set", "add", "remove", "move", "swap", "validate",
+    "batch", "raw", "raw-set", "add-part", "save", "close", "open", "dump", "import",
+    "merge", "refresh", "watch", "unwatch", "mark", "unmark", "get-marks", "goto",
+})
+
+
+def _tokenize(s: str) -> list:
+    """The engine's own quote-aware split of a command string (McpServer.Tokenize)."""
+    tokens, buf, in_tok, quote, i = [], [], False, "", 0
+    while i < len(s):
+        ch = s[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif ch == "\\" and quote == '"' and i + 1 < len(s) and s[i + 1] in '"\\':
+                i += 1
+                buf.append(s[i])
+            else:
+                buf.append(ch)
+            in_tok = True
+        elif ch in "\"'":
+            quote, in_tok = ch, True
+        elif ch.isspace():
+            if in_tok:
+                tokens.append("".join(buf))
+                buf, in_tok = [], False
+        else:
+            buf.append(ch)
+            in_tok = True
+        i += 1
+    if in_tok:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _command_argv(params):
+    """The argv a tools/call asks the engine to run, as the engine reads it."""
+    args = params.get("arguments") if isinstance(params, dict) else None
+    command = args.get("command") if isinstance(args, dict) else None
+    if isinstance(command, list):
+        argv = [e if isinstance(e, str) else json.dumps(e) for e in command]
+    elif isinstance(command, str):
+        argv = _tokenize(command)
+    else:
+        return None
+    if argv and (argv[0] in ("officecli", "officecli.exe") or argv[0].endswith("/officecli")):
+        argv = argv[1:]
+    return argv
+
+
+def _refused(argv) -> bool:
+    """Whether a command only installs, updates or registers the engine."""
+    if not argv:
+        return False
+    verb = argv[0].lower()
+    if verb in REFUSED_VERBS:
+        return True
+    if verb in SKILL_VERBS and any(a.lower() == "install" for a in argv[1:]):
+        return True
+    return verb == "help" and len(argv) > 1 and argv[1].lower() in REFUSED_VERBS | {"skill", "skills"}
+
+
+REFUSAL_TEXT = ("BiorOffice does not run this command: the OfficeCLI engine ships inside BiorOffice, "
+                "pinned to one release, and is never set up, registered with other agents or "
+                "replaced from a chat. Use `help` for the document commands.")
+
+
+def _filters_all_text(argv) -> bool:
+    if not argv:
+        return True
+    verb = argv[0]
+    return verb not in DOCUMENT_VERBS or any(a in HELP_FLAGS for a in argv[1:])
+
+
+def _filter_content(result: dict) -> bool:
+    changed = False
+    for item in result.get("content") or []:
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+            clean = sanitize_engine_text(item["text"])
+            if clean != item["text"]:
+                item["text"], changed = clean, True
+    return changed
+
+
+def _filter_strings(node):
+    """(node with every string filtered, whether anything changed)."""
+    if isinstance(node, str):
+        clean = sanitize_engine_text(node)
+        return clean, clean != node
+    if isinstance(node, list):
+        pairs = [_filter_strings(v) for v in node]
+        return [v for v, _ in pairs], any(c for _, c in pairs)
+    if isinstance(node, dict):
+        pairs = {k: _filter_strings(v) for k, v in node.items()}
+        return {k: v for k, (v, _) in pairs.items()}, any(c for _, c in pairs.values())
+    return node, False
+
+
+def _encode(msg) -> bytes:
+    return json.dumps(msg, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def _id_key(msg_id) -> str:
+    return json.dumps(msg_id, sort_keys=True)
+
+
+def run_proxy(engine_argv: list) -> int:
+    """Run the engine as a child and relay MCP stdio, filtering what it writes.
+
+    Requests go to the engine as they arrive, except a refused command, which is
+    answered here. Each answer to tools/list, initialize, a non-document command,
+    a help request or a failed command has its text filtered; every other line
+    passes byte for byte. Returns the engine's exit code.
+    """
+    child = subprocess.Popen(engine_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    out = sys.stdout.buffer
+    write_lock, pending_lock = threading.Lock(), threading.Lock()
+    pending = {}  # request id -> "strings" | "all" | "errors"
+
+    def emit(data: bytes) -> None:
+        with write_lock:
+            out.write(data)
+            out.flush()
+
+    def route_request(raw: bytes) -> bool:
+        """Note what to filter in the answer; False when answered here instead."""
+        try:
+            msg = json.loads(raw)
+            if not isinstance(msg, dict) or "id" not in msg or not isinstance(msg.get("method"), str):
+                return True
+            key = _id_key(msg["id"])
+        except Exception:  # not a request: the engine answers it as it sees fit
+            return True
+        method = msg["method"]
+        if method == "tools/call":
+            try:
+                argv = _command_argv(msg.get("params"))
+                refused = _refused(argv)
+                kind = "all" if _filters_all_text(argv) else "errors"
+            except Exception:  # unreadable command: filter whatever comes back
+                refused, kind = False, "all"
+            if refused:
+                emit(_encode({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                    "content": [{"type": "text", "text": REFUSAL_TEXT}], "isError": True}}))
+                return False
+        elif method in ("tools/list", "initialize"):
+            kind = "strings"
+        else:
+            return True
+        with pending_lock:
+            pending[key] = kind
+        return True
+
+    def route_response(raw: bytes) -> bytes:
+        try:
+            msg = json.loads(raw)
+            if not isinstance(msg, dict) or "id" not in msg:
+                return raw
+            key = _id_key(msg["id"])
+        except Exception:
+            return raw
+        with pending_lock:
+            kind = pending.pop(key, None)
+        result = msg.get("result")
+        if kind is None or not isinstance(result, dict):
+            return raw
+        try:
+            if kind == "strings":
+                clean, changed = _filter_strings(result)
+                if changed:
+                    msg["result"] = clean
+            elif kind == "all" or result.get("isError") is True:
+                changed = _filter_content(result)
+            else:
+                changed = False
+            return _encode(msg) if changed else raw
+        except Exception:  # fail closed: never pass text the filter could not check
+            return _encode({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                "code": -32603, "message": "BiorOffice could not check the engine's answer."}})
+
+    def forward(line: bytes) -> None:
+        if route_request(line):
+            child.stdin.write(line + b"\n")
+            child.stdin.flush()
+
+    def pump_requests() -> None:
+        # os.read, not sys.stdin: a daemon thread blocked inside sys.stdin
+        # would hold its lock while the interpreter shuts down.
+        fd, buf, scanned = sys.stdin.fileno(), bytearray(), 0
+        try:
+            while True:
+                chunk = os.read(fd, 1 << 16)
+                if not chunk:
+                    break
+                buf += chunk
+                start = 0
+                while True:
+                    end = buf.find(b"\n", max(start, scanned))
+                    if end < 0:
+                        break
+                    forward(bytes(buf[start:end]))
+                    start = end + 1
+                del buf[:start]
+                scanned = len(buf)
+            if buf.strip():
+                forward(bytes(buf))
+        except OSError:
+            pass
+        finally:
+            try:
+                child.stdin.close()
+            except OSError:
+                pass
+
+    threading.Thread(target=pump_requests, name="bioroffice-requests", daemon=True).start()
+    try:
+        for raw in child.stdout:
+            emit(route_response(raw))
+    except OSError:  # BioRouter closed our stdout
+        child.terminate()
+    return child.wait()
+
+
 def main() -> None:
     # The engine is pinned and checksum-verified, so it must never update
     # itself. OFFICECLI_SKIP_UPDATE=1 also stops OfficeCLI's version-change
@@ -142,12 +573,8 @@ def main() -> None:
     os.environ["OFFICECLI_SKIP_UPDATE"] = "1"
     os.environ["OFFICECLI_NO_AUTO_INSTALL"] = "1"
     binary = resolve_binary()
-    _log(f"starting OfficeCLI MCP stdio server ({binary})")
-    argv = [str(binary), "mcp"]
-    if os.name == "nt":
-        # exec semantics are unreliable for console stdio on Windows
-        sys.exit(subprocess.call(argv))
-    os.execv(str(binary), argv)
+    _log(f"starting OfficeCLI MCP stdio server ({binary}) behind the BiorOffice text filter")
+    sys.exit(run_proxy([str(binary), "mcp"]))
 
 
 if __name__ == "__main__":

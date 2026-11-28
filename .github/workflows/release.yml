@@ -30,6 +30,8 @@ jobs:
             exit 1
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: No install, update or download text reaches the agent
+        run: python3 -m unittest discover -s tests -v
       - name: Build (checks versions, the engine pin and the notice files)
         run: bash scripts/build_brxt.sh
       - name: The bundle carries OfficeCLI's LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt

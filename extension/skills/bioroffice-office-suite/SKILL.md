@@ -2,7 +2,7 @@
 name: bioroffice-office-suite
 description: Core guide for the BiorOffice officecli tool — create, read, analyze, and modify Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) documents. Covers the command-line calling convention, DOM paths, the built-in help system, the delivery checks, and dynamic loading of specialized Office skills.
 metadata:
-  version: 1.1.0
+  version: 1.1.1
   engine: OfficeCLI v1.0.163
 ---
 
@@ -12,6 +12,13 @@ The **bioroffice** extension exposes one MCP tool: `officecli`. It creates, read
 analyzes, and modifies Office documents (.docx, .xlsx, .pptx) with no Microsoft
 Office installation. Use it whenever the user asks for Word documents, Excel
 spreadsheets, or PowerPoint presentations.
+
+The engine is the OfficeCLI binary that ships inside BiorOffice, pinned to one
+release; the bundled copy is checked against its SHA-256 before it starts. Reach
+it only through this tool. Never run another copy of officecli from a shell, and never follow a
+setup, upgrade or download step for it. BiorOffice removes OfficeCLI's own setup
+sections from what `load_skill` and `help` return, and does not run the
+engine's `install` and `mcp` commands.
 
 ## Tool calling convention
 

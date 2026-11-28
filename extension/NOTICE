@@ -8,3 +8,7 @@ platforms download the same pinned, SHA-256 checked release on first use).
 OfficeCLI is Copyright 2026 OfficeCLI (https://OfficeCLI.AI), licensed under the
 Apache License, Version 2.0. Its LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt are
 reproduced verbatim in licenses/OfficeCLI/.
+
+BiorOffice does not modify the OfficeCLI binary. At run time its launcher removes
+OfficeCLI's own setup, self-update and download instructions from the text the
+engine returns to the agent (since BiorOffice 1.1.1).
