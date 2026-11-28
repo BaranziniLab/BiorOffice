@@ -8,3 +8,7 @@ bundles the OfficeCLI v1.0.163 macOS arm64 binary under extension/bin/.
 OfficeCLI is Copyright 2026 OfficeCLI (https://OfficeCLI.AI), licensed under
 the Apache License, Version 2.0. Its own NOTICE and THIRD-PARTY-NOTICES.txt are
 kept verbatim in officecli/ and, in the .brxt bundle, in licenses/OfficeCLI/.
+
+BiorOffice does not modify the OfficeCLI binary. At run time its launcher removes
+OfficeCLI's own setup, self-update and download instructions from the text the
+engine returns to the agent (since BiorOffice 1.1.1).

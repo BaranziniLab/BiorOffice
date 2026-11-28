@@ -25,6 +25,9 @@ after bumping the pinned OfficeCLI engine.
       officecli skill files it finds installed for other agents in the home folder)
 - [ ] Each `skills/<slug>/SKILL.md` starts with `---` YAML frontmatter
       containing single-line `name:` and `description:`
+- [ ] `python3 -m unittest discover -s tests -v` passes: no bundled skill and no
+      text the engine returns (tool description, every `load_skill`, help, usage,
+      errors) holds an install, update or download instruction
 - [ ] `scripts/build_brxt.sh` succeeds and prints `BRXT structure OK`
 - [ ] The `.brxt` zip has `manifest.json`, `README.md`, `pyproject.toml` at
       the archive **root** and a `src/` directory (BioRouter rejects it otherwise)
@@ -60,7 +63,7 @@ after bumping the pinned OfficeCLI engine.
       (`ENABLE_PLAYWRIGHT=true`, CDP port; or `just dev-ui-playwright`)
 - [ ] Extensions tab → **Add Extension** opens the .brxt modal
 - [ ] Selecting `bioroffice.brxt` shows the manifest preview card
-      (BiorOffice, 1.1.0) and **Skills included** listing all 4 skills
+      (BiorOffice, 1.1.1) and **Skills included** listing all 4 skills
 - [ ] Configure step shows the one **optional** env var; **Install
       Extension** is enabled without entering anything
 - [ ] Install completes: modal closes, toast "Extension installed and enabled",
@@ -107,8 +110,32 @@ after bumping the pinned OfficeCLI engine.
 
 | Checklist | Automated by |
 | --- | --- |
-| 1 + 2 | `scripts/build_brxt.sh` (structure, versions, pins, notices) + `scripts/functional_test.py` (27 checks: tool surface, dynamic skills, PPTX, DOCX, XLSX with formula readback, OpenXML validation, no `~/.officecli` state) + `scripts/check_skill_examples.py` (every skill example) |
+| 1 + 2 | `tests/test_engine_text.py` (no install, update or download text in any bundled skill or anything the engine returns; the proxy) + `scripts/build_brxt.sh` (structure, versions, pins, notices) + `scripts/functional_test.py` (27 checks: tool surface, dynamic skills, PPTX, DOCX, XLSX with formula readback, OpenXML validation, no `~/.officecli` state) + `scripts/check_skill_examples.py` (every skill example) |
 | 3 + 4 | `e2e/bioroffice-install.spec.ts` (Playwright, 9 tests: GUI install, disk/config assertions, skills tab, live agent chat creating a .pptx) |
+
+## Verification record, v1.1.1 (2026-11-28)
+
+Run on macOS arm64 against this tree and the bundle `build_brxt.sh` built from it
+(OfficeCLI v1.0.163, unchanged), each with a throwaway `HOME`:
+
+- `tests/test_engine_text.py`: written first and run on the 1.1.0 code, where it
+  failed (the live run showed `load_skill word-form` returning the installer,
+  the morph-ppt file list pointing at skill installs, and `install` and `help`
+  printing install usage). After the fix, **31 tests pass** on Python 3.15 and
+  3.10, the live engine tests included.
+- `build_brxt.sh` OK; the bundle holds the 1.1.1 manifest and launcher, the
+  binary with its unchanged SHA-256 (`12bbe7c3…cbe1`) and OfficeCLI's LICENSE,
+  NOTICE and THIRD-PARTY-NOTICES.txt byte for byte.
+- `functional_test.py`: **27/27 checks passed**, no `~/.officecli` state.
+- `check_skill_examples.py`: **62 examples, 0 failed**; the screenshot example
+  was held out of this local run because it starts the machine's own Chrome.
+- Biorouter 1.94.6 `biorouter extension install` into an isolated profile
+  installed and enabled the bundle, and the command it registered served
+  `load_skill word-form` with no install, update or download instruction and
+  refused `install`.
+- Not run for this release: the Playwright GUI specs, a live model session, and
+  Windows and Linux. The fix needs its own independent review before it is
+  tagged.
 
 ## Verification record — v1.1.0 (2026-11-22)
 
@@ -155,5 +182,10 @@ All four checklists were executed against BioRouter dev (v1.80.1, macOS arm64):
 - The launcher always sets `OFFICECLI_SKIP_UPDATE=1` and
   `OFFICECLI_NO_AUTO_INSTALL=1`: the engine is pinned and never updates or
   installs itself.
+- The launcher runs the engine as a child and filters the text the engine
+  writes for the agent (since 1.1.1): OfficeCLI's setup sections, skill-install
+  pointers and download commands never reach the agent, and `install`, `mcp` and
+  `skills install` are refused. A new OfficeCLI pin must pass
+  `tests/test_engine_text.py` before release.
 - `view screenshot` requires a headless browser on the host (Playwright /
   Chrome / Firefox); `view html` has no such dependency.

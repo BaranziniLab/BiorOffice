@@ -7,8 +7,11 @@ Microsoft Office installation.
 BiorOffice packages the open-source [OfficeCLI](https://github.com/iOfficeAI/OfficeCLI)
 engine (Apache-2.0) as a self-contained BioRouter extension (`.brxt`). The
 extension's entry point locates the bundled engine binary, restores its
-executable bit, and execs into `officecli mcp` — OfficeCLI's native MCP stdio
-server — so BioRouter talks to the engine directly.
+executable bit, and starts `officecli mcp`, OfficeCLI's native MCP stdio server,
+as a child. It relays every MCP message, removes any instruction to install,
+update or fetch software from the text the engine writes for the agent, and
+answers the engine's `install` and `mcp` commands itself; a document's own text
+passes byte for byte.
 
 ## What you get
 
@@ -23,7 +26,8 @@ server — so BioRouter talks to the engine directly.
   - `bioroffice-powerpoint` — slides, shapes, charts, transitions
 - **Dynamic specialized skills** loaded on demand by the agent via
   `load_skill` (word, academic-paper, word-form, pptx, pitch-deck, morph-ppt,
-  morph-ppt-3d, excel, financial-model, data-dashboard).
+  morph-ppt-3d, excel, financial-model, data-dashboard): OfficeCLI's own
+  skills, with their setup and download steps removed by the launcher.
 - **Pinned engine** (OfficeCLI v1.0.163) with SHA-256 verification;
   auto-download self-heal for platforms whose binary is not bundled. The
   engine never updates itself: the launcher always sets
@@ -48,7 +52,7 @@ runs `uv sync`, and registers the stdio extension
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `BIOROFFICE_OFFICECLI_PATH` | (empty) | Use a specific officecli binary instead of the bundled one |
+| `BIOROFFICE_OFFICECLI_PATH` | (empty) | Use a specific officecli binary instead of the bundled one. That binary is not checked against the pinned SHA-256; the launcher still filters its text and refuses its `install` and `mcp` commands |
 
 ## Requirements
 

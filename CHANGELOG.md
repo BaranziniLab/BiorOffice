@@ -1,5 +1,43 @@
 # Changelog
 
+## v1.1.1 (2026-11-28)
+
+Security patch. `load_skill word-form` handed the agent OfficeCLI's installer: a
+vendor script piped into a shell, its PowerShell twin, and advice to download the
+binary by hand when a security policy blocks the script. OfficeCLI strips only a
+section headed `## Setup` from the skills it serves, and that skill heads its
+installer `## BEFORE YOU START (CRITICAL)`. Found by the BAAM skill triage security
+review of OfficeCLI's word-form skill (2026-11-27).
+
+- The launcher no longer hands its process over to `officecli mcp`. It runs the
+  engine as a child, relays MCP stdio, and removes every instruction to install,
+  update or fetch software from the text the engine writes for the agent: the
+  tool description, `load_skill` output (skills and reference files), `help` and
+  usage text, and error messages. A setup, installation, self-update or download
+  section goes whole, a code block that fetches or installs goes whole, and any
+  other such line goes on its own; text that still held one afterwards would be
+  withheld whole. A document's own text (`view`, `get`, `query` and the other
+  document verbs) passes byte for byte.
+- What that removes today: the setup section of all ten OfficeCLI skills,
+  word-form's included; the skill-install pointers in the reference file lists
+  and in `help`; the screenshot hint that told the agent to install Playwright;
+  morph-ppt-3d's model search and download commands; and the install, skills and
+  MCP registration lines of `help`.
+- `install`, `mcp`, `skills install` and `help` for them are answered by the
+  launcher and never reach the engine.
+- `bioroffice-office-suite` now says the engine is reached only through the tool
+  and is never set up, upgraded or downloaded.
+- New `tests/test_engine_text.py` (stdlib only) holds every bundled skill, the
+  vendored OfficeCLI skills run through the filter, the proxy against a stand-in
+  engine, and, where the engine is bundled, every text the real engine returns
+  (tool description, all ten skills, reference files, help, usage, refusals) to
+  one list of forbidden instructions. The release workflow runs it before it
+  builds.
+- OfficeCLI itself is unchanged: the same v1.0.163 binary and SHA-256 pins, the
+  same vendored source, and OfficeCLI's LICENSE, NOTICE and
+  THIRD-PARTY-NOTICES.txt kept verbatim. The rewrite of the bundled skills, a
+  word-forms skill and the rest of that review's hardening are planned for 1.2.0.
+
 ## v1.1.0 (2026-11-22)
 
 - OfficeCLI engine v1.0.108 to v1.0.163: `RELEASE_TAG`, the six SHA-256 pins
