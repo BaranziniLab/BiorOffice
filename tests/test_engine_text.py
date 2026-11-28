@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import queue
+import random
 import re
 import subprocess
 import sys
@@ -49,10 +50,19 @@ FORBIDDEN = {
     "npm global install": re.compile(r"(?i)\bnpm\s+(i|install)\b[^\n]*\s(-g|--global)\b"),
     "pip install": re.compile(r"(?i)\b(pip3?|pipx|python3?\s+-m\s+pip|uv\s+pip)\s+install\b"),
     "playwright install": re.compile(r"(?i)\bplaywright\s+install\b"),
+    # Also as the engine names itself in a usage line: officecli-mac-arm64, officecli-win-x64.exe.
     "officecli install, update or registration": re.compile(
-        r"(?i)\bofficecli(\.exe)?\s+(install|uninstall|update|upgrade|self-update|skills?\s+install|"
-        r"mcp\s+(<target>|uninstall|lms|claude|cursor|vscode|opencode))\b"),
+        r"(?i)\bofficecli(-(mac|linux|win)-(arm64|x64))?(\.exe)?\s+(install|uninstall|update|upgrade|self-update|"
+        r"skills?\s+(install|\[options\]|<agent>)|"
+        r"mcp\s+(<target>|\[options\]|uninstall|lms|claude|cursor|vscode|opencode))\b"),
     "skills install": re.compile(r"(?i)\bskills?\s+install\b"),
+    # The agents OfficeCLI installs itself into or registers with: the `install`, `mcp` and
+    # `skills` usage ends with one ("Targets: claude, copilot, ...").
+    "agent target list": re.compile(
+        r"(?im)^[ \t]*(targets|agents)[ \t]*:[^\n]*\b(claude|copilot|codex|cursor|vscode|opencode)\b"),
+    "MCP client registration": re.compile(
+        r"(?i)\b(un)?register(/unregister)?\s+officecli\b|\bregistration\s+status\b|"
+        r"\bregister\b[^\n]*\bmcp\s+client"),
     "vendor installer script": re.compile(r"(?i)\binstall\.(sh|ps1)\b|d\.officecli\.ai/install"),
     "release download pointer": re.compile(r"(?i)github\.com/[^\s/]+/[^\s/]+/releases\b"),
     "download or install a binary": re.compile(r"(?i)\b(download|install)\s+(a\s+|the\s+)?(\w+\s+)?binar(y|ies)\b"),
@@ -153,6 +163,84 @@ def isolated_env(tmp: Path) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# The engine's install, registration and update commands, however they are spelled
+# ---------------------------------------------------------------------------
+#
+# The engine parses a command with System.CommandLine. Before the name of one of its
+# commands it takes its global options (--json [true|false], -h, --help, -?, /?, /h,
+# --version), directives ([suggest]), response files (@file) and, as an error that
+# does not stop it, any word it does not know; its help command matches a topic in
+# any case. BiorOffice 1.1.1 read only the first word, so all of these reached the
+# engine, which printed its install usage and the agents it installs into.
+
+REPORTED_SPELLINGS = ["--json install", "-h install", "--json help install", "--json mcp claude",
+                      "--json skills install pptx", "OfficeCLI install claude", "OFFICECLI install claude"]
+
+REFUSED_CORES = [
+    ["install"], ["install", "claude"], ["install", "all"], ["uninstall", "cursor"], ["mcp"],
+    ["mcp", "claude"], ["mcp", "list"], ["mcp", "uninstall", "vscode"], ["mcp-serve"], ["update"],
+    ["upgrade"], ["self-update"], ["__update-check__"], ["skills", "install"], ["skills", "install", "pptx"],
+    ["skill", "install", "word", "claude"], ["help", "install"], ["help", "mcp"], ["help", "skills"],
+    ["help", "skill"], ["help", "docx", "install"], ["help", "install", "docx"], ["help", "--json", "install"],
+    ["install", "--help"], ["mcp", "-h"], ["skills", "--help"], ["skills", "-h"], ["skills", "/?"],
+]
+ENGINE_NAMES = [[], ["officecli"], ["OfficeCLI"], ["OFFICECLI"], ["officecli.exe"], ["OfficeCli.EXE"],
+                ["/usr/local/bin/officecli"], ["/opt/tools/OfficeCLI"], ["C:\\Tools\\OfficeCLI.exe"],
+                ["officecli-mac-arm64"], ["officecli-win-x64.exe"], ["~/.local/bin/officecli"]]
+LEADING = [[], ["--json"], ["--json", "true"], ["--json", "False"], ["--json=true"], ["--json:false"], ["-h"],
+           ["--help"], ["-?"], ["/?"], ["/h"], ["--version"], ["[suggest]"], ["[diagram]"], ["--json", "-h"],
+           ["-h", "--json"], ["--"], ["foo"], ["docx"], ["--json", "--version"]]
+SPACES = [" ", "  ", "\t", " \t ", "\u00a0", "\u3000"]
+
+
+def _recase(word: str, rng) -> str:
+    return rng.choice([word, word.upper(), word.title(), "".join(
+        c.upper() if rng.random() < 0.5 else c for c in word)])
+
+
+def refused_spellings(count: int, seed: int = 1121) -> list:
+    """The reported spellings, then `count` generated ones; every one must be refused."""
+    rng = random.Random(seed)
+    out = list(REPORTED_SPELLINGS)
+    for _ in range(count):
+        argv = (rng.choice(ENGINE_NAMES) + rng.choice(LEADING)
+                + [_recase(w, rng) for w in rng.choice(REFUSED_CORES)])
+        if rng.random() < 0.5:
+            out.append(argv)
+        else:
+            words = [f'"{w}"' if rng.random() < 0.15 and "\\" not in w else w for w in argv]
+            out.append(rng.choice(SPACES).join(words) + rng.choice(["", " ", "\n"]))
+    return out
+
+
+def served_commands(doc: str) -> list:
+    """Document and help commands that hold such a word but must still reach the engine."""
+    return [["view", doc, "text"], f"--json view {doc} text", ["officecli", "get", doc, "/body", "--json"],
+            ["add", doc, "/body", "--type", "paragraph", "--prop", "text=install the update"],
+            ["set", doc, "/body/p[1]", "--prop", "text=mcp"], ["query", doc, "p:contains(install)"],
+            ["view", doc, "text", "install"], ["set", doc, "row[2]", "--prop", "@height=25"],
+            "help", "help docx", "help docx add chart", "load_skill word", "--version", "skills list",
+            ["~/.local/bin/officecli", "skills"]]
+
+
+def early_dispatch_usage() -> dict:
+    """The usage text the engine prints for `install`, `mcp`, `skills` and `load_skill`, and the
+    one-line help of its install, mcp and skills commands, read from the vendored source."""
+    src = ROOT / "officecli" / "src" / "officecli"
+    string = r'"((?:[^"\\]|\\.)*)"'
+    text = (src / "CommandBuilder.Help.cs").read_text()
+    table = text[text.index("EarlyDispatchHelp ="):]
+    usage = {name: "\n".join(re.findall(string, body))
+             for name, body in re.findall(r'\["([\w-]+)"\]\s*=\s*new\[\]\s*\{(.*?)\n\s*\},', table, re.S)}
+    stubs = (src / "CommandBuilder.IntegrationStubs.cs").read_text()
+    for name, blurb in re.findall(r'\["(\w+)"\]\s*=\s*' + string, stubs):
+        usage[f"{name} --help"] = (f"Description:\n  {blurb}\n\nUsage:\n  officecli-mac-arm64 {name} [options]\n\n"
+                                   "Options:\n  -?, -h, --help  Show help and usage information")
+    assert {"install", "mcp", "skills", "load_skill", "install --help", "mcp --help"} <= set(usage), usage.keys()
+    return usage
+
+
+# ---------------------------------------------------------------------------
 # What ships as text in the bundle
 # ---------------------------------------------------------------------------
 
@@ -189,6 +277,15 @@ class BundledSkillsTest(unittest.TestCase):
         self.assertTrue(forbidden_hits("- or install the whole tree to disk: `officecli skills install pptx`"))
         self.assertTrue(forbidden_hits("Run `npm i -g officecli` then `brew install officecli`"))
         self.assertEqual(forbidden_hits("### Sections and page setup\nNo Office installation needed."), [])
+        # What the engine's install, mcp and skills usage left behind in BiorOffice 1.1.1.
+        usage = early_dispatch_usage()
+        for verb, label in (("install", "agent target list"), ("mcp", "agent target list"),
+                            ("mcp", "MCP client registration"), ("skills", "agent target list")):
+            self.assertIn(label, {hit.split(":", 1)[0] for hit in forbidden_hits(usage[verb])}, verb)
+        self.assertTrue(forbidden_hits("Usage:\n  officecli-mac-arm64 install [options]"))
+        self.assertTrue(forbidden_hits("  mcp  Start the MCP stdio server, or register/unregister officecli "
+                                       "with an MCP client."))
+        self.assertEqual(forbidden_hits("Targets: 3 charts, one per sheet\nPrefixes auto-registered."), [])
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +374,19 @@ class FilterTest(unittest.TestCase):
         self.assertNotIn("Windows", out)
         self.assertIn("## Use", out)
 
+    def test_the_engines_install_and_registration_usage_is_withheld(self):
+        # The launcher refuses these commands, but if a path it does not know still reaches
+        # the engine, the usage text and the list of agents it installs into must not pass.
+        for name, text in early_dispatch_usage().items():
+            with self.subTest(usage=name):
+                out = self.sanitize(text)
+                self.assertEqual(forbidden_hits(out), [])
+                self.assertNotIn("claude", out.lower())
+        out = self.sanitize(early_dispatch_usage()["install"])
+        self.assertEqual(out, self.cli.EMPTIED_TEXT)  # no "Usage:" left on its own
+        load_skill = self.sanitize(early_dispatch_usage()["load_skill"])
+        self.assertIn("officecli load_skill <name> --path <relpath>", load_skill)
+
     def test_code_blocks_with_a_fetch_are_dropped_whole(self):
         text = ("## Models\n\n1. Khronos sample:\n   ```bash\n   # direct\n"
                 "   curl -L -o model.glb \"https://example.org/Fox.glb\"\n   ```\n2. Ask the person.\n")
@@ -332,18 +442,40 @@ class ProxyTest(unittest.TestCase):
         self.assertTrue(is_error)
         self.assertEqual(forbidden_hits(text), [])
 
+    def engine_commands(self):
+        """Every command the stand-in engine was asked to run."""
+        if not self.log.exists():
+            return []
+        calls = [json.loads(line) for line in self.log.read_text().splitlines() if line.strip()]
+        return [c["params"]["arguments"]["command"] for c in calls if c.get("method") == "tools/call"]
+
     def test_install_and_registration_verbs_never_reach_the_engine(self):
-        for command in ("install", ["officecli", "install", "claude"], "mcp claude", "skills install pptx",
-                        ["skill", "install"], "help install", "help mcp", "help skills", "install --help"):
+        explicit = ["install", ["officecli", "install", "claude"], "mcp claude", "skills install pptx",
+                    ["skill", "install"], "help install", "help mcp", "help skills", "install --help",
+                    "help --json install", "help docx install", "INSTALL", "Help Skills", "-h skills",
+                    "skills -h", "officecli-mac-arm64 help mcp", "C:\\Tools\\OfficeCLI.exe install claude",
+                    "@/tmp/commands.rsp", "help @/tmp/topic.rsp", "--json @/tmp/commands.rsp",
+                    "[suggest] install", "-- install", "help\u3000install", ["", "install"], "\uff29NSTALL",
+                    "--json skills", "foo skills", "officecli-mac-arm64 skills", "OfficeCLI skills list", "Skills"]
+        for command in refused_spellings(400) + explicit:
             with self.subTest(command=command):
                 text, is_error = self.client.call(command)
                 self.assertTrue(is_error)
-                self.assertIn("BiorOffice", text)
-                self.assertEqual(forbidden_hits(text), [])
+                self.assertEqual(text, self.cli_refusal)
         self.client.call("create /a.docx")  # the engine is still answering
-        self.assertTrue(self.engine_saw("/a.docx"))
-        self.assertFalse(self.engine_saw("install"))
-        self.assertFalse(self.engine_saw("mcp claude"))
+        self.assertEqual(self.engine_commands(), ["create /a.docx"])
+
+    def test_document_and_help_commands_still_reach_the_engine(self):
+        commands = served_commands("/a.docx")
+        for command in commands:
+            with self.subTest(command=command):
+                msg = self.client.rpc("tools/call", {"name": "officecli", "arguments": {"command": command}})
+                self.assertNotIn(self.cli_refusal, json.dumps(msg))
+        self.assertEqual(self.engine_commands(), commands)
+
+    @property
+    def cli_refusal(self):
+        return _load_cli().REFUSAL_TEXT
 
     def test_string_ids_notifications_and_bad_lines(self):
         msg = self.client.rpc("tools/call", {"name": "officecli", "arguments": {"command": "load_skill x"}},
@@ -448,12 +580,59 @@ class LiveEngineTest(unittest.TestCase):
             self.assertIn(kept, text)
 
     def test_install_and_registration_verbs(self):
-        for command in ("install", "install claude", "skills install", "skills install pptx",
-                        "mcp claude", "mcp list"):
+        rsp = self.tmp / "commands.rsp"
+        rsp.write_text("install claude\n")
+        explicit = ["install", "install claude", "skills install", "skills install pptx", "mcp claude",
+                    "mcp list", "help --json install", "help docx install", "help INSTALL", "-h skills",
+                    "-? skills install", "/? install", "/h install", "--version install", "[suggest] install",
+                    f"{ENGINE} help mcp", f"@{rsp}", f"--json @{rsp}", f"help @{rsp}", "--json skills",
+                    "docx skills", f"{ENGINE.name} skills"]
+        refusal = _load_cli().REFUSAL_TEXT
+        for command in refused_spellings(150) + explicit:
             with self.subTest(command=command):
                 text, is_error = self.client.call(command)
                 self.assertTrue(is_error, text[:300])
+                self.assertEqual(text, refusal)
                 self.assertEqual(forbidden_hits(text), [])
+
+    def test_document_and_help_commands_are_not_refused(self):
+        doc = str(self.tmp / "served.docx")
+        self.client.call(["create", doc])
+        refusal = _load_cli().REFUSAL_TEXT
+        for command in served_commands(doc):
+            with self.subTest(command=command):
+                text, _ = self.client.call(command)
+                self.assertNotEqual(text, refusal)
+                self.assertEqual(forbidden_hits(text), [])
+        # A leading --json still runs a document verb, so its answer is the document's own text.
+        self.client.call(["add", doc, "/body", "--type", "paragraph", "--prop", "text=Run pip install numpy first"])
+        text, is_error = self.client.call(["--json", "view", doc, "text"])
+        self.assertFalse(is_error, text[:300])
+        self.assertTrue(json.loads(text)["success"])
+        self.assertIn("Run pip install numpy first", text)
+
+    def test_the_engines_own_install_text_is_withheld_if_it_is_reached(self):
+        # Ask the engine itself, with no launcher in front, for every text that lists the
+        # agents it installs into, and run what it prints through the launcher's filter.
+        tmp = Path(tempfile.mkdtemp(prefix="bioroffice-bare-engine-"))
+        rsp = tmp / "commands.rsp"
+        rsp.write_text("install claude\n")
+        env = isolated_env(tmp)
+        env.update({"OFFICECLI_SKIP_UPDATE": "1", "OFFICECLI_NO_AUTO_INSTALL": "1"})
+        engine = McpClient([str(ENGINE), "mcp"], env, timeout=120)
+        sanitize = _load_cli().sanitize_engine_text
+        try:
+            for command in REPORTED_SPELLINGS + ["--json help mcp", "--json help skills", "help docx install",
+                                                 "-h skills", "-h", "--help", "INSTALL", f"@{rsp}",
+                                                 "--json skills", "foo skills"]:
+                with self.subTest(command=command):
+                    raw, _ = engine.call(command)
+                    self.assertEqual(forbidden_hits(sanitize(raw)), [])
+            raw, _ = engine.call("--json install")
+            self.assertIn("agent target list", {h.split(":", 1)[0] for h in forbidden_hits(raw)})
+        finally:
+            engine.close()
+        self.assertEqual(sorted(p.name for p in tmp.iterdir()), ["commands.rsp"])
 
     def test_documents_still_work(self):
         doc = str(self.tmp / "report.docx")
