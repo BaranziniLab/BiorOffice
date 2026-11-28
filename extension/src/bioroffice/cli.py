@@ -10,7 +10,8 @@ Every MCP message passes between BioRouter and the engine unchanged, with one
 exception: text the engine itself writes for the agent (the tool description,
 ``load_skill`` and ``help`` output, usage and error messages) loses any
 instruction to install, update or fetch software, and the engine's own
-``install`` and ``mcp`` commands are answered here without reaching it. A
+``install``, ``mcp`` and ``skills install`` commands and their help are
+answered here without reaching it, however they are spelled. A
 document's own text (``view``, ``get``, ``query`` and the other document verbs)
 passes byte for byte. See ``sanitize_engine_text`` and ``run_proxy``.
 """
@@ -24,6 +25,7 @@ import stat
 import subprocess
 import sys
 import threading
+import unicodedata
 import urllib.request
 from pathlib import Path
 
@@ -157,6 +159,13 @@ def resolve_binary() -> Path:
 
 _I = re.IGNORECASE
 
+_OFFICECLI = r"\bofficecli(-(mac|linux|win)-(arm64|x64))?(\.exe)?"
+# The agents OfficeCLI's install, mcp and skills commands write into (its usage
+# lists them as targets).
+_AGENTS = (r"claude|copilot|codex|cursor|windsurf|vscode|opencode|openclaw|nanobot|zeroclaw|"
+           r"hermes|minimax|lm studio|dsh")
+_AGENT = re.compile(r"\b(" + _AGENTS + r")\b", _I)
+
 # One line that tells the reader to install, update or fetch software.
 _INSTRUCTION_PATTERNS = tuple(re.compile(p, _I) for p in (
     r"\b(curl|wget)\s+\S",
@@ -171,8 +180,16 @@ _INSTRUCTION_PATTERNS = tuple(re.compile(p, _I) for p in (
     r"\b(apt|apt-get|dnf|yum|zypper|apk|snap|winget|choco|scoop|port)\s+(install|add|upgrade)\b",
     r"\b(gem|cargo|go)\s+install\b",
     r"\bdotnet\s+tool\s+install\b",
-    r"\bofficecli(\.exe)?\s+(install|uninstall|update|upgrade|self-update)\b",
-    r"\bofficecli(\.exe)?\s+mcp\s+(<|uninstall\b|list\b|lms\b|claude\b|cursor\b|vscode\b|opencode\b)",
+    # The engine names itself officecli, or by its file (officecli-mac-arm64) in a usage line.
+    _OFFICECLI + r"\s+(install|uninstall|update|upgrade|self-update)\b",
+    _OFFICECLI + r"\s+mcp\s+(<|\[|uninstall\b|list\b|lms\b|claude\b|cursor\b|vscode\b|opencode\b)",
+    _OFFICECLI + r"\s+skills?\s+(<|\[)",
+    # Registering the engine with other agents' MCP clients.
+    r"\b(un)?register(/unregister)?\s+officecli\b",
+    r"\b(un)?regist(er|ers|ered|ering|ration)\b.*\bmcp\s+clients?\b",
+    r"\bregistration\s+status\b",
+    # The list of agents the engine installs into or registers with ("Targets: claude, ...").
+    r"^\s*(targets|agents)\s*:.*\b(" + _AGENTS + r")\b",
     r"\bskills?\s+install\b",
     r"\binstall\s+agent\s+skill",
     r"\binstall\.(sh|ps1)\b",
@@ -194,6 +211,7 @@ _SECTION_TITLE_IF_INSTRUCTED = re.compile(
     r"^(before you start|before you begin|getting started|prerequisites|first steps|"
     r"update|updating|upgrade|upgrading)$", _I)
 
+_LABEL = re.compile(r"^\s*(usage|description|options|arguments|commands)\s*:\s*$", _I)
 _FENCE = re.compile(r"^([ \t]*)(`{3,}|~{3,})")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*\r?$")
 
@@ -208,7 +226,10 @@ EMPTIED_TEXT = ("[BiorOffice removed the engine's message: it only asked for sof
 
 
 def _is_instruction(line: str) -> bool:
-    return any(p.search(line) for p in _INSTRUCTION_PATTERNS)
+    if any(p.search(line) for p in _INSTRUCTION_PATTERNS):
+        return True
+    # A line naming three or more of those agents lists install targets.
+    return len({m.group(1).lower() for m in _AGENT.finditer(line)}) >= 3
 
 
 def _normal_title(title: str) -> str:
@@ -324,8 +345,8 @@ def sanitize_engine_text(text: str) -> str:
             dropped = False
     if _holds_install_text(out):
         return WITHHELD_TEXT  # fail closed
-    if not any(line.strip() for line in out):
-        return EMPTIED_TEXT
+    if not any(line.strip() and not _LABEL.match(line) for line in out):
+        return EMPTIED_TEXT  # nothing left but blank lines and labels such as "Usage:"
     return "\n".join(out)
 
 
@@ -335,16 +356,27 @@ def sanitize_engine_text(text: str) -> str:
 
 # Answered here and never sent to the engine. Under MCP they only print usage
 # text about installing OfficeCLI and registering it with other agents.
-REFUSED_VERBS = frozenset({"install", "uninstall", "mcp", "update", "upgrade", "self-update",
-                           "__update-check__"})
-SKILL_VERBS = frozenset({"load_skill", "skill", "skills"})
+REFUSED_VERBS = frozenset({"install", "uninstall", "mcp", "mcp-serve", "update", "upgrade",
+                           "self-update", "__update-check__"})
+# `skills install` installs skills into other agents' folders; `skills` alone
+# lists them, and `load_skill` reads one.
+SKILL_VERBS = frozenset({"skill", "skills"})
+# The engine's help option (System.CommandLine's, on its root command) and its
+# help command.
 HELP_FLAGS = frozenset({"--help", "-h", "-?", "/?", "/h"})
-# Verbs whose successful output is a document's own content, never filtered.
+HELP_WORDS = HELP_FLAGS | {"help"}
+# Commands whose successful output is a document's own content, never filtered.
+# Each is a command of the engine's parser (CommandBuilder.BuildRootCommand at
+# the pinned commit), spelled exactly as the parser matches it.
 DOCUMENT_VERBS = frozenset({
     "create", "view", "get", "query", "set", "add", "remove", "move", "swap", "validate",
     "batch", "raw", "raw-set", "add-part", "save", "close", "open", "dump", "import",
     "merge", "refresh", "watch", "unwatch", "mark", "unmark", "get-marks", "goto",
 })
+# How a command may name the engine itself: officecli, officecli.exe, the
+# bundled file (officecli-mac-arm64, officecli-win-x64.exe) or a path to one,
+# in any case.
+_ENGINE_NAME = re.compile(r"officecli(-(mac|linux|win)-(arm64|x64))?(\.exe)?", _I)
 
 
 def _tokenize(s: str) -> list:
@@ -377,7 +409,13 @@ def _tokenize(s: str) -> list:
 
 
 def _command_argv(params):
-    """The argv a tools/call asks the engine to run, as the engine reads it."""
+    """The argv a tools/call asks the engine to run, as the engine reads it.
+
+    Like the engine (McpServer.ExtractArgv), this drops one leading `officecli`,
+    `officecli.exe` or `.../officecli`. Any other spelling of the engine's name
+    stays in place, and the engine's parser takes it for a word it does not
+    know; `_refused` reads past it the same way.
+    """
     args = params.get("arguments") if isinstance(params, dict) else None
     command = args.get("command") if isinstance(args, dict) else None
     if isinstance(command, list):
@@ -391,16 +429,58 @@ def _command_argv(params):
     return argv
 
 
+def _fold(word: str) -> str:
+    """A word as a case-insensitive comparison sees it."""
+    return unicodedata.normalize("NFKC", word).casefold()
+
+
+def _is_engine_name(word: str) -> bool:
+    """Whether a word names the engine itself, in any case and as a Unix or Windows path."""
+    return bool(_ENGINE_NAME.fullmatch(re.split(r"[\\/]", word)[-1]))
+
+
 def _refused(argv) -> bool:
-    """Whether a command only installs, updates or registers the engine."""
+    """Whether a command would reach the engine's install, registration or
+    self-update commands, or their help, however it is spelled.
+
+    The engine parses a command with System.CommandLine (McpServer.RunCliRaw).
+    Until it reads the name of one of its commands it is at the top level,
+    where it takes its global options (`--json [true|false]`, `-h`, `--help`,
+    `-?`, `/?`, `/h`, `--version`), directives such as `[suggest]`, response
+    files (`@file`, whose words it splices in) and, as an error that does not
+    stop it, any word it does not know, such as `OfficeCLI` or
+    `C:\\Tools\\officecli.exe`. So `--json install`, `-h install` and
+    `OfficeCLI install claude` all reach `install`. Its help command matches a
+    topic in any case and in any position (`help --json INSTALL`,
+    `help docx install`).
+
+    So every word at the top level is read here, compared case-insensitively:
+    an install, registration or update verb or a response file is refused
+    there; and help (the `help` command or a help option) or `skills` is
+    refused together with any later such verb, response file, or `skills`
+    (after help) or help (after `skills`). `skills` is served only as the
+    first word, where the engine answers it before its parser (a skill list);
+    anywhere else its parser runs its own `skills` command, which prints how to
+    install skills into other agents, so it is refused. A document verb ends
+    the top level: every word after it belongs to that command, so document
+    text such as `--prop text=install` is never refused.
+    """
     if not argv:
         return False
-    verb = argv[0].lower()
-    if verb in REFUSED_VERBS:
-        return True
-    if verb in SKILL_VERBS and any(a.lower() == "install" for a in argv[1:]):
-        return True
-    return verb == "help" and len(argv) > 1 and argv[1].lower() in REFUSED_VERBS | {"skill", "skills"}
+    words = [_fold(token) for token in argv]
+    for i, (token, word) in enumerate(zip(argv, words)):
+        if word in REFUSED_VERBS or word.startswith("@"):
+            return True
+        if word in SKILL_VERBS and not (i == 0 and token in SKILL_VERBS):
+            return True
+        if word in HELP_WORDS or word in SKILL_VERBS:
+            later = words[i + 1:]
+            partner = SKILL_VERBS if word in HELP_WORDS else HELP_WORDS
+            return any(w in REFUSED_VERBS or w in partner or w.startswith("@") for w in later)
+        # The engine serves `load_skill` itself, before its parser, when it is the first word.
+        if token in DOCUMENT_VERBS or (i == 0 and token == "load_skill"):
+            return False
+    return False
 
 
 REFUSAL_TEXT = ("BiorOffice does not run this command: the OfficeCLI engine ships inside BiorOffice, "
@@ -408,11 +488,31 @@ REFUSAL_TEXT = ("BiorOffice does not run this command: the OfficeCLI engine ship
                 "replaced from a chat. Use `help` for the document commands.")
 
 
-def _filters_all_text(argv) -> bool:
+def _document_verb(argv):
+    """The document verb a command runs, or None when it runs anything else.
+
+    Words the engine reads before the verb without changing what it runs are
+    skipped: a name for the engine itself and its `--json` option (with an
+    optional true or false). A help option anywhere makes it help.
+    """
     if not argv:
-        return True
-    verb = argv[0]
-    return verb not in DOCUMENT_VERBS or any(a in HELP_FLAGS for a in argv[1:])
+        return None
+    i = 1 if _is_engine_name(argv[0]) else 0
+    while i < len(argv):
+        if argv[i] == "--json":
+            i += 2 if i + 1 < len(argv) and argv[i + 1].lower() in ("true", "false") else 1
+        elif argv[i].startswith(("--json=", "--json:")):
+            i += 1
+        else:
+            break
+    if i < len(argv) and argv[i] in DOCUMENT_VERBS \
+            and not any(_fold(a) in HELP_FLAGS for a in argv[i + 1:]):
+        return argv[i]
+    return None
+
+
+def _filters_all_text(argv) -> bool:
+    return _document_verb(argv) is None
 
 
 def _filter_content(result: dict) -> bool:

@@ -10,8 +10,9 @@ extension's entry point locates the bundled engine binary, restores its
 executable bit, and starts `officecli mcp`, OfficeCLI's native MCP stdio server,
 as a child. It relays every MCP message, removes any instruction to install,
 update or fetch software from the text the engine writes for the agent, and
-answers the engine's `install` and `mcp` commands itself; a document's own text
-passes byte for byte.
+answers the engine's `install`, `mcp` and `skills install` commands and their
+help itself, however a command spells them; a document's own text passes byte
+for byte.
 
 ## What you get
 
@@ -52,7 +53,7 @@ runs `uv sync`, and registers the stdio extension
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `BIOROFFICE_OFFICECLI_PATH` | (empty) | Use a specific officecli binary instead of the bundled one. That binary is not checked against the pinned SHA-256; the launcher still filters its text and refuses its `install` and `mcp` commands |
+| `BIOROFFICE_OFFICECLI_PATH` | (empty) | Use a specific officecli binary instead of the bundled one. That binary is not checked against the pinned SHA-256; the launcher still filters its text and refuses its `install`, `mcp` and `skills install` commands |
 
 ## Requirements
 

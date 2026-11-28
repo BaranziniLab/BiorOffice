@@ -1,5 +1,51 @@
 # Changelog
 
+## v1.1.2 (2026-11-28)
+
+Security patch. BiorOffice 1.1.1 refused OfficeCLI's install and registration
+commands only when a command began with them. The engine's parser reads past its
+global options, directives, response files and words it does not know before it
+picks a command, and its help matches a topic in any case and position, so
+`--json install`, `-h install`, `--json help install`, `--json mcp claude`,
+`--json skills install pptx`, `OfficeCLI install claude` and
+`OFFICECLI install claude` all reached it. Nothing was installed (under MCP these
+commands only print usage), but the usage reached the agent with the list of
+agents OfficeCLI installs itself into. Found by the independent review of the
+published 1.1.1 bundle (BAAM skill triage, 2026-11-28).
+
+- The launcher now reads every word the engine's parser reads before it picks a
+  command, compared case-insensitively: its global options (`--json [true|false]`,
+  `-h`, `--help`, `-?`, `/?`, `/h`, `--version`), directives such as `[suggest]`,
+  the engine's own name in any case or as a Unix or Windows path, and any other
+  word. An install, registration or update verb there, a response file (`@file`,
+  whose words the engine splices in), help together with one of those verbs or
+  with `skills` in any position (`help --json install`, `help docx install`), and
+  `skills` anywhere but as the first word (the engine's parser then prints how to
+  install skills into other agents) are answered by the launcher and never reach
+  the engine. Words after a document verb belong to that command, so a document
+  command that holds such a word (`--prop text=install`) still runs.
+- If a path the launcher does not know still reaches the engine, the filter now
+  also removes the list of agents OfficeCLI installs into or registers with, the
+  lines about registering it with MCP clients (one was in `help` and `--help`),
+  and usage lines that name the engine by its file
+  (`officecli-mac-arm64 install [options]`). A message left with only labels such
+  as `Usage:` becomes a short note.
+- A command with `--json` before a document verb (`--json view report.docx text`)
+  is now a document's own text and passes byte for byte. 1.1.1 filtered it as
+  engine text, which could cut a line out of its JSON.
+- `load_skill install` is no longer refused: `load_skill` only reads a skill, and
+  the engine answers that name with an unknown-skill error.
+- Tests: `ProxyTest` and `LiveEngineTest` hold the reported spellings and 400 and
+  150 generated ones (engine names and paths, global options, directives, case,
+  spacing, quotes, string and array forms) to the refusal, and check that document
+  and help commands holding such words still reach the engine. `FilterTest` runs
+  the engine's own install, mcp and skills usage, read from the vendored source,
+  through the filter, and a live test asks the bare engine for that text and
+  filters it. They failed on 1.1.1 (612 failures and 2 errors) and pass now.
+- OfficeCLI itself is unchanged: the same v1.0.163 binary and SHA-256 pins, the
+  same vendored source, and OfficeCLI's LICENSE, NOTICE and
+  THIRD-PARTY-NOTICES.txt kept verbatim.
+
 ## v1.1.1 (2026-11-28)
 
 Security patch. `load_skill word-form` handed the agent OfficeCLI's installer: a
@@ -24,7 +70,9 @@ review of OfficeCLI's word-form skill (2026-11-27).
   morph-ppt-3d's model search and download commands; and the install, skills and
   MCP registration lines of `help`.
 - `install`, `mcp`, `skills install` and `help` for them are answered by the
-  launcher and never reach the engine.
+  launcher when the command starts with them. Other spellings (a leading option
+  such as `--json`, or `OfficeCLI` in capitals) still reached the engine; 1.1.2
+  closes them.
 - `bioroffice-office-suite` now says the engine is reached only through the tool
   and is never set up, upgraded or downloaded.
 - New `tests/test_engine_text.py` (stdlib only) holds every bundled skill, the

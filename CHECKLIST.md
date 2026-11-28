@@ -63,7 +63,7 @@ after bumping the pinned OfficeCLI engine.
       (`ENABLE_PLAYWRIGHT=true`, CDP port; or `just dev-ui-playwright`)
 - [ ] Extensions tab → **Add Extension** opens the .brxt modal
 - [ ] Selecting `bioroffice.brxt` shows the manifest preview card
-      (BiorOffice, 1.1.1) and **Skills included** listing all 4 skills
+      (BiorOffice, 1.1.2) and **Skills included** listing all 4 skills
 - [ ] Configure step shows the one **optional** env var; **Install
       Extension** is enabled without entering anything
 - [ ] Install completes: modal closes, toast "Extension installed and enabled",
@@ -112,6 +112,37 @@ after bumping the pinned OfficeCLI engine.
 | --- | --- |
 | 1 + 2 | `tests/test_engine_text.py` (no install, update or download text in any bundled skill or anything the engine returns; the proxy) + `scripts/build_brxt.sh` (structure, versions, pins, notices) + `scripts/functional_test.py` (27 checks: tool surface, dynamic skills, PPTX, DOCX, XLSX with formula readback, OpenXML validation, no `~/.officecli` state) + `scripts/check_skill_examples.py` (every skill example) |
 | 3 + 4 | `e2e/bioroffice-install.spec.ts` (Playwright, 9 tests: GUI install, disk/config assertions, skills tab, live agent chat creating a .pptx) |
+
+## Verification record, v1.1.2 (2026-11-28)
+
+Run on macOS arm64 against this tree and the bundle `build_brxt.sh` built from it
+(OfficeCLI v1.0.163, unchanged), each with a throwaway `HOME`:
+
+- `tests/test_engine_text.py`: the new and extended tests were run first on the
+  1.1.1 launcher, where they failed (612 failures and 2 errors: every reported
+  spelling and the generated ones reached the engine, the engine's install, mcp
+  and skills usage kept its list of agents and its MCP registration lines, and a
+  leading `--json` cut a line out of a document's JSON). After the fix, **35 tests
+  pass** on Python 3.15, 3.12 and 3.11, the live engine tests included.
+- A fuzz of 9,000 random top-level commands (three seeds) against the bundled
+  engine: every command for which the engine printed its install, mcp or skills
+  usage is refused by the launcher, and no filtered answer kept any of that text.
+- `build_brxt.sh` OK, built into a scratch folder and again in place, with the
+  same SHA-256 (`c51ed93a…3608`); the bundle holds the 1.1.2 manifest, package,
+  skills and launcher, the binary with its unchanged SHA-256 (`12bbe7c3…cbe1`) and
+  OfficeCLI's LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt byte for byte.
+- `functional_test.py` on the extracted bundle (executable bit removed first):
+  **27/27 checks passed**, no `~/.officecli` state.
+- `check_skill_examples.py`: **63 examples, 0 failed**; the screenshot example
+  was held out of this local run because it starts the machine's own browser.
+- Biorouter 1.94.6 `biorouter extension install` into an isolated profile
+  installed and enabled the bundle; the command it registered refused all seven
+  reported spellings, served `load_skill word-form` and `--help` with no install,
+  download or registration text, and returned a `--json view` of a document with
+  the document's own text.
+- Not run for this release: the Playwright GUI specs, a live model session, and
+  Windows and Linux. The fix needs its own independent review before it is
+  tagged.
 
 ## Verification record, v1.1.1 (2026-11-28)
 
@@ -184,8 +215,9 @@ All four checklists were executed against BioRouter dev (v1.80.1, macOS arm64):
   installs itself.
 - The launcher runs the engine as a child and filters the text the engine
   writes for the agent (since 1.1.1): OfficeCLI's setup sections, skill-install
-  pointers and download commands never reach the agent, and `install`, `mcp` and
-  `skills install` are refused. A new OfficeCLI pin must pass
+  pointers, download commands and the list of agents it installs into never reach
+  the agent, and `install`, `mcp`, `skills install` and their help are refused in
+  any spelling (since 1.1.2; 1.1.1 read only the first word). A new OfficeCLI pin must pass
   `tests/test_engine_text.py` before release.
 - `view screenshot` requires a headless browser on the host (Playwright /
   Chrome / Firefox); `view html` has no such dependency.

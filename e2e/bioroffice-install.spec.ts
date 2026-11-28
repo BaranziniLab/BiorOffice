@@ -123,7 +123,7 @@ test.describe('BiorOffice .brxt — real install + agent usage', () => {
   test('3. Manifest preview shows name, version, and 4 bundled skills', async () => {
     const dialog = mainWindow.locator('[role="dialog"]');
     await expect(dialog.locator('text=BiorOffice').first()).toBeVisible();
-    await expect(dialog.locator('text=1.1.1').first()).toBeVisible();
+    await expect(dialog.locator('text=1.1.2').first()).toBeVisible();
     await expect(dialog.locator('text=Skills included').first()).toBeVisible({ timeout: 5000 });
     await expect(dialog.locator('text=bioroffice-office-suite').first()).toBeVisible();
     await mainWindow.screenshot({ path: 'test-results/bioroffice-3-skills-preview.png' });

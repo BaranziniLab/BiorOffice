@@ -34,8 +34,9 @@ BioRouter agent ──MCP (stdio)──► uv run --directory ~/.config/bioroute
 The launcher stays between BioRouter and the engine and relays every MCP message.
 It removes any instruction to install, update or fetch software from the text the
 engine writes for the agent (the tool description, `load_skill` and `help` output,
-usage and error messages), and answers the engine's `install` and `mcp` commands
-itself. A document's own text passes byte for byte.
+usage and error messages), and answers the engine's `install`, `mcp` and
+`skills install` commands and their help itself, however a command spells them. A
+document's own text passes byte for byte.
 
 - **One MCP tool, full surface** — `officecli` covers create / view / get /
   query / set / add / remove / move / swap / validate / batch / raw / help /
