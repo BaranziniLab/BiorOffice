@@ -2,7 +2,7 @@
 name: bioroffice-office-suite
 description: Core guide for the BiorOffice officecli tool — create, read, analyze, and modify Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) documents. Covers the command-line calling convention, DOM paths, the built-in help system, the delivery checks, and dynamic loading of specialized Office skills.
 metadata:
-  version: 1.1.2
+  version: 1.1.3
   engine: OfficeCLI v1.0.163
 ---
 

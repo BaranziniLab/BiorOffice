@@ -4,11 +4,85 @@ Copyright 2026 Baranzini Lab, University of California, San Francisco
 Licensed under the Apache License, Version 2.0.
 
 This repository vendors the OfficeCLI v1.0.163 source under officecli/ and
-bundles the OfficeCLI v1.0.163 macOS arm64 binary under extension/bin/.
-OfficeCLI is Copyright 2026 OfficeCLI (https://OfficeCLI.AI), licensed under
-the Apache License, Version 2.0. Its own NOTICE and THIRD-PARTY-NOTICES.txt are
-kept verbatim in officecli/ and, in the .brxt bundle, in licenses/OfficeCLI/.
+bundles a macOS arm64 OfficeCLI binary under extension/bin/; on other
+platforms the launcher is configured to download OfficeCLI v1.0.163 on first use
+and checks it against SHA-256. OfficeCLI's own LICENSE, NOTICE and
+THIRD-PARTY-NOTICES.txt are kept verbatim in officecli/ and, in the .brxt
+bundle, in licenses/OfficeCLI/.
 
-BiorOffice does not modify the OfficeCLI binary. At run time its launcher removes
-OfficeCLI's own setup, self-update and download instructions from the text the
-engine returns to the agent (since BiorOffice 1.1.1).
+BiorOffice does not modify the OfficeCLI binary. At run time its launcher
+removes OfficeCLI's own setup, self-update and download instructions from the
+text the engine returns to the agent (since BiorOffice 1.1.1). The four
+bundled skills (bioroffice-office-suite, bioroffice-word, bioroffice-excel and
+bioroffice-powerpoint) are the Baranzini Lab's own.
+
+Components
+
+This extension copies from, bundles, launches or depends on the components
+below, as each one's first line says. Each keeps its own copyright and licence.
+
+* OfficeCLI, version 1.0.163, bundled and launched at run time
+  https://github.com/iOfficeAI/OfficeCLI
+  Copyright 2026 OfficeCLI (https://OfficeCLI.AI)
+  Licence: Apache-2.0
+  Credit: OfficeCLI (iOfficeAI)
+  source vendored under officecli/ unmodified (BiorOffice v1.1.0 against OfficeCLI v1.0.163 at fecece3: 1220 of 1220 files identical), and the macOS arm64 binary bundled, with its LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt; other platforms download the same pinned release from OfficeCLI's GitHub release at first use, checked against SHA-256.
+
+  OfficeCLI's project declares the following packages and targets a
+  self-contained net10.0 publish. Its retained THIRD-PARTY-NOTICES.txt names
+  both packages and the .NET runtime under MIT terms.
+  - DocumentFormat.OpenXml 3.4.1. The MIT LICENSE at the Open XML SDK's
+    v3.4.1 commit (836b63532cd149a934f0ea9583c1a25f8a5d99d0) reads
+    "Copyright (c) .NET Foundation and Contributors". OfficeCLI's verbatim
+    third-party notice credits Microsoft Corporation.
+  - System.CommandLine 3.0.0-preview.2.26159.112. The exact NuGet package
+    metadata lists Microsoft as author, Microsoft Corporation for copyright,
+    and MIT as the licence expression. It points to dotnet/dotnet commit
+    17d11de66cf75b962995c81dd1235fae9aa5ece0. That repository's root MIT
+    licence and OfficeCLI's retained notice credit .NET Foundation and
+    Contributors.
+  OfficeCLI distribution evidence. The six pinned OfficeCLI binaries for macOS,
+  Linux and Windows on arm64 and x64 match the corresponding build artifact
+  members by SHA-256.
+  Build: https://github.com/iOfficeAI/OfficeCLI/actions/runs/44686201114
+  Source: https://github.com/iOfficeAI/OfficeCLI/commit/fecece3ee6054f419d2e8ecca899d7498142d417
+  OfficeCLI notices: https://github.com/iOfficeAI/OfficeCLI/blob/fecece3ee6054f419d2e8ecca899d7498142d417/THIRD-PARTY-NOTICES.txt
+
+  All six binaries report Microsoft.NETCore.App 10.0.15 and the corresponding
+  platform runtime pack at 10.0.15. Microsoft lists MIT terms for the .NET
+  source and the macOS and Linux product distributions. The two Windows
+  single-file binaries report the win-arm64 and win-x64 runtime packs.
+  Microsoft lists the .NET Library License for Windows product distributions
+  and specifies that it applies to the runtime in Windows single-file builds.
+  The Windows distribution also contains files under other terms as outlined
+  in Microsoft's Windows guidance.
+  .NET license information: https://github.com/dotnet/core/blob/main/license-information.md
+  Windows license information: https://github.com/dotnet/core/blob/main/license-information-windows.md
+  Windows .NET Library License (10.0.15): https://github.com/dotnet/runtime/blob/v10.0.15/src/installer/pkg/LICENSE-MSFT.TXT
+  Windows arm64 runtime pack: https://www.nuget.org/packages/Microsoft.NETCore.App.Runtime.win-arm64/10.0.15
+  Windows x64 runtime pack: https://www.nuget.org/packages/Microsoft.NETCore.App.Runtime.win-x64/10.0.15
+  Runtime MIT source licence: https://github.com/dotnet/runtime/blob/v10.0.15/LICENSE.TXT
+  Runtime third-party notices reference: https://github.com/dotnet/runtime/blob/v10.0.15/src/installer/pkg/THIRD-PARTY-NOTICES.TXT
+  OfficeCLI's retained notice credits .NET Foundation and Contributors.
+
+  All six dependency manifests list DocumentFormat.OpenXml and
+  DocumentFormat.OpenXml.Framework 3.4.1, System.CommandLine
+  3.0.0-preview.2.26159.112, and System.IO.Packaging 8.0.1. Each lists the matching
+  assembly filenames. The Open XML SDK licence and OfficeCLI's retained notice
+  record the distinct copyright statements above.
+  Open XML SDK licence: https://github.com/dotnet/Open-XML-SDK/blob/836b63532cd149a934f0ea9583c1a25f8a5d99d0/LICENSE
+  System.CommandLine package metadata: https://api.nuget.org/v3-flatcontainer/system.commandline/3.0.0-preview.2.26159.112/system.commandline.nuspec
+  System.CommandLine source licence: https://raw.githubusercontent.com/dotnet/dotnet/17d11de66cf75b962995c81dd1235fae9aa5ece0/LICENSE.TXT
+  NuGet lists System.IO.Packaging 8.0.1 as MIT. The .NET Runtime source licence
+  credits .NET Foundation and Contributors.
+  System.IO.Packaging 8.0.1 metadata: https://www.nuget.org/packages/System.IO.Packaging/8.0.1
+  .NET Runtime source licence reference: https://raw.githubusercontent.com/dotnet/runtime/81cabf2857a01351e5ab578947c7403a5b128ad1/LICENSE.TXT
+
+  Package contents, assembly byte attribution, the complete native component
+  inventory and the notices shipped in a future BiorOffice package require
+  separate verification.
+
+Sources, data and services, and the people behind them: the "Provenance and
+credits" section of README.md.
+
+Curated and organized by Wanjun Gu, Baranzini Lab, UCSF.

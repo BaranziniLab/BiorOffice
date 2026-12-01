@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.1.3 (2026-12-01)
+
+Provenance and credits patch. The launcher, its policy and the OfficeCLI engine
+are unchanged.
+
+- The root and bundled README.md gain a "Provenance and credits" section: the
+  credit line, the OfficeCLI source row (version, licence, credit and how it is
+  used), a note on the six pinned OfficeCLI binaries, what the lab changed, the
+  contributors and the curator.
+- The root and bundled NOTICE list OfficeCLI 1.0.163 as a component with its
+  copyright, licence and credit, the .NET runtime (10.0.15) and the
+  DocumentFormat.OpenXml, System.CommandLine and System.IO.Packaging versions
+  its six pinned binaries report, and the licences that apply to them,
+  including Microsoft's separate terms for the Windows runtime packs.
+- extension/manifest.json gains a `credits` block (origin, credit line and
+  curator). The version moves to 1.1.3 in the manifest, pyproject.toml, the
+  package and the four skills.
+- The release now publishes the tracked dist/bioroffice.brxt from the tagged
+  commit instead of a bundle rebuilt on the runner, so the public assets are the
+  reviewed bytes. Every entry of the tracked bundle carries one fixed timestamp.
+  The release run still builds the bundle from extension/ to check the versions,
+  the engine pin and the notice files, refuses to publish when the tracked
+  bundle's names, order, modes or contents differ from that build, and runs the
+  functional test and the skill examples on the tracked bundle itself.
+- OfficeCLI itself is unchanged: the same v1.0.163 binary and SHA-256 pins, the
+  same vendored source, and OfficeCLI's LICENSE, NOTICE and
+  THIRD-PARTY-NOTICES.txt kept verbatim.
+
 ## v1.1.2 (2026-11-28)
 
 Security patch. BiorOffice 1.1.1 refused OfficeCLI's install and registration
