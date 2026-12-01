@@ -2,7 +2,7 @@
   "name": "bioroffice",
   "display_name": "BiorOffice",
   "description": "Microsoft Office automation for BioRouter — create, read, and edit Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) documents through the bundled OfficeCLI engine. Self-contained: no Microsoft Office installation required.",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "entry_point": "bioroffice",
   "repository": "https://github.com/BaranziniLab/BiorOffice",
   "tools_count": 1,
@@ -33,5 +33,10 @@
       "name": "bioroffice-powerpoint",
       "description": "Create and edit PowerPoint presentations: slides, shapes, text styling, images, tables, charts, transitions, speaker notes"
     }
-  ]
+  ],
+  "credits": {
+    "origin": "third-party",
+    "line": "Runs OfficeCLI 1.0.163 by OfficeCLI (iOfficeAI) (Apache-2.0); extension by the Baranzini Lab.",
+    "curated_by": "Curated and organized by Wanjun Gu, Baranzini Lab, UCSF."
+  }
 }

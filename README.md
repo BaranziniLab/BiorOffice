@@ -76,6 +76,39 @@ python3 scripts/check_skill_examples.py <installed-ext-dir>  # every skill examp
 
 See [CHECKLIST.md](CHECKLIST.md) for the full validation procedure.
 
+## Provenance and credits
+
+Runs OfficeCLI 1.0.163 by OfficeCLI (iOfficeAI) (Apache-2.0); extension by the Baranzini Lab.
+
+The program below does the work; the Baranzini Lab wrote the extension around it.
+
+### Sources
+
+| Source | Version or commit | Licence | Credit and people | Use and what |
+| --- | --- | --- | --- | --- |
+| [OfficeCLI](https://github.com/iOfficeAI/OfficeCLI) | version 1.0.163 | Apache-2.0 | OfficeCLI (iOfficeAI) | bundled and launched at run time: source vendored under officecli/ unmodified (BiorOffice v1.1.0 against OfficeCLI v1.0.163 at fecece3: 1220 of 1220 files identical), and the macOS arm64 binary bundled, with its LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt; other platforms download the same pinned release from OfficeCLI's GitHub release at first use, checked against SHA-256. The OfficeCLI distribution notes below describe the six pinned binaries. |
+
+**OfficeCLI distribution.** The six pinned OfficeCLI 1.0.163 binaries cover arm64
+and x64 on macOS, Linux and Windows. Each matched the corresponding upstream
+build artifact by SHA-256. Their embedded configuration reports
+Microsoft.NETCore.App 10.0.15 and the matching platform runtime pack at 10.0.15.
+The dependency manifests list DocumentFormat.OpenXml and
+DocumentFormat.OpenXml.Framework 3.4.1, System.CommandLine
+3.0.0-preview.2.26159.112, and System.IO.Packaging 8.0.1, with corresponding
+assembly filenames. Microsoft identifies separate product-distribution terms
+for the Windows runtime packs. The build, licence and notice references are in
+[NOTICE](NOTICE).
+
+Changes for Biorouter: Packaging only: the lab wrote the extension (launcher, policy and packaging) around the program. The four bundled skills (bioroffice-office-suite, -word, -excel, -powerpoint at v1.1.0) are the lab's own: 0.4% to 6.3% of their six-word runs appear in OfficeCLI v1.0.163's SKILL.md and skills/officecli, officecli-docx, officecli-xlsx and officecli-pptx (measured 2026-11-27, fetch_round1.py).
+
+### Contributors
+
+- Wanjun Gu, Baranzini Lab, UCSF: author
+
+The copyright lines and licences of the components above are in `NOTICE`.
+
+Curated and organized by Wanjun Gu, Baranzini Lab, UCSF.
+
 ## License
 
 Extension code: Apache-2.0. Vendored OfficeCLI source and binaries:

@@ -63,7 +63,7 @@ after bumping the pinned OfficeCLI engine.
       (`ENABLE_PLAYWRIGHT=true`, CDP port; or `just dev-ui-playwright`)
 - [ ] Extensions tab → **Add Extension** opens the .brxt modal
 - [ ] Selecting `bioroffice.brxt` shows the manifest preview card
-      (BiorOffice, 1.1.2) and **Skills included** listing all 4 skills
+      (BiorOffice, 1.1.3) and **Skills included** listing all 4 skills
 - [ ] Configure step shows the one **optional** env var; **Install
       Extension** is enabled without entering anything
 - [ ] Install completes: modal closes, toast "Extension installed and enabled",
