@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.4 (2026-12-02)
+
+Naming patch. The launcher, its policy, the OfficeCLI engine and the bundled
+skills' text are unchanged.
+
+- The repository is now BaranziniLab/biorouter-office, following the one naming
+  convention for Biorouter extension repositories (biorouter-<name>). The display
+  name stays BiorOffice and the extension id stays bioroffice. GitHub redirects
+  the old BiorOffice address.
+- The root and bundled README.md open with the display name and the line "A
+  Biorouter extension for Microsoft Office documents."
+- extension/manifest.json points `repository` at the new address. The version
+  moves to 1.1.4 in the manifest, pyproject.toml, the package and the four
+  skills. The provenance section, NOTICE and licence text are unchanged.
+
 ## v1.1.3 (2026-12-01)
 
 Provenance and credits patch. The launcher, its policy and the OfficeCLI engine

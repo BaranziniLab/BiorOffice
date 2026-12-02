@@ -1,5 +1,7 @@
 # BiorOffice
 
+A Biorouter extension for Microsoft Office documents.
+
 **Microsoft Office automation for BioRouter.** Create, read, analyze, and edit
 Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) documents — with no
 Microsoft Office installation.
