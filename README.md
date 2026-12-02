@@ -1,5 +1,7 @@
 # BiorOffice
 
+A Biorouter extension for Microsoft Office documents.
+
 **Microsoft Office automation as a BioRouter extension.** BiorOffice packages
 the open-source [OfficeCLI](https://github.com/iOfficeAI/OfficeCLI) engine
 (Apache-2.0, by iOfficeAI) into a self-contained `.brxt` bundle that installs
