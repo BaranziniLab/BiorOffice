@@ -3,11 +3,13 @@
 
 Each ```json block line of the form {"command": ...} in extension/skills/*/SKILL.md
 is sent, in file order, to the extension's officecli tool, with /abs/ replaced by
-one empty scratch folder per skill (holding a generated figure.png). Any tool error fails.
+one empty scratch folder per skill (holding a generated figure.png). Each run
+creates and retains a unique directory under the optional scratch parent or the
+system temporary directory. Any tool error fails.
 Help and load_skill examples must return text. A screenshot example may fail only
 when the machine has no headless browser; that is reported, not counted.
 
-Usage: python3 scripts/check_skill_examples.py <extension-dir> [scratch-dir]
+Usage: python3 scripts/check_skill_examples.py <extension-dir> [scratch-parent]
 """
 
 from __future__ import annotations
@@ -23,8 +25,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from functional_test import MCP  # noqa: E402
 
 EXT_DIR = sys.argv[1]
-SCRATCH = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(tempfile.mkdtemp(prefix="bioroffice-skills-"))
-SCRATCH.mkdir(parents=True, exist_ok=True)
+SCRATCH_PARENT = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else Path(tempfile.gettempdir())
+SCRATCH_PARENT.mkdir(parents=True, exist_ok=True)
+SCRATCH = Path(tempfile.mkdtemp(prefix="bioroffice-skills-", dir=SCRATCH_PARENT))
 SKILLS = Path(__file__).resolve().parent.parent / "extension" / "skills"
 ORDER = [
     "bioroffice-office-suite",
@@ -63,12 +66,13 @@ def localize(value, folder: Path):
 
 
 def main() -> int:
+    print(f"Example files: {SCRATCH}")
     mcp = MCP(EXT_DIR)
     failures, skipped, count = [], [], 0
     try:
         for skill in ORDER:
             folder = SCRATCH / skill  # each skill's examples start from an empty folder
-            folder.mkdir(parents=True, exist_ok=True)
+            folder.mkdir()
             png(folder / "figure.png")
             for ex in examples(skill):
                 count += 1

@@ -68,8 +68,11 @@ biorouter extension install dist/bioroffice.brxt
 python3 -m unittest discover -s tests -v                # no install text reaches the agent
 scripts/build_brxt.sh                                   # → dist/bioroffice.brxt
 python3 scripts/functional_test.py <installed-ext-dir>  # 27-check MCP test suite
-python3 scripts/check_skill_examples.py <installed-ext-dir>  # JSON examples from all five bundled guides
+python3 scripts/check_skill_examples.py <installed-ext-dir> [scratch-parent]
 ```
+
+The example runner prints and retains a fresh output directory for each run. Use
+the optional scratch parent to keep runs under a location you choose.
 
 See [CHECKLIST.md](CHECKLIST.md) for the full validation procedure.
 
