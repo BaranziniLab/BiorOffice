@@ -28,6 +28,8 @@ for byte.
   - `bioroffice-word-forms` for fillable Word content controls
   - `bioroffice-excel` for local Excel workbooks
   - `bioroffice-powerpoint` for local PowerPoint decks
+  The source repository's example runner exercises JSON commands from all five
+  guides against the MCP tool with synthetic files.
 - **Pinned engine** (OfficeCLI v1.0.163) with SHA-256 verification;
   auto-download self-heal for platforms whose binary is not bundled. The
   engine never updates itself: the launcher always sets

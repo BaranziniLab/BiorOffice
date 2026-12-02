@@ -19,7 +19,7 @@ Office installation required**.
 | [`dist/bioroffice.brxt`](dist/) | The built, installable extension bundle |
 | [`scripts/build_brxt.sh`](scripts/build_brxt.sh) | Builds `dist/bioroffice.brxt` (plus `bioroffice-<version>.brxt` and `SHA256SUMS`) from `extension/` |
 | [`scripts/functional_test.py`](scripts/functional_test.py) | End-to-end MCP test: PPTX deck, rich DOCX, formula-heavy XLSX |
-| [`scripts/check_skill_examples.py`](scripts/check_skill_examples.py) | Runs every example in the four bundled skills through the real MCP tool |
+| [`scripts/check_skill_examples.py`](scripts/check_skill_examples.py) | Runs JSON examples from all five bundled guides through the real MCP tool with synthetic files |
 | [`tests/test_engine_text.py`](tests/test_engine_text.py) | Holds every bundled skill and every text the engine returns to the agent to a list of forbidden install, update and download instructions |
 | [`e2e/bioroffice-install.spec.ts`](e2e/) | Playwright spec that installs the .brxt through the real BioRouter GUI and has the live agent create a document |
 | [`CHECKLIST.md`](CHECKLIST.md) | Comprehensive install / validation / usage checklists |
@@ -68,7 +68,7 @@ biorouter extension install dist/bioroffice.brxt
 python3 -m unittest discover -s tests -v                # no install text reaches the agent
 scripts/build_brxt.sh                                   # → dist/bioroffice.brxt
 python3 scripts/functional_test.py <installed-ext-dir>  # 27-check MCP test suite
-python3 scripts/check_skill_examples.py <installed-ext-dir>  # every skill example
+python3 scripts/check_skill_examples.py <installed-ext-dir>  # JSON examples from all five bundled guides
 ```
 
 See [CHECKLIST.md](CHECKLIST.md) for the full validation procedure.

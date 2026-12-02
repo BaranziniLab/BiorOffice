@@ -26,7 +26,13 @@ EXT_DIR = sys.argv[1]
 SCRATCH = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(tempfile.mkdtemp(prefix="bioroffice-skills-"))
 SCRATCH.mkdir(parents=True, exist_ok=True)
 SKILLS = Path(__file__).resolve().parent.parent / "extension" / "skills"
-ORDER = ["bioroffice-office-suite", "bioroffice-word", "bioroffice-excel", "bioroffice-powerpoint"]
+ORDER = [
+    "bioroffice-office-suite",
+    "bioroffice-word",
+    "bioroffice-word-forms",
+    "bioroffice-excel",
+    "bioroffice-powerpoint",
+]
 
 
 def png(path: Path, w: int = 64, h: int = 48) -> None:
