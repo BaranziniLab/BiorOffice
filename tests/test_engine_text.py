@@ -247,7 +247,7 @@ def early_dispatch_usage() -> dict:
 class BundledSkillsTest(unittest.TestCase):
     def test_no_bundled_skill_holds_an_install_instruction(self):
         skills = sorted((EXT / "skills").glob("*/SKILL.md"))
-        self.assertEqual(len(skills), 4, skills)
+        self.assertEqual(len(skills), 5, skills)
         for path in skills:
             with self.subTest(skill=path.parent.name):
                 self.assertEqual(forbidden_hits(path.read_text()), [])
