@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.0
+
+- Revised the bundled Word, Excel and PowerPoint guides for local document review
+  and approved edits.
+- Added a Word Forms guide for standard fillable content controls.
+- Credited the pinned OfficeCLI sources for the adapted guides and documented the
+  changes in each guide.
+- Extended the example runner to all five guides and gave each run a separate
+  scratch directory.
+
 ## v1.1.4 (2026-12-02)
 
 Naming patch. The launcher, its policy, the OfficeCLI engine and the bundled

@@ -2,7 +2,7 @@
 name: bioroffice-word
 description: Create and edit rich-formatted Word (.docx) documents with the BiorOffice officecli tool — headings, styles, runs, tables, images, headers/footers, TOC, footnotes, hyperlinks, tracked changes, and find/replace.
 metadata:
-  version: 1.1.4
+  version: 1.2.0
   engine: OfficeCLI v1.0.163
 ---
 

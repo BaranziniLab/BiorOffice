@@ -2,7 +2,7 @@
 name: bioroffice-powerpoint
 description: Create and edit PowerPoint (.pptx) presentations with the BiorOffice officecli tool — slides, shapes, text styling, images, tables, charts, transitions, animations, and speaker notes.
 metadata:
-  version: 1.1.4
+  version: 1.2.0
   engine: OfficeCLI v1.0.163
 ---
 

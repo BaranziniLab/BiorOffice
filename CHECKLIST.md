@@ -53,8 +53,8 @@ after bumping the pinned OfficeCLI engine.
   - [ ] A `tools/call` `create` writes a real file
 - [ ] Functional suite passes (27 checks):
       `python3 scripts/functional_test.py <temp-dir>`
-- [ ] Every bundled skill example runs:
-      `python3 scripts/check_skill_examples.py <temp-dir>`
+- [ ] OfficeCLI JSON examples from all five bundled guides run:
+      `python3 scripts/check_skill_examples.py <extension-dir> [scratch-parent]`
 
 ## 3. Real BioRouter installation (GUI + state)
 
@@ -63,7 +63,7 @@ after bumping the pinned OfficeCLI engine.
       (`ENABLE_PLAYWRIGHT=true`, CDP port; or `just dev-ui-playwright`)
 - [ ] Extensions tab → **Add Extension** opens the .brxt modal
 - [ ] Selecting `bioroffice.brxt` shows the manifest preview card
-      (BiorOffice, 1.1.4) and **Skills included** listing all 4 skills
+      (BiorOffice, 1.2.0) and **Skills included** listing all five skills
 - [ ] Configure step shows the one **optional** env var; **Install
       Extension** is enabled without entering anything
 - [ ] Install completes: modal closes, toast "Extension installed and enabled",
