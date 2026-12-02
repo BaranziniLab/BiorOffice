@@ -22,15 +22,12 @@ for byte.
   command line (a string or a pre-split argv array), covering create / view /
   get / query / set / add / remove / move / swap / validate / batch / raw /
   help / load_skill / save across all three formats.
-- **Four bundled BioRouter skills**, auto-discovered when a session starts:
-  - `bioroffice-office-suite` — core grammar, paths, help system
-  - `bioroffice-word` — rich-formatted documents
-  - `bioroffice-excel` — formulas, pivots, charts, conditional formatting
-  - `bioroffice-powerpoint` — slides, shapes, charts, transitions
-- **Dynamic specialized skills** loaded on demand by the agent via
-  `load_skill` (word, academic-paper, word-form, pptx, pitch-deck, morph-ppt,
-  morph-ppt-3d, excel, financial-model, data-dashboard): OfficeCLI's own
-  skills, with their setup and download steps removed by the launcher.
+- **Bundled Biorouter skills**
+  - `bioroffice-office-suite` for command syntax, paths and help
+  - `bioroffice-word` for local Word documents
+  - `bioroffice-word-forms` for fillable Word content controls
+  - `bioroffice-excel` for local Excel workbooks
+  - `bioroffice-powerpoint` for local PowerPoint decks
 - **Pinned engine** (OfficeCLI v1.0.163) with SHA-256 verification;
   auto-download self-heal for platforms whose binary is not bundled. The
   engine never updates itself: the launcher always sets
@@ -87,7 +84,15 @@ assembly filenames. Microsoft identifies separate product-distribution terms
 for the Windows runtime packs. The build, licence and notice references are in
 [NOTICE](NOTICE).
 
-Changes for Biorouter: Packaging only: the lab wrote the extension (launcher, policy and packaging) around the program. The four bundled skills (bioroffice-office-suite, -word, -excel, -powerpoint at v1.1.0) are the lab's own: 0.4% to 6.3% of their six-word runs appear in OfficeCLI v1.0.163's SKILL.md and skills/officecli, officecli-docx, officecli-xlsx and officecli-pptx (measured 2026-11-27, fetch_round1.py).
+**Components.** The runtime is third-party OfficeCLI by iOfficeAI. The
+Word, Excel, PowerPoint and Word Forms guides adapt
+[`officecli-docx`](https://github.com/iOfficeAI/OfficeCLI/blob/fecece3ee6054f419d2e8ecca899d7498142d417/skills/officecli-docx/SKILL.md),
+[`officecli-xlsx`](https://github.com/iOfficeAI/OfficeCLI/blob/fecece3ee6054f419d2e8ecca899d7498142d417/skills/officecli-xlsx/SKILL.md),
+[`officecli-pptx`](https://github.com/iOfficeAI/OfficeCLI/blob/fecece3ee6054f419d2e8ecca899d7498142d417/skills/officecli-pptx/SKILL.md),
+and [`officecli-word-form`](https://github.com/iOfficeAI/OfficeCLI/blob/fecece3ee6054f419d2e8ecca899d7498142d417/skills/officecli-word-form/SKILL.md)
+for local BiorOffice review and editing. Each guide identifies its changes
+and source under Apache-2.0. OfficeCLI credits goworm in its upstream NOTICE.
+The wrapper and suite guide were made by the Baranzini Lab (Wanjun Gu, UCSF).
 
 ### Contributors
 
