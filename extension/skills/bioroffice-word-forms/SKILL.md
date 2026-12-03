@@ -29,13 +29,14 @@ and a human-readable alias. Keep its visible label next to the control.
 
 ## Add a local fillable field
 
-The sample creates a blank event form. Get approval for the output path and
-fields before sending the create and add commands.
+The sample creates an event form with the editable hint text “Enter event name”
+inside the content control. Get approval for the output path and fields before
+sending the create and add commands.
 
 ```json
 {"command": ["create", "/abs/event-form.docx"]}
 {"command": ["add", "/abs/event-form.docx", "/body", "--type", "paragraph", "--prop", "text=Event name"]}
-{"command": ["add", "/abs/event-form.docx", "/body", "--type", "sdt", "--prop", "type=text", "--prop", "tag=event_name", "--prop", "alias=Event name", "--prop", "placeholder=true"]}
+{"command": ["add", "/abs/event-form.docx", "/body", "--type", "sdt", "--prop", "type=text", "--prop", "tag=event_name", "--prop", "alias=Event name", "--prop", "text=Enter event name"]}
 {"command": ["save", "/abs/event-form.docx"]}
 {"command": ["get", "/abs/event-form.docx", "/body/sdt[1]", "--json"]}
 {"command": ["view", "/abs/event-form.docx", "forms"]}
@@ -47,7 +48,7 @@ fields before sending the create and add commands.
 Read back each control's type, tag, and alias. For a dropdown, check that every
 approved option appears in the intended order. A schema check cannot confirm
 that a control is fillable in the recipient's Word version. In a copy of the
-sample, locate the Event name control below its label, enter a synthetic value,
-then save and reopen it to confirm the value persisted. Check that the blank
-form marks the control as a placeholder and contains no sample value. Report
+sample, select only the hint text inside the Event name control. Replace the
+hint with a synthetic event name, then save and reopen the copy to confirm the
+replacement persisted. Keep event values out of the original template. Report
 any native Word check that is still pending.
