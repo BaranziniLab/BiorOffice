@@ -2,7 +2,7 @@
   "name": "bioroffice",
   "display_name": "BiorOffice",
   "description": "Microsoft Office automation for BioRouter — create, read, and edit Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) documents through the bundled OfficeCLI engine. Self-contained: no Microsoft Office installation required.",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "entry_point": "bioroffice",
   "repository": "https://github.com/BaranziniLab/biorouter-office",
   "tools_count": 1,
@@ -19,11 +19,15 @@
   "skills": [
     {
       "name": "bioroffice-office-suite",
-      "description": "Core guide for the BiorOffice officecli tool: command grammar, DOM paths, help system, and dynamic specialized-skill loading for Word, Excel, and PowerPoint"
+      "description": "Core guide for the BiorOffice officecli tool: command grammar, DOM paths, help and delivery checks"
     },
     {
       "name": "bioroffice-word",
       "description": "Create and edit rich-formatted Word documents: headings, styles, tables, images, headers/footers, TOC, footnotes, tracked changes"
+    },
+    {
+      "name": "bioroffice-word-forms",
+      "description": "Review or create local Word forms with standard fillable content controls"
     },
     {
       "name": "bioroffice-excel",
@@ -37,6 +41,7 @@
   "credits": {
     "origin": "third-party",
     "line": "Runs OfficeCLI 1.0.163 by OfficeCLI (iOfficeAI) (Apache-2.0); extension by the Baranzini Lab.",
+    "components": "Runtime: third-party OfficeCLI by iOfficeAI, with goworm credited in the upstream NOTICE. Word, Excel, PowerPoint and Word Forms guidance adapted from OfficeCLI at fecece3ee6054f419d2e8ecca899d7498142d417 under Apache-2.0. Wrapper and suite guide made by the Baranzini Lab (Wanjun Gu, UCSF).",
     "curated_by": "Curated and organized by Wanjun Gu, Baranzini Lab, UCSF."
   }
 }

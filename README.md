@@ -14,12 +14,12 @@ Office installation required**.
 
 | Path | Contents |
 |---|---|
-| [`extension/`](extension/) | The .brxt source: `manifest.json`, `pyproject.toml`, Python launcher (`src/bioroffice/`), bundled OfficeCLI binary (`bin/`), and 4 bundled skills (`skills/`) |
+| [`extension/`](extension/) | The .brxt source: `manifest.json`, `pyproject.toml`, Python launcher (`src/bioroffice/`), bundled OfficeCLI binary (`bin/`), and 5 bundled skills (`skills/`) |
 | [`officecli/`](officecli/) | Vendored OfficeCLI source code (upstream `iOfficeAI/OfficeCLI` tag `v1.0.163`, commit `fecece3e`, Apache-2.0) |
 | [`dist/bioroffice.brxt`](dist/) | The built, installable extension bundle |
 | [`scripts/build_brxt.sh`](scripts/build_brxt.sh) | Builds `dist/bioroffice.brxt` (plus `bioroffice-<version>.brxt` and `SHA256SUMS`) from `extension/` |
 | [`scripts/functional_test.py`](scripts/functional_test.py) | End-to-end MCP test: PPTX deck, rich DOCX, formula-heavy XLSX |
-| [`scripts/check_skill_examples.py`](scripts/check_skill_examples.py) | Runs every example in the four bundled skills through the real MCP tool |
+| [`scripts/check_skill_examples.py`](scripts/check_skill_examples.py) | Runs JSON examples from all five bundled guides through the real MCP tool with synthetic files |
 | [`tests/test_engine_text.py`](tests/test_engine_text.py) | Holds every bundled skill and every text the engine returns to the agent to a list of forbidden install, update and download instructions |
 | [`e2e/bioroffice-install.spec.ts`](e2e/) | Playwright spec that installs the .brxt through the real BioRouter GUI and has the live agent create a document |
 | [`CHECKLIST.md`](CHECKLIST.md) | Comprehensive install / validation / usage checklists |
@@ -45,14 +45,9 @@ document's own text passes byte for byte.
   load_skill across all three formats, including formula evaluation (150+
   Excel functions), charts, pivot tables, and an agent-friendly HTML/PNG
   rendering engine.
-- **Bundled BioRouter skills** (auto-discovered at session start):
-  `bioroffice-office-suite`, `bioroffice-word`, `bioroffice-excel`,
-  `bioroffice-powerpoint`.
-- **Dynamic specialized skills** the agent loads on demand via `load_skill`:
-  `word`, `academic-paper`, `word-form`, `pptx`, `pitch-deck`, `morph-ppt`,
-  `morph-ppt-3d`, `excel`, `financial-model`, `data-dashboard`. These are
-  OfficeCLI's own skills, served by the engine with their setup and download
-  steps removed by the launcher.
+- **Bundled Biorouter skills** cover local Word documents, fillable Word forms,
+  Excel workbooks and PowerPoint decks. Start with `bioroffice-office-suite`
+  for paths, command syntax and delivery checks.
 - **Self-contained & pinned** — OfficeCLI v1.0.163 (macOS arm64) ships inside
   the bundle with SHA-256 verification; other platforms auto-download the same
   pinned release on first launch.
@@ -73,8 +68,11 @@ biorouter extension install dist/bioroffice.brxt
 python3 -m unittest discover -s tests -v                # no install text reaches the agent
 scripts/build_brxt.sh                                   # → dist/bioroffice.brxt
 python3 scripts/functional_test.py <installed-ext-dir>  # 27-check MCP test suite
-python3 scripts/check_skill_examples.py <installed-ext-dir>  # every skill example
+python3 scripts/check_skill_examples.py <installed-ext-dir> [scratch-parent]
 ```
+
+The example runner prints and retains a fresh output directory for each run. Use
+the optional scratch parent to keep runs under a location you choose.
 
 See [CHECKLIST.md](CHECKLIST.md) for the full validation procedure.
 
@@ -101,7 +99,15 @@ assembly filenames. Microsoft identifies separate product-distribution terms
 for the Windows runtime packs. The build, licence and notice references are in
 [NOTICE](NOTICE).
 
-Changes for Biorouter: Packaging only: the lab wrote the extension (launcher, policy and packaging) around the program. The four bundled skills (bioroffice-office-suite, -word, -excel, -powerpoint at v1.1.0) are the lab's own: 0.4% to 6.3% of their six-word runs appear in OfficeCLI v1.0.163's SKILL.md and skills/officecli, officecli-docx, officecli-xlsx and officecli-pptx (measured 2026-11-27, fetch_round1.py).
+**Components.** The runtime is third-party OfficeCLI by iOfficeAI. The
+Word, Excel, PowerPoint and Word Forms guides adapt
+[`officecli-docx`](https://github.com/iOfficeAI/OfficeCLI/blob/fecece3ee6054f419d2e8ecca899d7498142d417/skills/officecli-docx/SKILL.md),
+[`officecli-xlsx`](https://github.com/iOfficeAI/OfficeCLI/blob/fecece3ee6054f419d2e8ecca899d7498142d417/skills/officecli-xlsx/SKILL.md),
+[`officecli-pptx`](https://github.com/iOfficeAI/OfficeCLI/blob/fecece3ee6054f419d2e8ecca899d7498142d417/skills/officecli-pptx/SKILL.md),
+and [`officecli-word-form`](https://github.com/iOfficeAI/OfficeCLI/blob/fecece3ee6054f419d2e8ecca899d7498142d417/skills/officecli-word-form/SKILL.md)
+for local BiorOffice review and editing. Each guide identifies its changes
+and source under Apache-2.0. OfficeCLI credits goworm in its upstream NOTICE.
+The wrapper and suite guide were made by the Baranzini Lab (Wanjun Gu, UCSF).
 
 ### Contributors
 
