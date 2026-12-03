@@ -33,8 +33,8 @@ jobs:
           printf 'Candidate commit: %s\n' "$CANDIDATE_SHA"
 
           scratch="$(mktemp -d "$RUNNER_TEMP/bioroffice-preflight.XXXXXXXX")"
-          export HOME="$scratch/home" TMPDIR="$scratch/tmp"
-          mkdir -p "$HOME" "$TMPDIR" "$scratch/extension"
+          export TMPDIR="$scratch/tmp"
+          mkdir -p "$TMPDIR" "$scratch/extension"
           tracked="$scratch/bioroffice.brxt"
           git show HEAD:dist/bioroffice.brxt > "$tracked"
           cmp "$tracked" dist/bioroffice.brxt
