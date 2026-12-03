@@ -31,7 +31,7 @@ element help before changing unfamiliar properties.
 
 ```json
 {"command": "create /abs/deck.pptx"}
-{"command": ["add", "/abs/deck.pptx", "/", "--type", "slide", "--prop", "title=Q4 Report", "--prop", "background=1A1A2E"]}
+{"command": ["add", "/abs/deck.pptx", "/", "--type", "slide", "--prop", "title=Q4 Report", "--prop", "background=F4F6FA"]}
 {"command": ["add", "/abs/deck.pptx", "/", "--type", "slide", "--prop", "title=Revenue"]}
 {"command": ["add", "/abs/deck.pptx", "/slide[1]", "--type", "notes", "--prop", "text=Open with the headline number."]}
 ```
@@ -60,7 +60,7 @@ Use an approved local picture file. Choose chart labels and units that stay
 readable in the target slide size.
 
 ```json
-{"command": ["add", "/abs/deck.pptx", "/slide[2]", "--type", "picture", "--prop", "src=/abs/figure.png", "--prop", "x=1cm", "--prop", "y=9cm", "--prop", "w=6cm"]}
+{"command": ["add", "/abs/deck.pptx", "/slide[2]", "--type", "picture", "--prop", "src=/abs/figure.png", "--prop", "x=1cm", "--prop", "y=9cm", "--prop", "width=6cm", "--prop", "height=4.5cm"]}
 {"command": ["add", "/abs/deck.pptx", "/slide[2]", "--type", "table", "--prop", "rows=3", "--prop", "cols=4", "--prop", "x=9cm", "--prop", "y=9cm", "--prop", "w=14cm"]}
 {"command": ["add", "/abs/deck.pptx", "/", "--type", "slide", "--prop", "title=By quarter"]}
 {"command": ["add", "/abs/deck.pptx", "/slide[3]", "--type", "chart", "--prop", "type=bar", "--prop", "categories=Q1,Q2,Q3,Q4", "--prop", "data=Revenue:10,14,18,25", "--prop", "title=Revenue by Quarter"]}

@@ -30,7 +30,7 @@ for the sample output path and intended writes before using the examples.
 
 ```json
 {"command": "create /abs/deck.pptx"}
-{"command": ["add", "/abs/deck.pptx", "/", "--type", "slide", "--prop", "title=Q4 Report", "--prop", "background=1A1A2E"]}
+{"command": ["add", "/abs/deck.pptx", "/", "--type", "slide", "--prop", "title=Q4 Report", "--prop", "background=F4F6FA"]}
 {"command": ["view", "/abs/deck.pptx", "outline"]}
 ```
 
