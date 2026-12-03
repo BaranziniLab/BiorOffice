@@ -78,7 +78,7 @@ after bumping the pinned OfficeCLI engine.
 
 ## 4. Live usage in BioRouter (agent-level)
 
-- [ ] **Skills discovered:** all 4 SKILL.md files exist under
+- [ ] **Skills discovered:** all five SKILL.md files exist under
       `extensions/bioroffice/skills/` with valid frontmatter, and in a chat
       the agent can `loadSkill` `bioroffice-office-suite` successfully.
       (The backend SkillsClient scans `extensions/*/skills/` at session
