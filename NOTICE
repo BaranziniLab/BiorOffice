@@ -12,8 +12,8 @@ bundle, in licenses/OfficeCLI/.
 
 BiorOffice does not modify the OfficeCLI binary. At run time its launcher
 removes OfficeCLI's own setup, self-update and download instructions from the
-text the engine returns to the agent (since BiorOffice 1.1.1). The wrapper and suite guide
-were made by the Baranzini Lab (Wanjun Gu, UCSF).
+text the engine returns to the agent (since BiorOffice 1.1.1).
+Made by the Baranzini Lab (Wanjun Gu, UCSF).
 
 Components
 
