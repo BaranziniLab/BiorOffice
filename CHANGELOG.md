@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.1
+
+- Standardized the Baranzini Lab credit in the repository and bundled README
+  and NOTICE.
+
 ## v1.2.0
 
 - Revised the bundled Word, Excel and PowerPoint guides for local document review

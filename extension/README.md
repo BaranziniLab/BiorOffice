@@ -94,7 +94,7 @@ Word, Excel, PowerPoint and Word Forms guides adapt
 and [`officecli-word-form`](https://github.com/iOfficeAI/OfficeCLI/blob/fecece3ee6054f419d2e8ecca899d7498142d417/skills/officecli-word-form/SKILL.md)
 for local BiorOffice review and editing. Each guide identifies its changes
 and source under Apache-2.0. OfficeCLI credits goworm in its upstream NOTICE.
-The wrapper and suite guide were made by the Baranzini Lab (Wanjun Gu, UCSF).
+Made by the Baranzini Lab (Wanjun Gu, UCSF).
 
 ### Contributors
 
