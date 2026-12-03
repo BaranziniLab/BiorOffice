@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bioroffice"
-version = "1.2.0"
+version = "1.2.1"
 description = "BiorOffice — Microsoft Office automation MCP server for BioRouter, powered by the bundled OfficeCLI engine (Word, Excel, PowerPoint; no Office installation required)"
 readme = "README.md"
 license = { text = "Apache-2.0" }

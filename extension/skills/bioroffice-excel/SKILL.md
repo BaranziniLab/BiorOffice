@@ -2,7 +2,7 @@
 name: bioroffice-excel
 description: Create and edit Excel (.xlsx) workbooks with the BiorOffice officecli tool — cells, complex formulas (150+ functions with auto-evaluation), charts, pivot tables, conditional formatting, named ranges, data validation, sorting, and tables.
 metadata:
-  version: 1.2.0
+  version: 1.2.1
   engine: OfficeCLI v1.0.163
 ---
 
