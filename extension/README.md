@@ -10,11 +10,10 @@ BiorOffice packages the open-source [OfficeCLI](https://github.com/iOfficeAI/Off
 engine (Apache-2.0) as a self-contained BioRouter extension (`.brxt`). The
 extension's entry point locates the bundled engine binary, restores its
 executable bit, and starts `officecli mcp`, OfficeCLI's native MCP stdio server,
-as a child. It relays every MCP message, removes any instruction to install,
-update or fetch software from the text the engine writes for the agent, and
-answers the engine's `install`, `mcp` and `skills install` commands and their
-help itself, however a command spells them; a document's own text passes byte
-for byte.
+as a child. It validates MCP calls and relays supported requests to the engine.
+It filters OfficeCLI setup instructions out of tool descriptions, help and skill
+text. It rejects engine installation, registration and update commands and
+response files. Successful document output passes byte for byte.
 
 ## What you get
 
@@ -54,18 +53,33 @@ runs `uv sync`, and registers the stdio extension
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `BIOROFFICE_OFFICECLI_PATH` | (empty) | Use a specific officecli binary instead of the bundled one. That binary is not checked against the pinned SHA-256; the launcher still filters its text and refuses its `install`, `mcp` and `skills install` commands |
+| `BIOROFFICE_OFFICECLI_PATH` | (empty) | Absolute path to a trusted local OfficeCLI executable. The override bypasses release checksum verification. An invalid path stops startup. |
+
+## Privacy and network access
+
+The Python launcher retrieves a missing pinned OfficeCLI asset directly over
+HTTPS from `github.com` and accepts redirects only to `github.com` and
+`release-assets.githubusercontent.com`. It sends the repository User-Agent
+and no document data with the download.
+
+OfficeCLI reads and writes files with the permissions of the running account.
+Document paths and results travel over local MCP stdio and tool results are
+available to the active BioRouter session. The launcher passes the engine a
+limited set of system, path and locale variables. File and network access by
+the engine and its helpers depend on the host. Commands can fetch remote media
+or linked content, use a browser, or start a local watch preview. The engine's
+Mermaid renderer can fetch scripts from `d.officecli.ai` and `cdn.jsdelivr.net`.
 
 ## Requirements
 
 - BioRouter with `uv` available on PATH (already required for .brxt extensions)
 - Python ≥ 3.10 (resolved by `uv sync`)
-- macOS arm64 binary is bundled; other platforms auto-download the pinned
-  release on first launch (needs network once)
+- The macOS arm64 binary is bundled. macOS x64, glibc Linux and Windows
+  (arm64 and x64) retrieve the pinned release on first launch.
 
 ## Provenance and credits
 
-Runs OfficeCLI 1.0.163 by OfficeCLI (iOfficeAI) (Apache-2.0); extension by the Baranzini Lab.
+Runs OfficeCLI 1.0.163 by OfficeCLI (iOfficeAI) (Apache-2.0).
 
 The program below does the work; the Baranzini Lab wrote the extension around it.
 

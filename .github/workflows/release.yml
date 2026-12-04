@@ -43,7 +43,7 @@ jobs:
           cmp "$RUNNER_TEMP/tracked/bioroffice.brxt" dist/bioroffice.brxt
           shasum -a 256 "$RUNNER_TEMP/tracked/bioroffice.brxt"
       - name: No install, update or download text reaches the agent
-        run: python3 -m unittest discover -s tests -v
+        run: BIOROFFICE_TEST_LIVE_ENGINE=1 python3 -I -B -m unittest discover -s tests -v
       - name: Build (checks versions, the engine pin and the notice files)
         run: bash scripts/build_brxt.sh
       - name: The tracked bundle holds exactly what the build holds, and it is what ships

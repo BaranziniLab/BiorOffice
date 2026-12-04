@@ -25,9 +25,11 @@ after bumping the pinned OfficeCLI engine.
       officecli skill files it finds installed for other agents in the home folder)
 - [ ] Each `skills/<slug>/SKILL.md` starts with `---` YAML frontmatter
       containing single-line `name:` and `description:`
-- [ ] `python3 -m unittest discover -s tests -v` passes: no bundled skill and no
-      text the engine returns (tool description, every `load_skill`, help, usage,
-      errors) holds an install, update or download instruction
+- [ ] `python3 -I -B -m unittest discover -s tests -v` passes the offline tests
+      for the launcher, MCP proxy and bundled skill text.
+- [ ] Release verification also runs that command with
+      `BIOROFFICE_TEST_LIVE_ENGINE=1` to check the bundled engine's tool
+      description, skills, help, usage and errors.
 - [ ] `scripts/build_brxt.sh` succeeds and prints `BRXT structure OK`
 - [ ] The `.brxt` zip has `manifest.json`, `README.md`, `pyproject.toml` at
       the archive **root** and a `src/` directory (BioRouter rejects it otherwise)

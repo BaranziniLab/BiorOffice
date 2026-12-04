@@ -25,43 +25,28 @@ jobs:
         with:
           version: '0.13.9'
           enable-cache: false
-      - name: Verify and exercise the tracked bundle
+      - name: Build and exercise a scratch bundle from the candidate source
         id: verify
         shell: bash
         run: |
           test "$(uname -m)" = arm64
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           printf 'Candidate commit: %s\n' "$CANDIDATE_SHA"
+          # Check the existing release ZIP for corruption. The tag workflow
+          # verifies exact source parity before that artifact can ship.
+          unzip -tq dist/bioroffice.brxt
 
           scratch="$(mktemp -d "$RUNNER_TEMP/bioroffice-preflight.XXXXXXXX")"
           scratch="$(cd "$scratch" && pwd -P)"
           export TMPDIR="$scratch/tmp"
-          mkdir -p "$TMPDIR" "$scratch/extension"
-          tracked="$scratch/bioroffice.brxt"
-          git show HEAD:dist/bioroffice.brxt > "$tracked"
-          cmp "$tracked" dist/bioroffice.brxt
-          shasum -a 256 "$tracked"
-
-          python3 -m unittest discover -s tests -v
-          bash scripts/build_brxt.sh
-          python3 - "$tracked" dist/bioroffice.brxt <<'PY'
-          import sys
-          from zipfile import ZipFile
-
-          def entries(path):
-              with ZipFile(path) as archive:
-                  return [
-                      (item.filename, item.external_attr >> 16, archive.read(item))
-                      for item in archive.infolist()
-                  ]
-
-          tracked, built = map(entries, sys.argv[1:])
-          if tracked != built:
-              sys.exit("Tracked bundle differs from the source build in names, order, modes or contents")
-          print(f"Tracked bundle matches the source build ({len(tracked)} entries)")
-          PY
-
-          unzip -q "$tracked" -d "$scratch/extension"
+          mkdir -p "$TMPDIR" "$scratch/extension" "$scratch/build/scripts"
+          BIOROFFICE_TEST_LIVE_ENGINE=1 python3 -I -B -m unittest discover -s tests -v
+          cp -R extension "$scratch/build/"
+          cp scripts/build_brxt.sh "$scratch/build/scripts/"
+          bash "$scratch/build/scripts/build_brxt.sh"
+          candidate="$scratch/build/dist/bioroffice.brxt"
+          shasum -a 256 "$candidate"
+          unzip -q "$candidate" -d "$scratch/extension"
           python3 scripts/functional_test.py "$scratch/extension" "$scratch/functional"
           python3 scripts/check_skill_examples.py "$scratch/extension" "$scratch/examples" |
             tee "$scratch/examples.log"

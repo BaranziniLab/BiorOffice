@@ -22,14 +22,13 @@ Usage:  python3 scripts/functional_test.py <extension-dir> [output-dir]
 """
 
 import json
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
-
-EXT_DIR = sys.argv[1] if len(sys.argv) > 1 else str(Path.home() / ".config/biorouter/extensions/bioroffice")
-OUT_DIR = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(tempfile.mkdtemp(prefix="bioroffice-test-"))
-OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 FAILURES = []
 
@@ -41,11 +40,26 @@ class MCP:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         self._id = 0
-        self._rpc("initialize", {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "bioroffice-functional-test", "version": "1.0"},
-        })
-        self._notify("notifications/initialized")
+        self.lines = queue.Queue()
+        threading.Thread(target=self._read_lines, daemon=True).start()
+        try:
+            response = self._rpc("initialize", {
+                "protocolVersion": "2024-11-05", "capabilities": {},
+                "clientInfo": {"name": "bioroffice-functional-test", "version": "1.0"},
+            })
+            if "result" not in response:
+                raise RuntimeError("MCP initialization failed")
+            self._notify("notifications/initialized")
+        except Exception:
+            self.close()
+            raise
+
+    def _read_lines(self):
+        try:
+            for line in self.p.stdout:
+                self.lines.put(line)
+        finally:
+            self.lines.put(None)
 
     def _send(self, obj):
         self.p.stdin.write((json.dumps(obj) + "\n").encode())
@@ -57,8 +71,15 @@ class MCP:
     def _rpc(self, method, params):
         self._id += 1
         self._send({"jsonrpc": "2.0", "id": self._id, "method": method, "params": params})
+        deadline = time.monotonic() + 180
         while True:
-            line = self.p.stdout.readline()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"MCP {method} timed out")
+            try:
+                line = self.lines.get(timeout=remaining)
+            except queue.Empty:
+                raise RuntimeError(f"MCP {method} timed out") from None
             if not line:
                 raise RuntimeError("MCP server closed the pipe")
             msg = json.loads(line)
@@ -71,16 +92,30 @@ class MCP:
         if "error" in msg:
             raise RuntimeError(f"RPC error: {msg['error']}")
         result = msg["result"]
-        text = "".join(c.get("text", "") for c in result.get("content", []))
+        content = result.get("content", [])
+        text = "".join(c.get("text", "") for c in content)
         if result.get("isError"):
-            raise RuntimeError(f"tool error for {arguments}: {text}")
+            raise RuntimeError(text)
+        if argv[:1] == ("view",) and "screenshot" in argv and not any(
+            item.get("type") == "image" and item.get("data") for item in content
+        ):
+            raise RuntimeError("The screenshot response contained no image.")
         return text
 
     def tools(self):
         return self._rpc("tools/list", {})["result"]["tools"]
 
     def close(self):
-        self.p.terminate()
+        try:
+            self.p.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            self.p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+        self.p.stdout.close()
 
 
 def P(*pairs):
@@ -98,9 +133,14 @@ def check(label, condition, detail=""):
         FAILURES.append(f"{label}: {detail}")
 
 
-def test_powerpoint(mcp):
+def validate(mcp, path):
+    result = json.loads(mcp.cli("validate", path, "--json"))
+    return isinstance(result, dict) and result.get("success") is True
+
+
+def test_powerpoint(mcp, out_dir):
     print("\n=== PowerPoint ===")
-    f = str(OUT_DIR / "quarterly-review.pptx")
+    f = str(out_dir / "quarterly-review.pptx")
     mcp.cli("create", f)
     mcp.cli("add", f, "/", "--type", "slide", *P("title=Q4 2026 Business Review", "background=1A1A2E"))
     mcp.cli("add", f, "/slide[1]", "--type", "shape",
@@ -122,14 +162,13 @@ def test_powerpoint(mcp):
     check("content text on slide 2", "Revenue grew 25%" in slide_text, slide_text[:300])
     shapes = mcp.cli("get", f, "/slide[2]", "--depth", "1")
     check("table added to slide 2", "table" in shapes.lower(), shapes[:300])
-    validation = mcp.cli("validate", f)
-    check("pptx OpenXML valid", "invalid" not in validation.lower(), validation[:200])
+    check("pptx OpenXML valid", validate(mcp, f))
     check("pptx file exists on disk", Path(f).stat().st_size > 5000)
 
 
-def test_word(mcp):
+def test_word(mcp, out_dir):
     print("\n=== Word ===")
-    f = str(OUT_DIR / "annual-report.docx")
+    f = str(out_dir / "annual-report.docx")
     mcp.cli("create", f)
     mcp.cli("add", f, "/body", "--type", "paragraph", *P("text=Annual Report 2026", "style=Title"))
     mcp.cli("add", f, "/body", "--type", "paragraph", *P("text=Executive Summary", "style=Heading1"))
@@ -159,14 +198,13 @@ def test_word(mcp):
     heading = mcp.cli("get", f, "/body/p[2]")
     check("heading style applied", "styleId=Heading1" in heading, heading[:400])
     check("bold find-format applied", "bold" in annotated.lower(), annotated[:400])
-    validation = mcp.cli("validate", f)
-    check("docx OpenXML valid", "invalid" not in validation.lower(), validation[:200])
+    check("docx OpenXML valid", validate(mcp, f))
     check("docx file exists on disk", Path(f).stat().st_size > 3000)
 
 
-def test_excel(mcp):
+def test_excel(mcp, out_dir):
     print("\n=== Excel ===")
-    f = str(OUT_DIR / "sales-model.xlsx")
+    f = str(out_dir / "sales-model.xlsx")
     mcp.cli("create", f)
     # Lookup sheet
     mcp.cli("add", f, "/", "--type", "sheet", *P("name=Rates"))
@@ -232,8 +270,7 @@ def test_excel(mcp):
     check("SUMIFS computed (I2=8910)", "8910" in i2, i2)
     chart = mcp.cli("get", f, "/Sheet1", "--depth", "1")
     check("chart present on Sheet1", "chart" in chart.lower(), chart[:300])
-    validation = mcp.cli("validate", f)
-    check("xlsx OpenXML valid", "invalid" not in validation.lower(), validation[:200])
+    check("xlsx OpenXML valid", validate(mcp, f))
     check("xlsx file exists on disk", Path(f).stat().st_size > 5000)
 
 
@@ -257,19 +294,22 @@ def test_tool_surface(mcp):
 
 
 def main():
-    print(f"Extension dir: {EXT_DIR}")
-    print(f"Output dir:    {OUT_DIR}")
+    ext_dir = sys.argv[1] if len(sys.argv) > 1 else str(Path.home() / ".config/biorouter/extensions/bioroffice")
+    out_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(tempfile.mkdtemp(prefix="bioroffice-test-"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Extension dir: {ext_dir}")
+    print(f"Output dir:    {out_dir}")
     # The launcher must stop OfficeCLI's self-update and its rewrite of skill
     # files installed for other agents under the home folder.
     officecli_home = Path.home() / ".officecli"
     home_state_before = officecli_home.exists()
-    mcp = MCP(EXT_DIR)
+    mcp = MCP(ext_dir)
     try:
         test_tool_surface(mcp)
         test_dynamic_skills(mcp)
-        test_powerpoint(mcp)
-        test_word(mcp)
-        test_excel(mcp)
+        test_powerpoint(mcp, out_dir)
+        test_word(mcp, out_dir)
+        test_excel(mcp, out_dir)
     finally:
         mcp.close()
     if not home_state_before:
@@ -281,7 +321,7 @@ def main():
             print(" -", f)
         sys.exit(1)
     print("RESULT: ALL CHECKS PASSED")
-    print(f"Artifacts: {OUT_DIR}")
+    print(f"Artifacts: {out_dir}")
 
 
 if __name__ == "__main__":

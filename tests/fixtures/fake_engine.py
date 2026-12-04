@@ -33,6 +33,7 @@ def text_result(msg_id, text, is_error=False):
 
 def main():
     log = os.environ.get("FAKE_ENGINE_LOG")
+    held_id = None
     for raw in sys.stdin:
         if log:
             with open(log, "a", encoding="utf-8") as fh:
@@ -54,6 +55,11 @@ def main():
         elif method == "tools/list":
             reply(msg_id, {"tools": [{"name": "officecli", "description": DESCRIPTION,
                                       "inputSchema": {"type": "object"}}]})
+        elif method == "ping":
+            if held_id is not None:
+                text_result(held_id, "held reply")
+                held_id = None
+            reply(msg_id, {})
         elif method == "tools/call":
             command = msg["params"]["arguments"]["command"]
             argv = command.split() if isinstance(command, str) else command
@@ -68,6 +74,15 @@ def main():
                 text_result(msg_id, "x" * 5_000_000)
             elif verb == "fail":
                 text_result(msg_id, "Error: no browser. Run `pip install playwright` first.", True)
+            elif verb == "no-browser":
+                text_result(msg_id, "Error: No headless browser available. Run pip install playwright."
+                            " Last error: no headless backend available", True)
+            elif verb == "hold":
+                held_id = msg_id
+            elif verb == "rpc-error":
+                print(json.dumps({"jsonrpc": "2.0", "id": msg_id, "error": {
+                    "code": -32603, "message": "internal private-test-value",
+                    "data": "private-test-value"}}), flush=True)
             elif verb == "exit":
                 sys.exit(int(argv[1]))
             else:

@@ -1,7 +1,7 @@
 {
   "name": "bioroffice",
   "display_name": "BiorOffice",
-  "description": "Microsoft Office automation for BioRouter — create, read, and edit Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) documents through the bundled OfficeCLI engine. Self-contained: no Microsoft Office installation required.",
+  "description": "Create, read and edit Word, Excel and PowerPoint documents in BioRouter using OfficeCLI. The launcher retrieves missing release assets over HTTPS from github.com and release-assets.githubusercontent.com. OfficeCLI has local file access and can fetch user-selected remote resources or scripts from d.officecli.ai and cdn.jsdelivr.net for diagrams.",
   "version": "1.2.1",
   "entry_point": "bioroffice",
   "repository": "https://github.com/BaranziniLab/biorouter-office",
@@ -12,7 +12,7 @@
       "required": false,
       "auto_propagate": true,
       "default": "",
-      "description": "Optional absolute path to an officecli binary. Leave empty to use the binary bundled with the extension (auto-downloaded if missing for your platform).",
+      "description": "Optional absolute path to a trusted local OfficeCLI executable. An override bypasses release checksum verification. Leave empty to use the pinned platform engine.",
       "secret": false
     }
   ],
@@ -40,8 +40,8 @@
   ],
   "credits": {
     "origin": "third-party",
-    "line": "Runs OfficeCLI 1.0.163 by OfficeCLI (iOfficeAI) (Apache-2.0); extension by the Baranzini Lab.",
-    "components": "Runtime: third-party OfficeCLI by iOfficeAI, with goworm credited in the upstream NOTICE. Word, Excel, PowerPoint and Word Forms guidance adapted from OfficeCLI at fecece3ee6054f419d2e8ecca899d7498142d417 under Apache-2.0. Wrapper and suite guide made by the Baranzini Lab (Wanjun Gu, UCSF).",
+    "line": "Runs OfficeCLI 1.0.163 by OfficeCLI (iOfficeAI) (Apache-2.0). Made by the Baranzini Lab (Wanjun Gu, UCSF).",
+    "components": "Runtime: third-party OfficeCLI by iOfficeAI, with goworm credited in the upstream NOTICE. Word, Excel, PowerPoint and Word Forms guidance adapted from OfficeCLI at fecece3ee6054f419d2e8ecca899d7498142d417 under Apache-2.0. The lab authored the wrapper and suite guide.",
     "curated_by": "Curated and organized by Wanjun Gu, Baranzini Lab, UCSF."
   }
 }

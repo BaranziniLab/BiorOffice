@@ -6,10 +6,10 @@ shell, and the engine's `load_skill` removes it only when it is headed
 1.1.0). These tests hold every bundled skill, and every text the extension
 returns over MCP, to one list of forbidden instructions.
 
-Run: python3 -m unittest discover -s tests -v   (stdlib only)
+Run: python3 -I -B -m unittest discover -s tests -v (stdlib only)
 
-The live tests start the real launcher with the bundled engine, in a throwaway
-HOME and TMPDIR, and are skipped on a platform whose engine is not bundled.
+Release checks opt in with BIOROFFICE_TEST_LIVE_ENGINE=1. Those tests start
+the bundled engine in a throwaway HOME and TMPDIR on supported platforms.
 """
 
 from __future__ import annotations
@@ -403,13 +403,15 @@ class FilterTest(unittest.TestCase):
 
 class ProxyTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="bioroffice-proxy-test-"))
+        tmp = tempfile.TemporaryDirectory(prefix="bioroffice-proxy-test-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
         self.log = self.tmp / "engine.log"
         env = isolated_env(self.tmp)
         env["FAKE_ENGINE_LOG"] = str(self.log)
         code = ("import sys; sys.path.insert(0, sys.argv[1]); from bioroffice.cli import run_proxy; "
-                "sys.exit(run_proxy([sys.executable, '-I', sys.argv[2]]))")
-        self.client = McpClient([sys.executable, "-I", "-c", code, str(SRC), str(FAKE_ENGINE)], env, timeout=30)
+                "sys.exit(run_proxy([sys.executable, '-I', '-B', sys.argv[2]]))")
+        self.client = McpClient([sys.executable, "-I", "-B", "-c", code, str(SRC), str(FAKE_ENGINE)], env, timeout=30)
 
     def tearDown(self):
         self.client.close()
@@ -471,7 +473,48 @@ class ProxyTest(unittest.TestCase):
             with self.subTest(command=command):
                 msg = self.client.rpc("tools/call", {"name": "officecli", "arguments": {"command": command}})
                 self.assertNotIn(self.cli_refusal, json.dumps(msg))
+        row_edit = commands.index(["set", "/a.docx", "row[2]", "--prop", "@height=25"])
+        commands[row_edit] = ["officecli", "set", "/a.docx", "row[2]", "--prop=@height=25"]
         self.assertEqual(self.engine_commands(), commands)
+
+    def test_response_files_are_refused_after_document_verbs(self):
+        for command in (["view", "@arguments.rsp"], "set /a.docx /body @arguments.rsp"):
+            self.assertEqual(self.client.call(command), (self.cli_refusal, True))
+        self.assertEqual(self.engine_commands(), [])
+
+    def test_invalid_calls_are_rejected_without_echoing_parameters(self):
+        for params in ({"name": "private-test-value", "arguments": {"command": "help"}},
+                       {"name": "officecli", "arguments": {"command": {"private-test-value": 1}}},
+                       {"name": "officecli", "arguments": {"command": "help\x00private-test-value"}}):
+            reply = self.client.rpc("tools/call", params)
+            self.assertEqual(reply["error"]["code"], -32602)
+            self.assertNotIn("private-test-value", json.dumps(reply))
+        self.client.send({"jsonrpc": "2.0", "method": "tools/call",
+                          "params": {"name": "officecli", "arguments": {"command": "create /a.docx"}}})
+        self.client.rpc("initialize")
+        self.assertEqual(self.engine_commands(), [])
+
+    def test_rpc_failures_do_not_expose_engine_details(self):
+        reply = self.client.rpc("tools/call", {
+            "name": "officecli", "arguments": {"command": "rpc-error"},
+        })
+        self.assertEqual(reply["error"]["code"], -32603)
+        self.assertNotIn("private-test-value", json.dumps(reply))
+
+    def test_duplicate_id_cannot_replace_pending_request(self):
+        args = {"name": "officecli", "arguments": {"command": "hold"}}
+        first = {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": args}
+        self.client.send_raw((json.dumps(first) + "\n" + json.dumps(first) + "\n").encode())
+        duplicate = json.loads(self.client.read())
+        self.assertIsNone(duplicate["id"])
+        self.assertEqual(duplicate["error"]["code"], -32600)
+        self.client.send({"jsonrpc": "2.0", "id": 9, "method": "ping"})
+        self.assertEqual(json.loads(self.client.read())["id"], 8)
+        self.assertEqual(json.loads(self.client.read())["id"], 9)
+        self.assertEqual(self.engine_commands(), ["hold"])
+
+    def test_missing_screenshot_backend_keeps_a_safe_diagnostic(self):
+        self.assertEqual(self.client.call("no-browser"), ("No headless screenshot backend is available.", True))
 
     @property
     def cli_refusal(self):
@@ -521,25 +564,27 @@ class ProxyTest(unittest.TestCase):
 # The real launcher with the bundled engine
 # ---------------------------------------------------------------------------
 
-ENGINE = bundled_engine()
+LIVE_ENGINE = os.environ.get("BIOROFFICE_TEST_LIVE_ENGINE") == "1"
+ENGINE = bundled_engine() if LIVE_ENGINE else None
 SKILL_NAMES = ["pptx", "word", "excel", "morph-ppt", "morph-ppt-3d", "pitch-deck", "academic-paper",
                "data-dashboard", "financial-model", "word-form"]
 
 
-@unittest.skipIf(ENGINE is None, "the engine for this platform is not bundled")
+@unittest.skipUnless(LIVE_ENGINE, "requires BIOROFFICE_TEST_LIVE_ENGINE=1")
 class LiveEngineTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp(prefix="bioroffice-live-test-"))
-        cls.client = McpClient([sys.executable, "-I", str(CLI)], isolated_env(cls.tmp), timeout=120)
+        if ENGINE is None:
+            raise unittest.SkipTest("a checksum-verified engine for this platform is not bundled")
+        tmp = tempfile.TemporaryDirectory(prefix="bioroffice-live-test-")
+        cls.addClassCleanup(tmp.cleanup)
+        cls.tmp = Path(tmp.name)
+        cls.client = McpClient([sys.executable, "-I", "-B", str(CLI)], isolated_env(cls.tmp), timeout=120)
+        cls.addClassCleanup(cls.client.close)
         init = cls.client.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                                              "clientInfo": {"name": "bioroffice-tests", "version": "1"}})
         cls.server = init["result"]["serverInfo"]
         cls.client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.client.close()
 
     def test_tool_description(self):
         tools = self.client.rpc("tools/list")["result"]["tools"]
