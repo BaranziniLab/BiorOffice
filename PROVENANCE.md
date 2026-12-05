@@ -1,6 +1,6 @@
 # BiorOffice provenance
 
-BiorOffice 1.2.1 is published from `BaranziniLab/biorouter-office`. The
+BiorOffice 1.2.2 release source is in `BaranziniLab/biorouter-office`. The
 extension ID, Python entry point and stable bundle name use `bioroffice`.
 
 The Python launcher, MCP proxy, suite guide and test harness are in-house

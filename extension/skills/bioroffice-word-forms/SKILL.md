@@ -2,7 +2,7 @@
 name: bioroffice-word-forms
 description: Review or create local Word forms with standard fillable content controls using the BiorOffice officecli tool.
 metadata:
-  version: 1.2.1
+  version: 1.2.2
   engine: OfficeCLI v1.0.163
 ---
 

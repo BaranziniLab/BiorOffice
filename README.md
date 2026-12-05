@@ -16,7 +16,7 @@ Office installation required**.
 |---|---|
 | [`extension/`](extension/) | The .brxt source: `manifest.json`, `pyproject.toml`, Python launcher (`src/bioroffice/`), bundled OfficeCLI binary (`bin/`), and 5 bundled skills (`skills/`) |
 | [`officecli/`](officecli/) | Vendored OfficeCLI source code (upstream `iOfficeAI/OfficeCLI` tag `v1.0.163`, commit `fecece3e`, Apache-2.0) |
-| [`dist/bioroffice.brxt`](dist/) | The built, installable extension bundle |
+| [`dist/bioroffice.brxt`](dist/) | The tracked bundle, replaced during release packaging |
 | [`scripts/build_brxt.sh`](scripts/build_brxt.sh) | Builds `dist/bioroffice.brxt` (plus `bioroffice-<version>.brxt` and `SHA256SUMS`) from `extension/` |
 | [`scripts/functional_test.py`](scripts/functional_test.py) | End-to-end MCP test: PPTX deck, rich DOCX, formula-heavy XLSX |
 | [`scripts/check_skill_examples.py`](scripts/check_skill_examples.py) | Runs JSON examples from all five bundled guides through the real MCP tool with synthetic files |
@@ -33,12 +33,13 @@ BioRouter agent ──MCP (stdio)──► uv run --directory ~/.config/bioroute
                                    └─ child → officecli mcp   (native MCP server, 1 tool: `officecli`)
 ```
 
-The launcher validates MCP calls and relays supported requests to the engine.
-It filters OfficeCLI setup instructions out of tool descriptions, help and skill
-text. It rejects engine installation, registration and update commands and
-response files. Successful document output passes byte for byte.
+Starting with BiorOffice 1.2.2, the launcher sends validated MCP calls to the
+engine and relays replies for pending requests. It accepts supported document
+and guidance commands and rejects response files. The proxy filters OfficeCLI
+setup instructions from guide text and removes sensitive details from errors.
+Successful document output passes byte for byte.
 
-- **One MCP tool, full surface** — `officecli` covers create / view / get /
+- **One MCP tool for documents.** `officecli` covers create / view / get /
   query / set / add / remove / move / swap / validate / batch / raw / help /
   load_skill across all three formats, including formula evaluation (150+
   Excel functions), charts, pivot tables, and an agent-friendly HTML/PNG
@@ -60,22 +61,45 @@ and no document data with the download. An invalid
 `BIOROFFICE_OFFICECLI_PATH` stops startup. Use the override only for a trusted
 local executable, since it bypasses the release checksum.
 
-OfficeCLI reads and writes files with the permissions of the running account.
-Document paths and results travel over local MCP stdio and tool results are
-available to the active BioRouter session. The launcher passes the engine a
-limited set of system, path and locale variables. File and network access by
-the engine and its helpers depend on the host. Commands can fetch remote media
-or linked content, use a browser, or start a local watch preview. The engine's
-Mermaid renderer can fetch scripts from `d.officecli.ai` and `cdn.jsdelivr.net`.
+OfficeCLI and its helpers read and write files with the running account's
+permissions. Document paths and results travel over local MCP stdio and tool
+results are available to the active Biorouter session. The engine can fetch
+remote media and linked content, start browsers or other helpers found on
+`PATH`, and serve a local watch preview. Document operations that use OfficeCLI
+plugin formats can invoke plugins installed on the system. The launcher limits
+its own downloads and the commands it accepts. Full file and network confinement requires host
+sandboxing or support from the engine.
 
-## Install into BioRouter
+Word previews automatically send the names of document font families missing
+locally to `d.officecli.ai`, with `fonts.googleapis.com` as a fallback.
+The browser can fetch font files referenced by those responses, including
+from `fonts.gstatic.com`. Diagram, math and 3D rendering can load assets from
+`d.officecli.ai` and `cdn.jsdelivr.net`. Remote media and links can use other
+hosts. The launcher disables the engine's automatic update checks, which
+otherwise use `d.officecli.ai` and `github.com`.
 
-GUI: **Extensions → Add Extension → Browse file → `dist/bioroffice.brxt` → Install Extension**
+On macOS and Linux, BiorOffice starts OfficeCLI with a temporary home so it
+does not read the account's OfficeCLI logging configuration. Helpers that
+resolve paths through that home may also use the temporary directory.
+On Windows, OfficeCLI uses the account profile. When `log` is enabled in
+`<user profile>/.officecli/config.json`, OfficeCLI can write raw command
+arguments, output and errors to `<user profile>/.officecli/officecli.log`.
+Set `log` to `false` in that configuration before starting BiorOffice to
+disable logging.
 
-CLI:
+## Install into Biorouter
+
+Install from the Biorouter marketplace or download `bioroffice.brxt` from
+[GitHub Releases](https://github.com/BaranziniLab/biorouter-office/releases).
+The launcher protections above ship in 1.2.2 and later. Check the release
+version before relying on them.
+
+In the GUI, go to **Extensions → Add Extension → Browse file** and choose
+the downloaded bundle. From the directory with the downloaded bundle, use
+the CLI command below.
 
 ```bash
-biorouter extension install dist/bioroffice.brxt
+biorouter extension install ./bioroffice.brxt
 ```
 
 ## Build & test
@@ -85,12 +109,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 -I -B -m unittest discover -s tests -v
 ```
 
 The default suite uses the Python standard library and the in-house stand-in
-engine. Release verification opts in to the bundled binary and uses BioRouter
-or `uv` for the functional checks.
+engine. Release verification opts in to the bundled binary and uses Biorouter
+or `uv` for the functional checks. The tracked `dist/bioroffice.brxt` can
+still contain the previous release during source review. Release packaging
+replaces it with the bundle for the new version.
 
 ```bash
 BIOROFFICE_TEST_LIVE_ENGINE=1 python3 -B -m unittest discover -s tests -v
-scripts/build_brxt.sh                                   # → dist/bioroffice.brxt
+scripts/build_brxt.sh
 python3 scripts/functional_test.py <installed-ext-dir>  # 27-check MCP test suite
 python3 scripts/check_skill_examples.py <installed-ext-dir> [scratch-parent]
 ```

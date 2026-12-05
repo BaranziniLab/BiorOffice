@@ -1,8 +1,8 @@
 {
   "name": "bioroffice",
   "display_name": "BiorOffice",
-  "description": "Create, read and edit Word, Excel and PowerPoint documents in BioRouter using OfficeCLI. The launcher retrieves missing release assets over HTTPS from github.com and release-assets.githubusercontent.com. OfficeCLI has local file access and can fetch user-selected remote resources or scripts from d.officecli.ai and cdn.jsdelivr.net for diagrams.",
-  "version": "1.2.1",
+  "description": "Create, read and edit Word, Excel and PowerPoint documents in Biorouter using OfficeCLI. The launcher retrieves missing release assets over HTTPS from github.com and release-assets.githubusercontent.com. OfficeCLI can access local files, fetch remote resources and load rendering assets from d.officecli.ai and cdn.jsdelivr.net. Word previews send missing document font names to d.officecli.ai or fonts.googleapis.com.",
+  "version": "1.2.2",
   "entry_point": "bioroffice",
   "repository": "https://github.com/BaranziniLab/biorouter-office",
   "tools_count": 1,

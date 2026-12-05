@@ -47,8 +47,8 @@ after bumping the pinned OfficeCLI engine.
       install timeout)
 - [ ] Launch exactly as BioRouter does:
       `uv run --directory <temp-dir> bioroffice`
-  - [ ] Launcher log (stderr) shows `restored executable bit on …` —
-        the exec-bit self-heal works
+  - [ ] After startup, verify that the extracted binary is executable on
+        macOS or Linux. Run `test -x` with the path to the binary.
   - [ ] MCP `initialize` handshake returns serverInfo `officecli` at the
         pinned version
   - [ ] `tools/list` returns the `officecli` tool
@@ -65,7 +65,7 @@ after bumping the pinned OfficeCLI engine.
       (`ENABLE_PLAYWRIGHT=true`, CDP port; or `just dev-ui-playwright`)
 - [ ] Extensions tab → **Add Extension** opens the .brxt modal
 - [ ] Selecting `bioroffice.brxt` shows the manifest preview card
-      (BiorOffice, 1.2.1) and **Skills included** listing all five skills
+      (BiorOffice, 1.2.2) and **Skills included** listing all five skills
 - [ ] Configure step shows the one **optional** env var; **Install
       Extension** is enabled without entering anything
 - [ ] Install completes: modal closes, toast "Extension installed and enabled",
