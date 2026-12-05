@@ -21,17 +21,128 @@ command line, here always sent as a pre-split argv array.
 Usage:  python3 scripts/functional_test.py <extension-dir> [output-dir]
 """
 
+import base64
+import binascii
 import json
+import queue
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import zlib
 from pathlib import Path
 
-EXT_DIR = sys.argv[1] if len(sys.argv) > 1 else str(Path.home() / ".config/biorouter/extensions/bioroffice")
-OUT_DIR = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(tempfile.mkdtemp(prefix="bioroffice-test-"))
-OUT_DIR.mkdir(parents=True, exist_ok=True)
-
 FAILURES = []
+
+# Bound both the PNG container and inflated scanlines in the release check.
+_MAX_SCREENSHOT_BYTES = 64 * 1024 * 1024
+_PNG_COLOR_FORMATS = {
+    0: (1, (1, 2, 4, 8, 16)),  # grayscale
+    2: (3, (8, 16)),           # RGB
+    3: (1, (1, 2, 4, 8)),      # indexed
+    4: (2, (8, 16)),           # grayscale with alpha
+    6: (4, (8, 16)),           # RGBA
+}
+_ADAM7_PASSES = (
+    (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+    (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+)
+
+
+def _valid_png_scanlines(compressed, width, height, bits_per_pixel, interlace):
+    passes = _ADAM7_PASSES if interlace else ((0, 0, 1, 1),)
+    layout = []
+    for left, top, step_x, step_y in passes:
+        if width <= left or height <= top:
+            continue
+        columns = (width - left + step_x - 1) // step_x
+        rows = (height - top + step_y - 1) // step_y
+        row_bytes = 1 + (columns * bits_per_pixel + 7) // 8
+        layout.append((row_bytes, rows))
+
+    expected = sum(row_bytes * rows for row_bytes, rows in layout)
+    if expected > _MAX_SCREENSHOT_BYTES:
+        return False
+    try:
+        stream = zlib.decompressobj()
+        data = stream.decompress(compressed, expected + 1)
+    except zlib.error:
+        return False
+    if len(data) != expected or not stream.eof or stream.unused_data or stream.unconsumed_tail:
+        return False
+
+    # Each scanline starts with a filter byte in the range 0 through 4.
+    scanlines = memoryview(data)
+    offset = 0
+    for row_bytes, rows in layout:
+        end = offset + row_bytes * rows
+        if any(filter_byte > 4 for filter_byte in scanlines[offset:end:row_bytes]):
+            return False
+        offset = end
+    return True
+
+
+def _is_png_image(item):
+    if item.get("type") != "image" or item.get("mimeType") != "image/png":
+        return False
+    encoded = item.get("data")
+    if not isinstance(encoded, str) or len(encoded) > 4 * ((_MAX_SCREENSHOT_BYTES + 2) // 3):
+        return False
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return False
+    if len(data) > _MAX_SCREENSHOT_BYTES or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+
+    # Walk complete chunks so a PNG cut off after a valid header fails too.
+    chunks = memoryview(data)
+    compressed = bytearray()
+    offset = 8
+    previous_kind = None
+    has_palette = False
+    seen_idat = False
+    while len(data) - offset >= 12:
+        length, kind = struct.unpack_from(">I4s", data, offset)
+        start = offset + 8
+        end = start + length
+        if end + 4 > len(data):
+            return False
+        checksum, = struct.unpack_from(">I", data, end)
+        if binascii.crc32(chunks[offset + 4:end]) != checksum:
+            return False
+        if offset == 8:
+            if kind != b"IHDR" or length != 13:
+                return False
+            width, height, depth, color, compression, filter_method, interlace = struct.unpack_from(
+                ">IIBBBBB", data, start
+            )
+            channels, allowed_depths = _PNG_COLOR_FORMATS.get(color, (0, ()))
+            if (not (0 < width < 2**31 and 0 < height < 2**31) or depth not in allowed_depths
+                    or compression != 0 or filter_method != 0 or interlace not in (0, 1)):
+                return False
+        elif kind == b"PLTE":
+            palette_limit = 1 << depth if color == 3 else 256
+            if (has_palette or seen_idat or color in (0, 4) or length % 3
+                    or not 1 <= length // 3 <= palette_limit):
+                return False
+            has_palette = True
+        elif kind == b"IDAT":
+            if seen_idat and previous_kind != b"IDAT":
+                return False
+            compressed.extend(chunks[start:end])
+            seen_idat = True
+        elif kind == b"IEND":
+            return (length == 0 and end + 4 == len(data) and bool(compressed)
+                    and (color != 3 or has_palette)
+                    and _valid_png_scanlines(compressed, width, height, depth * channels, interlace))
+        elif kind[0] & 0x20 == 0:  # unknown critical chunk, including a second IHDR
+            return False
+        previous_kind = kind
+        offset = end + 4
+    return False
 
 
 class MCP:
@@ -41,11 +152,26 @@ class MCP:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         self._id = 0
-        self._rpc("initialize", {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "bioroffice-functional-test", "version": "1.0"},
-        })
-        self._notify("notifications/initialized")
+        self.lines = queue.Queue()
+        threading.Thread(target=self._read_lines, daemon=True).start()
+        try:
+            response = self._rpc("initialize", {
+                "protocolVersion": "2024-11-05", "capabilities": {},
+                "clientInfo": {"name": "bioroffice-functional-test", "version": "1.0"},
+            })
+            if "result" not in response:
+                raise RuntimeError("MCP initialization failed")
+            self._notify("notifications/initialized")
+        except Exception:
+            self.close()
+            raise
+
+    def _read_lines(self):
+        try:
+            for line in self.p.stdout:
+                self.lines.put(line)
+        finally:
+            self.lines.put(None)
 
     def _send(self, obj):
         self.p.stdin.write((json.dumps(obj) + "\n").encode())
@@ -57,8 +183,15 @@ class MCP:
     def _rpc(self, method, params):
         self._id += 1
         self._send({"jsonrpc": "2.0", "id": self._id, "method": method, "params": params})
+        deadline = time.monotonic() + 180
         while True:
-            line = self.p.stdout.readline()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"MCP {method} timed out")
+            try:
+                line = self.lines.get(timeout=remaining)
+            except queue.Empty:
+                raise RuntimeError(f"MCP {method} timed out") from None
             if not line:
                 raise RuntimeError("MCP server closed the pipe")
             msg = json.loads(line)
@@ -71,16 +204,30 @@ class MCP:
         if "error" in msg:
             raise RuntimeError(f"RPC error: {msg['error']}")
         result = msg["result"]
-        text = "".join(c.get("text", "") for c in result.get("content", []))
+        content = result.get("content", [])
+        text = "".join(c.get("text", "") for c in content)
         if result.get("isError"):
-            raise RuntimeError(f"tool error for {arguments}: {text}")
+            raise RuntimeError(text)
+        if argv[:1] == ("view",) and "screenshot" in argv and not any(
+            _is_png_image(item) for item in content
+        ):
+            raise RuntimeError("The screenshot response contained no valid PNG image.")
         return text
 
     def tools(self):
         return self._rpc("tools/list", {})["result"]["tools"]
 
     def close(self):
-        self.p.terminate()
+        try:
+            self.p.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            self.p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+        self.p.stdout.close()
 
 
 def P(*pairs):
@@ -98,9 +245,14 @@ def check(label, condition, detail=""):
         FAILURES.append(f"{label}: {detail}")
 
 
-def test_powerpoint(mcp):
+def validate(mcp, path):
+    result = json.loads(mcp.cli("validate", path, "--json"))
+    return isinstance(result, dict) and result.get("success") is True
+
+
+def test_powerpoint(mcp, out_dir):
     print("\n=== PowerPoint ===")
-    f = str(OUT_DIR / "quarterly-review.pptx")
+    f = str(out_dir / "quarterly-review.pptx")
     mcp.cli("create", f)
     mcp.cli("add", f, "/", "--type", "slide", *P("title=Q4 2026 Business Review", "background=1A1A2E"))
     mcp.cli("add", f, "/slide[1]", "--type", "shape",
@@ -122,14 +274,13 @@ def test_powerpoint(mcp):
     check("content text on slide 2", "Revenue grew 25%" in slide_text, slide_text[:300])
     shapes = mcp.cli("get", f, "/slide[2]", "--depth", "1")
     check("table added to slide 2", "table" in shapes.lower(), shapes[:300])
-    validation = mcp.cli("validate", f)
-    check("pptx OpenXML valid", "invalid" not in validation.lower(), validation[:200])
+    check("pptx OpenXML valid", validate(mcp, f))
     check("pptx file exists on disk", Path(f).stat().st_size > 5000)
 
 
-def test_word(mcp):
+def test_word(mcp, out_dir):
     print("\n=== Word ===")
-    f = str(OUT_DIR / "annual-report.docx")
+    f = str(out_dir / "annual-report.docx")
     mcp.cli("create", f)
     mcp.cli("add", f, "/body", "--type", "paragraph", *P("text=Annual Report 2026", "style=Title"))
     mcp.cli("add", f, "/body", "--type", "paragraph", *P("text=Executive Summary", "style=Heading1"))
@@ -159,14 +310,13 @@ def test_word(mcp):
     heading = mcp.cli("get", f, "/body/p[2]")
     check("heading style applied", "styleId=Heading1" in heading, heading[:400])
     check("bold find-format applied", "bold" in annotated.lower(), annotated[:400])
-    validation = mcp.cli("validate", f)
-    check("docx OpenXML valid", "invalid" not in validation.lower(), validation[:200])
+    check("docx OpenXML valid", validate(mcp, f))
     check("docx file exists on disk", Path(f).stat().st_size > 3000)
 
 
-def test_excel(mcp):
+def test_excel(mcp, out_dir):
     print("\n=== Excel ===")
-    f = str(OUT_DIR / "sales-model.xlsx")
+    f = str(out_dir / "sales-model.xlsx")
     mcp.cli("create", f)
     # Lookup sheet
     mcp.cli("add", f, "/", "--type", "sheet", *P("name=Rates"))
@@ -232,8 +382,7 @@ def test_excel(mcp):
     check("SUMIFS computed (I2=8910)", "8910" in i2, i2)
     chart = mcp.cli("get", f, "/Sheet1", "--depth", "1")
     check("chart present on Sheet1", "chart" in chart.lower(), chart[:300])
-    validation = mcp.cli("validate", f)
-    check("xlsx OpenXML valid", "invalid" not in validation.lower(), validation[:200])
+    check("xlsx OpenXML valid", validate(mcp, f))
     check("xlsx file exists on disk", Path(f).stat().st_size > 5000)
 
 
@@ -257,19 +406,22 @@ def test_tool_surface(mcp):
 
 
 def main():
-    print(f"Extension dir: {EXT_DIR}")
-    print(f"Output dir:    {OUT_DIR}")
+    ext_dir = sys.argv[1] if len(sys.argv) > 1 else str(Path.home() / ".config/biorouter/extensions/bioroffice")
+    out_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(tempfile.mkdtemp(prefix="bioroffice-test-"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Extension dir: {ext_dir}")
+    print(f"Output dir:    {out_dir}")
     # The launcher must stop OfficeCLI's self-update and its rewrite of skill
     # files installed for other agents under the home folder.
     officecli_home = Path.home() / ".officecli"
     home_state_before = officecli_home.exists()
-    mcp = MCP(EXT_DIR)
+    mcp = MCP(ext_dir)
     try:
         test_tool_surface(mcp)
         test_dynamic_skills(mcp)
-        test_powerpoint(mcp)
-        test_word(mcp)
-        test_excel(mcp)
+        test_powerpoint(mcp, out_dir)
+        test_word(mcp, out_dir)
+        test_excel(mcp, out_dir)
     finally:
         mcp.close()
     if not home_state_before:
@@ -281,7 +433,7 @@ def main():
             print(" -", f)
         sys.exit(1)
     print("RESULT: ALL CHECKS PASSED")
-    print(f"Artifacts: {OUT_DIR}")
+    print(f"Artifacts: {out_dir}")
 
 
 if __name__ == "__main__":

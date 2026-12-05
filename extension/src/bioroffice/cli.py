@@ -1,23 +1,21 @@
 """
-BiorOffice — Microsoft Office automation MCP server for BioRouter.
+BiorOffice provides Microsoft Office automation tools for Biorouter.
 
 This launcher locates the OfficeCLI engine binary (bundled with the
 extension, or downloaded on first use for platforms whose binary is not
 bundled), ensures it is executable, and starts ``officecli mcp``, OfficeCLI's
 native MCP stdio server, as a child process.
 
-Every MCP message passes between BioRouter and the engine unchanged, with one
-exception: text the engine itself writes for the agent (the tool description,
-``load_skill`` and ``help`` output, usage and error messages) loses any
-instruction to install, update or fetch software, and the engine's own
-``install``, ``mcp`` and ``skills install`` commands and their help are
-answered here without reaching it, however they are spelled. A
-document's own text (``view``, ``get``, ``query`` and the other document verbs)
-passes byte for byte. See ``sanitize_engine_text`` and ``run_proxy``.
+The launcher validates MCP calls and rejects engine installation, registration,
+update and response-file commands. It filters setup instructions from tool
+descriptions, skills, help and errors. Successful document output
+(``view``, ``get``, ``query`` and the other document verbs) passes byte for byte.
 """
 
 import hashlib
+import http.client
 import json
+import math
 import os
 import platform
 import re
@@ -26,12 +24,22 @@ import subprocess
 import sys
 import threading
 import unicodedata
+import urllib.parse
 import urllib.request
 from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from bioroffice import __version__
 
 # Pinned engine release. Bump RELEASE_TAG and SHA256SUMS together.
 RELEASE_TAG = "v1.0.163"
 DOWNLOAD_BASE = f"https://github.com/iOfficeAI/OfficeCLI/releases/download/{RELEASE_TAG}"
+DOWNLOAD_HOSTS = frozenset({"github.com", "release-assets.githubusercontent.com"})
+USER_AGENT = f"BaranziniLab/biorouter-office/{__version__}"
+MAX_BINARY_BYTES = 128 * 1024 * 1024
 
 SHA256SUMS = {
     "officecli-linux-arm64": "94dd4e1e5db095d2eec691a74c6fd508bf4b651432aade07d41a217cf997ff83",
@@ -43,6 +51,10 @@ SHA256SUMS = {
 }
 
 
+class LauncherError(RuntimeError):
+    """A launcher diagnostic safe to show without exception details."""
+
+
 def _log(msg: str) -> None:
     # stdout carries the MCP protocol; diagnostics must go to stderr.
     print(f"[bioroffice] {msg}", file=sys.stderr, flush=True)
@@ -51,97 +63,134 @@ def _log(msg: str) -> None:
 def binary_name() -> str:
     system = platform.system().lower()
     machine = platform.machine().lower()
-    arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
+    if machine in ("arm64", "aarch64"):
+        arch = "arm64"
+    elif machine in ("x86_64", "amd64", "x64"):
+        arch = "x64"
+    else:
+        raise LauncherError("Unsupported OfficeCLI architecture.")
     if system == "darwin":
         return f"officecli-mac-{arch}"
     if system == "linux":
         return f"officecli-linux-{arch}"
     if system == "windows":
         return f"officecli-win-{arch}.exe"
-    raise RuntimeError(f"Unsupported platform: {system}/{machine}")
+    raise LauncherError("Unsupported OfficeCLI platform.")
 
 
 def candidate_dirs() -> list:
-    """Places the bundled bin/ directory may live, in priority order."""
-    dirs = []
-    # Editable install: src/bioroffice/cli.py -> extension root is parents[2]
+    """Locate bin/ relative to the source or the extension's virtualenv."""
     here = Path(__file__).resolve()
-    for parent in (here.parents[2], here.parents[1]):
-        dirs.append(parent / "bin")
-    # `uv run --directory <ext-dir>` runs from the extension directory
-    dirs.append(Path.cwd() / "bin")
-    # Canonical BioRouter install location
-    dirs.append(
-        Path.home() / ".config" / "biorouter" / "extensions" / "bioroffice" / "bin"
-    )
-    # Deduplicate, preserving order
-    seen, out = set(), []
-    for d in dirs:
-        if d not in seen:
-            seen.add(d)
-            out.append(d)
-    return out
+    prefix = Path(sys.prefix).resolve()
+    roots = []
+    if here.parents[1].name == "src":
+        roots.append(here.parents[2])
+    if prefix.name == ".venv" and here.is_relative_to(prefix):
+        roots.append(prefix.parent)
+    roots.append((Path.home() / ".config" / "biorouter" / "extensions" / "bioroffice").resolve())
+    return [root / "bin" for root in dict.fromkeys(roots)]
 
 
 def ensure_executable(path: Path) -> None:
     if os.name != "nt" and not os.access(path, os.X_OK):
-        path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        _log(f"restored executable bit on {path}")
+        path.chmod(stat.S_IMODE(path.stat().st_mode) | stat.S_IXUSR)
 
 
 def verify_checksum(path: Path, name: str) -> bool:
     expected = SHA256SUMS.get(name)
     if not expected:
-        return True
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    return digest == expected
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(64 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == expected
+
+
+def _local_entry(path: Path) -> bool:
+    # Refuse symlinks and paths that resolve through a different directory.
+    # The installation root itself has already been resolved by candidate_dirs.
+    return not path.is_symlink() and path.resolve() == path
+
+
+class _ReleaseRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urlsplit(newurl)
+        if (target.scheme != "https" or target.hostname not in DOWNLOAD_HOSTS
+                or target.netloc.lower() != target.hostname):
+            raise LauncherError("OfficeCLI download redirected outside the release hosts.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def download_binary(name: str) -> Path:
-    """Download the pinned engine binary for this platform (self-heal path
-    for platforms whose binary is not bundled in the .brxt)."""
+    """Download a pinned asset and publish it only after verification."""
+    if name not in SHA256SUMS:
+        raise LauncherError("No OfficeCLI download is pinned for this platform.")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ReleaseRedirects())
+    request = urllib.request.Request(f"{DOWNLOAD_BASE}/{name}", headers={"User-Agent": USER_AGENT})
     for base in candidate_dirs():
         try:
+            if not _local_entry(base):
+                continue
             base.mkdir(parents=True, exist_ok=True)
             target = base / name
-            url = f"{DOWNLOAD_BASE}/{name}"
-            _log(f"downloading {url} -> {target}")
-            tmp = target.with_suffix(target.suffix + ".part")
-            urllib.request.urlretrieve(url, tmp)
-            if not verify_checksum(tmp, name):
-                tmp.unlink(missing_ok=True)
-                raise RuntimeError(f"checksum mismatch for downloaded {name}")
-            tmp.replace(target)
-            ensure_executable(target)
-            return target
-        except OSError as exc:
-            _log(f"cannot use {base}: {exc}")
+            if not _local_entry(target) or (target.exists() and not target.is_file()):
+                continue
+            staging = NamedTemporaryFile(dir=base, prefix=".officecli-", delete=False, buffering=0)
+        except OSError:
             continue
-    raise RuntimeError(f"could not download {name} into any writable location")
+        tmp = Path(staging.name)
+        try:
+            with staging, opener.open(request, timeout=30) as response:
+                total = 0
+                for chunk in iter(lambda: response.read(64 * 1024), b""):
+                    total += len(chunk)
+                    if total > MAX_BINARY_BYTES:
+                        raise LauncherError("OfficeCLI download exceeded the size limit.")
+                    try:
+                        if staging.write(chunk) != len(chunk):
+                            break
+                    except OSError:
+                        break
+                else:
+                    # Close the staging handle before replacing on Windows.
+                    try:
+                        staging.close()
+                        if not verify_checksum(tmp, name):
+                            raise LauncherError("Checksum mismatch for the OfficeCLI download.")
+                        if not _local_entry(target):
+                            continue
+                        ensure_executable(tmp)
+                        tmp.replace(target)
+                    except OSError:
+                        continue
+                    return target
+        finally:
+            tmp.unlink(missing_ok=True)
+    raise LauncherError("No writable local OfficeCLI binary directory was found.")
 
 
 def resolve_binary() -> Path:
     override = os.environ.get("BIOROFFICE_OFFICECLI_PATH", "").strip()
     if override:
-        path = Path(override).expanduser()
-        if path.is_file():
-            ensure_executable(path)
-            _log(f"using override binary {path}")
-            return path
-        _log(f"BIOROFFICE_OFFICECLI_PATH={override} does not exist; ignoring")
+        path = Path(override)
+        if not path.is_absolute() or not path.is_file():
+            raise LauncherError("BIOROFFICE_OFFICECLI_PATH must be an absolute path to an existing file.")
+        path = path.resolve(strict=True)
+        ensure_executable(path)
+        return path
 
     name = binary_name()
     for base in candidate_dirs():
-        path = base / name
-        if path.is_file():
-            if not verify_checksum(path, name):
-                _log(f"checksum mismatch for {path}; ignoring")
-                continue
-            ensure_executable(path)
-            _log(f"using bundled binary {path}")
-            return path
+        try:
+            path = base / name
+            if _local_entry(base) and _local_entry(path) and path.is_file() and verify_checksum(path, name):
+                ensure_executable(path)
+                return path
+        except OSError:
+            continue
 
-    _log(f"no bundled {name} found; fetching pinned release {RELEASE_TAG}")
+    _log(f"Fetching pinned OfficeCLI release {RELEASE_TAG}.")
     return download_binary(name)
 
 
@@ -223,6 +272,7 @@ WITHHELD_TEXT = ("BiorOffice withheld this text from the OfficeCLI engine becaus
                  "skill and `help` instead.")
 EMPTIED_TEXT = ("[BiorOffice removed the engine's message: it only asked for software to be set "
                 "up, which does not apply here.]")
+NO_SCREENSHOT_BACKEND = "No headless screenshot backend is available."
 
 
 def _is_instruction(line: str) -> bool:
@@ -351,20 +401,17 @@ def sanitize_engine_text(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# The MCP proxy between BioRouter and `officecli mcp`
+# The MCP proxy between Biorouter and `officecli mcp`
 # ---------------------------------------------------------------------------
 
-# Answered here and never sent to the engine. Under MCP they only print usage
-# text about installing OfficeCLI and registering it with other agents.
-REFUSED_VERBS = frozenset({"install", "uninstall", "mcp", "mcp-serve", "update", "upgrade",
-                           "self-update", "__update-check__"})
-# `skills install` installs skills into other agents' folders; `skills` alone
-# lists them, and `load_skill` reads one.
 SKILL_VERBS = frozenset({"skill", "skills"})
-# The engine's help option (System.CommandLine's, on its root command) and its
-# help command.
 HELP_FLAGS = frozenset({"--help", "-h", "-?", "/?", "/h"})
-HELP_WORDS = HELP_FLAGS | {"help"}
+HELP_TOPICS = frozenset({"all", "docx", "xlsx", "pptx", "word", "excel", "ppt", "powerpoint",
+                         "load_skill"})
+# Keep setup topics out of help for document formats as well as root help.
+SETUP_TOPICS = frozenset({"install", "uninstall", "mcp", "mcp-serve", "update", "upgrade",
+                          "self-update", "__update-check__", "__resident-serve__", "plugin",
+                          "plugins", "skill", "skills"})
 # Commands whose successful output is a document's own content, never filtered.
 # Each is a command of the engine's parser (CommandBuilder.BuildRootCommand at
 # the pinned commit), spelled exactly as the parser matches it.
@@ -373,10 +420,6 @@ DOCUMENT_VERBS = frozenset({
     "batch", "raw", "raw-set", "add-part", "save", "close", "open", "dump", "import",
     "merge", "refresh", "watch", "unwatch", "mark", "unmark", "get-marks", "goto",
 })
-# How a command may name the engine itself: officecli, officecli.exe, the
-# bundled file (officecli-mac-arm64, officecli-win-x64.exe) or a path to one,
-# in any case.
-_ENGINE_NAME = re.compile(r"officecli(-(mac|linux|win)-(arm64|x64))?(\.exe)?", _I)
 
 
 def _tokenize(s: str) -> list:
@@ -395,7 +438,7 @@ def _tokenize(s: str) -> list:
             in_tok = True
         elif ch in "\"'":
             quote, in_tok = ch, True
-        elif ch.isspace():
+        elif ch.isspace() and ch not in "\x1c\x1d\x1e\x1f":
             if in_tok:
                 tokens.append("".join(buf))
                 buf, in_tok = [], False
@@ -412,9 +455,7 @@ def _command_argv(params):
     """The argv a tools/call asks the engine to run, as the engine reads it.
 
     Like the engine (McpServer.ExtractArgv), this drops one leading `officecli`,
-    `officecli.exe` or `.../officecli`. Any other spelling of the engine's name
-    stays in place, and the engine's parser takes it for a word it does not
-    know; `_refused` reads past it the same way.
+    `officecli.exe` or `.../officecli`. Other prefixes are unknown commands.
     """
     args = params.get("arguments") if isinstance(params, dict) else None
     command = args.get("command") if isinstance(args, dict) else None
@@ -434,53 +475,41 @@ def _fold(word: str) -> str:
     return unicodedata.normalize("NFKC", word).casefold()
 
 
-def _is_engine_name(word: str) -> bool:
-    """Whether a word names the engine itself, in any case and as a Unix or Windows path."""
-    return bool(_ENGINE_NAME.fullmatch(re.split(r"[\\/]", word)[-1]))
+def _verb_index(argv: list) -> int:
+    """Skip only the engine's leading JSON output option."""
+    i = 0
+    while i < len(argv):
+        word = argv[i]
+        if word == "--json":
+            i += 2 if i + 1 < len(argv) and argv[i + 1].lower() in ("true", "false") else 1
+        elif re.fullmatch(r"--json[=:](?:true|false)", word, _I) and word.startswith("--json"):
+            i += 1
+        else:
+            break
+    return i
 
 
-def _refused(argv) -> bool:
-    """Whether a command would reach the engine's install, registration or
-    self-update commands, or their help, however it is spelled.
-
-    The engine parses a command with System.CommandLine (McpServer.RunCliRaw).
-    Until it reads the name of one of its commands it is at the top level,
-    where it takes its global options (`--json [true|false]`, `-h`, `--help`,
-    `-?`, `/?`, `/h`, `--version`), directives such as `[suggest]`, response
-    files (`@file`, whose words it splices in) and, as an error that does not
-    stop it, any word it does not know, such as `OfficeCLI` or
-    `C:\\Tools\\officecli.exe`. So `--json install`, `-h install` and
-    `OfficeCLI install claude` all reach `install`. Its help command matches a
-    topic in any case and in any position (`help --json INSTALL`,
-    `help docx install`).
-
-    So every word at the top level is read here, compared case-insensitively:
-    an install, registration or update verb or a response file is refused
-    there; and help (the `help` command or a help option) or `skills` is
-    refused together with any later such verb, response file, or `skills`
-    (after help) or help (after `skills`). `skills` is served only as the
-    first word, where the engine answers it before its parser (a skill list);
-    anywhere else its parser runs its own `skills` command, which prints how to
-    install skills into other agents, so it is refused. A document verb ends
-    the top level: every word after it belongs to that command, so document
-    text such as `--prop text=install` is never refused.
-    """
-    if not argv:
-        return False
-    words = [_fold(token) for token in argv]
-    for i, (token, word) in enumerate(zip(argv, words)):
-        if word in REFUSED_VERBS or word.startswith("@"):
-            return True
-        if word in SKILL_VERBS and not (i == 0 and token in SKILL_VERBS):
-            return True
-        if word in HELP_WORDS or word in SKILL_VERBS:
-            later = words[i + 1:]
-            partner = SKILL_VERBS if word in HELP_WORDS else HELP_WORDS
-            return any(w in REFUSED_VERBS or w in partner or w.startswith("@") for w in later)
-        # The engine serves `load_skill` itself, before its parser, when it is the first word.
-        if token in DOCUMENT_VERBS or (i == 0 and token == "load_skill"):
-            return False
-    return False
+def _command_kind(argv: list) -> str | None:
+    """Allow document commands, help and read-only skill guidance."""
+    if any(_fold(word).startswith("@") for word in argv):
+        return None
+    i = _verb_index(argv)
+    if i == len(argv):
+        return None
+    verb, args = argv[i], argv[i + 1:]
+    if verb in DOCUMENT_VERBS:
+        return "all" if any(_fold(arg) in HELP_FLAGS for arg in args) else "errors"
+    if verb == "help":
+        topics = [_fold(arg) for arg in args if arg not in HELP_FLAGS | {"--json", "--jsonl"}]
+        if (not topics or topics[0] in HELP_TOPICS | DOCUMENT_VERBS) and SETUP_TOPICS.isdisjoint(topics):
+            return "all"
+    if verb in HELP_FLAGS and (not args or (len(args) == 1 and args[0] in DOCUMENT_VERBS)):
+        return "all"
+    if i == 0 and (verb == "load_skill" or (verb in SKILL_VERBS and args in ([], ["list"]))):
+        return "all"
+    if verb == "--version" and not args:
+        return "all"
+    return None
 
 
 REFUSAL_TEXT = ("BiorOffice does not run this command: the OfficeCLI engine ships inside BiorOffice, "
@@ -488,41 +517,69 @@ REFUSAL_TEXT = ("BiorOffice does not run this command: the OfficeCLI engine ship
                 "replaced from a chat. Use `help` for the document commands.")
 
 
-def _document_verb(argv):
-    """The document verb a command runs, or None when it runs anything else.
+_ERROR_URL = re.compile(r"""https?://[^\s<>"'`]+""", _I)
+_SECRET_KEY = (r"(?:authorization|bearer|password|passwd|secret|"
+               r"(?:[a-z0-9]+[-_.])*(?:api[-_]?key|token|signature|credential|secret|password))")
+_SECRET_FIELD = re.compile(_SECRET_KEY, _I)
+_SECRET_PAIR = re.compile(
+    rf"""(?P<key>\b{_SECRET_KEY}\b["']?\s*[:=]\s*)"""
+    r"""(?:["'][^\r\n]*?["']|(?:bearer|basic)\s+[^\s,;}]+|[^\s,;}"']+)""", _I)
 
-    Words the engine reads before the verb without changing what it runs are
-    skipped: a name for the engine itself and its `--json` option (with an
-    optional true or false). A help option anywhere makes it help.
-    """
-    if not argv:
-        return None
-    i = 1 if _is_engine_name(argv[0]) else 0
-    while i < len(argv):
-        if argv[i] == "--json":
-            i += 2 if i + 1 < len(argv) and argv[i + 1].lower() in ("true", "false") else 1
-        elif argv[i].startswith(("--json=", "--json:")):
-            i += 1
+
+def _url_without_secrets(match: re.Match) -> str:
+    try:
+        url = urllib.parse.urlsplit(match[0])
+        if url.hostname:
+            return urllib.parse.urlunsplit((
+                url.scheme, url.netloc.rsplit("@", 1)[-1], url.path, "", "",
+            ))
+    except ValueError:
+        pass
+    return "[redacted URL]"
+
+
+def _sanitize_error_text(text: str) -> str:
+    clean = _ERROR_URL.sub(_url_without_secrets, text)
+    clean = _SECRET_PAIR.sub(r"\g<key>[redacted]", clean)
+    return sanitize_engine_text(clean)
+
+
+def _filter_failure(node):
+    """Remove setup advice and redact sensitive fields in failed tool results."""
+    if isinstance(node, str):
+        return _sanitize_error_text(node)
+    if isinstance(node, list):
+        return [_filter_failure(value) for value in node]
+    if isinstance(node, dict):
+        return {
+            _sanitize_error_text(key): "[redacted]" if _SECRET_FIELD.fullmatch(key)
+            else _filter_failure(value)
+            for key, value in node.items()
+        }
+    return node
+
+
+def _filter_failed_tool(result: dict) -> dict:
+    content = []
+    for item in result.get("content", []):
+        if not isinstance(item, dict) or item.get("type") != "text" or not isinstance(item.get("text"), str):
+            continue
+        text = item["text"]
+        if (text.startswith("Error: No headless browser available. ")
+                and text.endswith(" Last error: no headless backend available")):
+            clean = NO_SCREENSHOT_BACKEND
         else:
-            break
-    if i < len(argv) and argv[i] in DOCUMENT_VERBS \
-            and not any(_fold(a) in HELP_FLAGS for a in argv[i + 1:]):
-        return argv[i]
-    return None
-
-
-def _filters_all_text(argv) -> bool:
-    return _document_verb(argv) is None
-
-
-def _filter_content(result: dict) -> bool:
-    changed = False
-    for item in result.get("content") or []:
-        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
-            clean = sanitize_engine_text(item["text"])
-            if clean != item["text"]:
-                item["text"], changed = clean, True
-    return changed
+            try:
+                diagnostic = _decode(text)
+            except (ValueError, RecursionError):
+                clean = _sanitize_error_text(text)
+            else:
+                cleaned = _filter_failure(diagnostic)
+                clean = text if cleaned == diagnostic else _encode(cleaned).decode("ascii").rstrip("\n")
+        content.append({"type": "text", "text": clean})
+    filtered = _filter_failure({key: value for key, value in result.items() if key != "content"})
+    filtered["content"] = content
+    return filtered
 
 
 def _filter_strings(node):
@@ -547,83 +604,161 @@ def _id_key(msg_id) -> str:
     return json.dumps(msg_id, sort_keys=True)
 
 
-def run_proxy(engine_argv: list) -> int:
+def _rpc_error(msg_id, code, message) -> bytes:
+    return _encode({"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}})
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("Nonstandard JSON constant.")
+
+
+def _finite_number(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON number out of range.")
+    return number
+
+
+def _unique_fields(pairs: list) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate JSON field.")
+    return fields
+
+
+def _decode(raw: str):
+    return json.loads(raw, parse_constant=_reject_json_constant, parse_float=_finite_number,
+                      object_pairs_hook=_unique_fields)
+
+
+def _literal_row_props(argv: list) -> bool:
+    """Keep Excel's @property syntax from reaching response-file expansion."""
+    i = _verb_index(argv)
+    if i == len(argv) or argv[i] != "set":
+        return False
+    changed = False
+    for i in range(len(argv) - 1, 0, -1):
+        if argv[i - 1] == "--prop" and re.match(r"@[\w.]+=", argv[i]):
+            argv[i - 1:i + 1] = ["--prop=" + argv[i]]
+            changed = True
+    return changed
+
+
+def run_proxy(engine_argv: list, env: dict | None = None) -> int:
     """Run the engine as a child and relay MCP stdio, filtering what it writes.
 
     Requests go to the engine as they arrive, except a refused command, which is
     answered here. Each answer to tools/list, initialize, a non-document command,
-    a help request or a failed command has its text filtered; every other line
-    passes byte for byte. Returns the engine's exit code.
+    a help request or a failed command has its text filtered. A correlated
+    successful document reply passes byte for byte when framed on one line.
+    Returns the engine's exit code.
     """
-    child = subprocess.Popen(engine_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    child = subprocess.Popen(engine_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=env)
     out = sys.stdout.buffer
     write_lock, pending_lock = threading.Lock(), threading.Lock()
-    pending = {}  # request id -> "strings" | "all" | "errors"
+    pending = {}  # request id -> "strings" | "all" | "errors" | "ping"
 
     def emit(data: bytes) -> None:
         with write_lock:
             out.write(data)
             out.flush()
 
-    def route_request(raw: bytes) -> bool:
-        """Note what to filter in the answer; False when answered here instead."""
+    def route_request(raw: bytes) -> bytes | None:
+        """Classify each request before the engine receives it."""
+        if not raw.strip():
+            return None
         try:
-            msg = json.loads(raw)
-            if not isinstance(msg, dict) or "id" not in msg or not isinstance(msg.get("method"), str):
-                return True
-            key = _id_key(msg["id"])
-        except Exception:  # not a request: the engine answers it as it sees fit
-            return True
-        method = msg["method"]
+            msg = _decode(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            emit(_rpc_error(None, -32700, "Parse error."))
+            return None
+        if (not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0"
+                or not isinstance(msg.get("method"), str)):
+            emit(_rpc_error(None, -32600, "Expected one MCP request object."))
+            return None
+        method, msg_id = msg["method"], msg.get("id")
+        if "id" not in msg:
+            return _encode(msg) if method == "notifications/initialized" else None
+        if type(msg_id) not in (str, int):
+            emit(_rpc_error(None, -32600, "Expected a string or integer request ID."))
+            return None
+        key = _id_key(msg_id)
+        with pending_lock:
+            duplicate = key in pending
+        if duplicate:
+            emit(_rpc_error(None, -32600, "A request with that ID is already pending."))
+            return None
         if method == "tools/call":
+            params = msg.get("params")
+            if not isinstance(params, dict) or params.get("name") != "officecli":
+                emit(_rpc_error(msg_id, -32602, "Expected an officecli tool call."))
+                return None
             try:
-                argv = _command_argv(msg.get("params"))
-                refused = _refused(argv)
-                kind = "all" if _filters_all_text(argv) else "errors"
-            except Exception:  # unreadable command: filter whatever comes back
-                refused, kind = False, "all"
-            if refused:
-                emit(_encode({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                argv = _command_argv(params)
+            except (ValueError, RecursionError):
+                argv = None
+            if not argv or any("\x00" in arg for arg in argv):
+                emit(_rpc_error(msg_id, -32602, "Provide an officecli command string or argv array."))
+                return None
+            changed = _literal_row_props(argv)
+            kind = _command_kind(argv)
+            if kind is None:
+                emit(_encode({"jsonrpc": "2.0", "id": msg_id, "result": {
                     "content": [{"type": "text", "text": REFUSAL_TEXT}], "isError": True}}))
-                return False
+                return None
+            if changed:
+                # Preserve the engine's single-prefix stripping for an argv array.
+                params["arguments"]["command"] = ["officecli", *argv]
         elif method in ("tools/list", "initialize"):
             kind = "strings"
+        elif method == "ping":
+            kind = "ping"
         else:
-            return True
+            emit(_rpc_error(msg_id, -32601, "Method not found."))
+            return None
         with pending_lock:
             pending[key] = kind
-        return True
+        return _encode(msg)
 
-    def route_response(raw: bytes) -> bytes:
+    def route_response(raw: bytes) -> bytes | None:
         try:
-            msg = json.loads(raw)
-            if not isinstance(msg, dict) or "id" not in msg:
-                return raw
-            key = _id_key(msg["id"])
-        except Exception:
-            return raw
+            msg = _decode(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            return None
+        if (not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0"
+                or type(msg.get("id")) not in (str, int) or "method" in msg):
+            return None
+        msg_id = msg["id"]
         with pending_lock:
-            kind = pending.pop(key, None)
+            kind = pending.pop(_id_key(msg_id), None)
+        if kind is None:
+            return None
+        if "error" in msg:
+            # Engine RPC error messages and data have no stable public shape.
+            return _rpc_error(msg_id, -32603, "OfficeCLI could not process the request.")
         result = msg.get("result")
-        if kind is None or not isinstance(result, dict):
-            return raw
         try:
-            if kind == "strings":
-                clean, changed = _filter_strings(result)
-                if changed:
-                    msg["result"] = clean
-            elif kind == "all" or result.get("isError") is True:
-                changed = _filter_content(result)
+            if (set(msg) != {"jsonrpc", "id", "result"} or not isinstance(result, dict)
+                    or type(result.get("isError", False)) is not bool):
+                raise ValueError("Invalid engine result.")
+            if kind in ("all", "errors") and not isinstance(result.get("content"), list):
+                raise ValueError("Invalid officecli tool content.")
+            if result.get("isError") is True:
+                msg["result"], changed = _filter_failed_tool(result), True
+            elif kind in ("strings", "all"):
+                msg["result"], changed = _filter_strings(result)
             else:
                 changed = False
-            return _encode(msg) if changed else raw
-        except Exception:  # fail closed: never pass text the filter could not check
-            return _encode({"jsonrpc": "2.0", "id": msg["id"], "error": {
-                "code": -32603, "message": "BiorOffice could not check the engine's answer."}})
+            # Preserve successful document output from well-framed replies.
+            return _encode(msg) if changed or b"\r" in raw.rstrip(b"\r\n") else raw
+        except (TypeError, ValueError, RecursionError):
+            return _rpc_error(msg_id, -32603, "BiorOffice could not check the engine's answer.")
 
     def forward(line: bytes) -> None:
-        if route_request(line):
-            child.stdin.write(line + b"\n")
+        forwarded = route_request(line)
+        if forwarded is not None:
+            child.stdin.write(forwarded)
             child.stdin.flush()
 
     def pump_requests() -> None:
@@ -658,8 +793,10 @@ def run_proxy(engine_argv: list) -> int:
     threading.Thread(target=pump_requests, name="bioroffice-requests", daemon=True).start()
     try:
         for raw in child.stdout:
-            emit(route_response(raw))
-    except OSError:  # BioRouter closed our stdout
+            response = route_response(raw)
+            if response is not None:
+                emit(response)
+    except OSError:  # Biorouter closed our stdout
         child.terminate()
     return child.wait()
 
@@ -670,11 +807,33 @@ def main() -> None:
     # step that rewrites officecli skill files already installed for other
     # agents (Copilot, Claude Code, ...) under the user's home folder.
     # OFFICECLI_NO_AUTO_INSTALL=1 stops it copying itself to ~/.local/bin.
-    os.environ["OFFICECLI_SKIP_UPDATE"] = "1"
-    os.environ["OFFICECLI_NO_AUTO_INSTALL"] = "1"
-    binary = resolve_binary()
-    _log(f"starting OfficeCLI MCP stdio server ({binary}) behind the BiorOffice text filter")
-    sys.exit(run_proxy([str(binary), "mcp"]))
+    inherited = {
+        "HOME", "USERPROFILE", "PATH", "LANG", "LANGUAGE", "TMPDIR", "TMP", "TEMP",
+        "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PROGRAMFILES", "PROGRAMFILES(X86)",
+        "LOCALAPPDATA", "APPDATA", "PATHEXT", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY",
+        "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME",
+    }
+    env = {key: value for key, value in os.environ.items() if key.upper() in inherited}
+    env.update({"OFFICECLI_SKIP_UPDATE": "1", "OFFICECLI_NO_AUTO_INSTALL": "1",
+                "OFFICECLI_NO_AUTO_RESIDENT": "1"})
+    try:
+        binary = resolve_binary()
+        command = [str(binary), "mcp"]
+        if os.name == "nt":
+            # Windows resolves .NET UserProfile with the OS known-folder API.
+            sys.exit(run_proxy(command, env=env))
+        # OfficeCLI keeps its own logging configuration under UserProfile.
+        # Resolve the binary before changing HOME, and preserve the child's cwd.
+        with TemporaryDirectory(prefix="bioroffice-engine-") as home:
+            env["HOME"] = str(Path(home).resolve())
+            env.pop("USERPROFILE", None)
+            sys.exit(run_proxy(command, env=env))
+    except LauncherError as exc:
+        _log(str(exc))
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+        _log("Could not prepare or start OfficeCLI. Check the selected binary and release download.")
+    sys.exit(1)
 
 
 if __name__ == "__main__":

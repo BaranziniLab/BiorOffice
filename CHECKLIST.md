@@ -25,9 +25,11 @@ after bumping the pinned OfficeCLI engine.
       officecli skill files it finds installed for other agents in the home folder)
 - [ ] Each `skills/<slug>/SKILL.md` starts with `---` YAML frontmatter
       containing single-line `name:` and `description:`
-- [ ] `python3 -m unittest discover -s tests -v` passes: no bundled skill and no
-      text the engine returns (tool description, every `load_skill`, help, usage,
-      errors) holds an install, update or download instruction
+- [ ] `python3 -I -B -m unittest discover -s tests -v` passes the offline tests
+      for the launcher, MCP proxy and bundled skill text.
+- [ ] Release verification also runs that command with
+      `BIOROFFICE_TEST_LIVE_ENGINE=1` to check the bundled engine's tool
+      description, skills, help, usage and errors.
 - [ ] `scripts/build_brxt.sh` succeeds and prints `BRXT structure OK`
 - [ ] The `.brxt` zip has `manifest.json`, `README.md`, `pyproject.toml` at
       the archive **root** and a `src/` directory (BioRouter rejects it otherwise)
@@ -45,8 +47,8 @@ after bumping the pinned OfficeCLI engine.
       install timeout)
 - [ ] Launch exactly as BioRouter does:
       `uv run --directory <temp-dir> bioroffice`
-  - [ ] Launcher log (stderr) shows `restored executable bit on …` —
-        the exec-bit self-heal works
+  - [ ] After startup, verify that the extracted binary is executable on
+        macOS or Linux. Run `test -x` with the path to the binary.
   - [ ] MCP `initialize` handshake returns serverInfo `officecli` at the
         pinned version
   - [ ] `tools/list` returns the `officecli` tool
@@ -63,7 +65,7 @@ after bumping the pinned OfficeCLI engine.
       (`ENABLE_PLAYWRIGHT=true`, CDP port; or `just dev-ui-playwright`)
 - [ ] Extensions tab → **Add Extension** opens the .brxt modal
 - [ ] Selecting `bioroffice.brxt` shows the manifest preview card
-      (BiorOffice, 1.2.1) and **Skills included** listing all five skills
+      (BiorOffice, 1.2.2) and **Skills included** listing all five skills
 - [ ] Configure step shows the one **optional** env var; **Install
       Extension** is enabled without entering anything
 - [ ] Install completes: modal closes, toast "Extension installed and enabled",

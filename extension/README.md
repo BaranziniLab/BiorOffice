@@ -7,14 +7,14 @@ Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) documents — with no
 Microsoft Office installation.
 
 BiorOffice packages the open-source [OfficeCLI](https://github.com/iOfficeAI/OfficeCLI)
-engine (Apache-2.0) as a self-contained BioRouter extension (`.brxt`). The
+engine (Apache-2.0) as a self-contained Biorouter extension (`.brxt`). The
 extension's entry point locates the bundled engine binary, restores its
 executable bit, and starts `officecli mcp`, OfficeCLI's native MCP stdio server,
-as a child. It relays every MCP message, removes any instruction to install,
-update or fetch software from the text the engine writes for the agent, and
-answers the engine's `install`, `mcp` and `skills install` commands and their
-help itself, however a command spells them; a document's own text passes byte
-for byte.
+as a child. Starting with BiorOffice 1.2.2, the launcher sends validated MCP
+calls to the engine and relays replies for pending requests. It accepts
+supported document and guidance commands and rejects response files. The
+proxy filters OfficeCLI setup instructions from guide text and removes
+sensitive details from errors. Successful document output passes byte for byte.
 
 ## What you get
 
@@ -39,33 +39,76 @@ for byte.
 
 ## Install
 
-In BioRouter: **Settings → Extensions → Install from .brxt** and pick
-`bioroffice.brxt`, or from the CLI:
+Install from the Biorouter marketplace or download `bioroffice.brxt` from
+[GitHub Releases](https://github.com/BaranziniLab/biorouter-office/releases).
+The launcher protections above ship in 1.2.2 and later. Check the release
+version before relying on them.
+
+In Biorouter, choose **Settings → Extensions → Install from .brxt** and select
+the downloaded bundle. From the directory with the downloaded bundle, use
+the CLI command below.
 
 ```bash
-biorouter extension install bioroffice.brxt
+biorouter extension install ./bioroffice.brxt
 ```
 
-BioRouter unzips the bundle to `~/.config/biorouter/extensions/bioroffice/`,
+Biorouter unzips the bundle to `~/.config/biorouter/extensions/bioroffice/`,
 runs `uv sync`, and registers the stdio extension
 (`uv run --directory <dir> bioroffice`).
+
+The source repository's tracked `dist/bioroffice.brxt` can still contain the
+previous release during source review. Release packaging replaces it with the
+bundle for the new version.
 
 ## Environment variables (optional)
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `BIOROFFICE_OFFICECLI_PATH` | (empty) | Use a specific officecli binary instead of the bundled one. That binary is not checked against the pinned SHA-256; the launcher still filters its text and refuses its `install`, `mcp` and `skills install` commands |
+| `BIOROFFICE_OFFICECLI_PATH` | (empty) | Absolute path to a trusted local OfficeCLI executable. The override bypasses release checksum verification. An invalid path stops startup. |
+
+## Privacy and network access
+
+The Python launcher retrieves a missing pinned OfficeCLI asset directly over
+HTTPS from `github.com` and accepts redirects only to `github.com` and
+`release-assets.githubusercontent.com`. It sends the repository User-Agent
+and no document data with the download.
+
+OfficeCLI and its helpers read and write files with the running account's
+permissions. Document paths and results travel over local MCP stdio and tool
+results are available to the active Biorouter session. The engine can fetch
+remote media and linked content, start browsers or other helpers found on
+`PATH`, and serve a local watch preview. Document operations that use OfficeCLI
+plugin formats can invoke plugins installed on the system. The launcher limits
+its own downloads and the commands it accepts. Full file and network confinement requires host
+sandboxing or support from the engine.
+
+Word previews automatically send the names of document font families missing
+locally to `d.officecli.ai`, with `fonts.googleapis.com` as a fallback.
+The browser can fetch font files referenced by those responses, including
+from `fonts.gstatic.com`. Diagram, math and 3D rendering can load assets from
+`d.officecli.ai` and `cdn.jsdelivr.net`. Remote media and links can use other
+hosts. The launcher disables the engine's automatic update checks, which
+otherwise use `d.officecli.ai` and `github.com`.
+
+On macOS and Linux, BiorOffice starts OfficeCLI with a temporary home so it
+does not read the account's OfficeCLI logging configuration. Helpers that
+resolve paths through that home may also use the temporary directory.
+On Windows, OfficeCLI uses the account profile. When `log` is enabled in
+`<user profile>/.officecli/config.json`, OfficeCLI can write raw command
+arguments, output and errors to `<user profile>/.officecli/officecli.log`.
+Set `log` to `false` in that configuration before starting BiorOffice to
+disable logging.
 
 ## Requirements
 
 - BioRouter with `uv` available on PATH (already required for .brxt extensions)
 - Python ≥ 3.10 (resolved by `uv sync`)
-- macOS arm64 binary is bundled; other platforms auto-download the pinned
-  release on first launch (needs network once)
+- The macOS arm64 binary is bundled. macOS x64, glibc Linux and Windows
+  (arm64 and x64) retrieve the pinned release on first launch.
 
 ## Provenance and credits
 
-Runs OfficeCLI 1.0.163 by OfficeCLI (iOfficeAI) (Apache-2.0); extension by the Baranzini Lab.
+Runs OfficeCLI 1.0.163 by OfficeCLI (iOfficeAI) (Apache-2.0).
 
 The program below does the work; the Baranzini Lab wrote the extension around it.
 

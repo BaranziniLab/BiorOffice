@@ -15,6 +15,7 @@ Usage: python3 scripts/check_skill_examples.py <extension-dir> [scratch-parent]
 from __future__ import annotations
 
 import json
+import shlex
 import struct
 import sys
 import tempfile
@@ -24,11 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from functional_test import MCP  # noqa: E402
 
-EXT_DIR = sys.argv[1]
-SCRATCH_PARENT = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else Path(tempfile.gettempdir())
-SCRATCH_PARENT.mkdir(parents=True, exist_ok=True)
-SCRATCH = Path(tempfile.mkdtemp(prefix="bioroffice-skills-", dir=SCRATCH_PARENT))
-SKILLS = Path(__file__).resolve().parent.parent / "extension" / "skills"
+NO_SCREENSHOT_BACKEND = "No headless screenshot backend is available."
 ORDER = [
     "bioroffice-office-suite",
     "bioroffice-word",
@@ -48,40 +45,46 @@ def png(path: Path, w: int = 64, h: int = 48) -> None:
                      + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
-def examples(skill: str) -> list[dict]:
+def examples(extension: Path, skill: str) -> list[dict]:
     out, in_json = [], False
-    for line in (SKILLS / skill / "SKILL.md").read_text().splitlines():
+    for line in (extension / "skills" / skill / "SKILL.md").read_text(encoding="utf-8").splitlines():
         if line.startswith("```"):
             in_json = line.strip() == "```json"
             continue
         if in_json and line.strip().startswith('{"command"'):
             out.append(json.loads(line))
+    if not out:
+        raise ValueError(f"No JSON examples found in {skill}")
     return out
 
 
-def localize(value, folder: Path):
-    if isinstance(value, list):
-        return [localize(v, folder) for v in value]
-    return value.replace("/abs/", str(folder) + "/")
+def localize(command, folder: Path) -> list:
+    words = shlex.split(command) if isinstance(command, str) else command
+    return [word.replace("/abs/", str(folder) + "/") for word in words]
 
 
 def main() -> int:
-    print(f"Example files: {SCRATCH}")
-    mcp = MCP(EXT_DIR)
+    if len(sys.argv) < 2:
+        sys.exit("Usage: check_skill_examples.py <extension-dir> [scratch-parent]")
+    extension = Path(sys.argv[1]).resolve()
+    scratch_parent = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else Path(tempfile.gettempdir())
+    scratch_parent.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix="bioroffice-skills-", dir=scratch_parent))
+    print(f"Example files: {scratch}")
+    mcp = MCP(str(extension))
     failures, skipped, count = [], [], 0
     try:
         for skill in ORDER:
-            folder = SCRATCH / skill  # each skill's examples start from an empty folder
+            folder = scratch / skill  # each skill's examples start from an empty folder
             folder.mkdir()
             png(folder / "figure.png")
-            for ex in examples(skill):
+            for ex in examples(extension, skill):
                 count += 1
-                command = localize(ex["command"], folder)
-                words = command.split() if isinstance(command, str) else command
+                words = localize(ex["command"], folder)
                 try:
                     text = mcp.cli(*words)
                 except RuntimeError as exc:
-                    if "screenshot" in words:
+                    if words[:1] == ["view"] and "screenshot" in words and str(exc) == NO_SCREENSHOT_BACKEND:
                         skipped.append(f"{skill}: {words[:4]}: {str(exc)[:160]}")
                         continue
                     failures.append(f"{skill}: {words}: {str(exc)[:400]}")

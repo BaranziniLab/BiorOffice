@@ -1,5 +1,36 @@
 # Changelog
 
+## v1.2.2
+
+- Limit the MCP proxy to supported document and guidance commands, send each
+  request as one JSON line and relay replies for pending requests. Filter
+  sensitive details from errors while preserving successful document output.
+- Verify pinned OfficeCLI downloads before activating them and try another
+  local destination when the first cannot accept the binary.
+- Start the engine with a temporary home on macOS and Linux to keep account
+  logging settings out of the process.
+- Verify PNG screenshots in release checks and document which bundle contains
+  the launcher changes.
+
+### Known limitations
+
+- OfficeCLI and its helpers use the running account's file permissions. They
+  can start helpers on `PATH` and fetch remote media, linked content and fonts.
+  Word previews can send document font family names to font services. The
+  launcher controls its own downloads and accepted commands. Full file and
+  network confinement requires host sandboxing or support from the engine.
+- On Windows, OfficeCLI can use logging settings from the account profile and
+  write raw arguments, output and errors to its log. The README gives the
+  configuration and log paths and explains how to disable it.
+- The full native component inventory and provenance of binaries outside the
+  bundle remain unverified. The launcher does not select the two Alpine assets
+  recorded in the upstream checksum list.
+- The in-house suite exercises stand-ins by default. Live OfficeCLI and
+  cross-platform behavior require separate verification.
+- Release packaging replaces the tracked 1.2.1 bundle with the 1.2.2 bundle.
+  Download the desired published version from GitHub Releases or the
+  Biorouter marketplace.
+
 ## v1.2.1
 
 - Standardized the Baranzini Lab credit in the repository and bundled README
