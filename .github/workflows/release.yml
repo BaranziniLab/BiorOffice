@@ -22,8 +22,8 @@ jobs:
     # functional test runs against exactly what ships.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: "0.13.9"
       - name: Refuse a tag that is not v plus the manifest version
