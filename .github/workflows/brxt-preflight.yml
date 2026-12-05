@@ -35,7 +35,7 @@ jobs:
             python3 -I -B -m unittest discover -s tests -v
 
   full-runtime:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full_runtime }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.full_runtime }}
     runs-on: macos-latest
     timeout-minutes: 20
     env:
