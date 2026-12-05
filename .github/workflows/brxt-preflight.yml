@@ -5,12 +5,37 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      full_runtime:
+        description: Run the bundled OfficeCLI engine and viewer examples
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    env:
+      BIOROUTER_DISABLE_KEYRING: 'true'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 used by v1.1.4
+        with:
+          persist-credentials: false
+      - name: Check archived bytes and run first-party fake-engine tests
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          unzip -tq dist/bioroffice.brxt
+          env -u BIOROFFICE_TEST_LIVE_ENGINE /usr/bin/sandbox-exec \
+            -p '(version 1)(allow default)(deny network*)' \
+            python3 -I -B -m unittest discover -s tests -v
+
+  full-runtime:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full_runtime }}
     runs-on: macos-latest
     timeout-minutes: 20
     env:
