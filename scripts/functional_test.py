@@ -21,8 +21,11 @@ command line, here always sent as a pre-split argv array.
 Usage:  python3 scripts/functional_test.py <extension-dir> [output-dir]
 """
 
+import base64
+import binascii
 import json
 import queue
+import struct
 import subprocess
 import sys
 import tempfile
@@ -31,6 +34,42 @@ import time
 from pathlib import Path
 
 FAILURES = []
+
+
+def _is_png_image(item):
+    if item.get("type") != "image" or item.get("mimeType") != "image/png":
+        return False
+    try:
+        data = base64.b64decode(item.get("data"), validate=True)
+    except (TypeError, ValueError):
+        return False
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+
+    # Walk complete chunks so a PNG cut off after a valid header fails too.
+    offset = 8
+    has_image_data = False
+    while len(data) - offset >= 12:
+        length, kind = struct.unpack_from(">I4s", data, offset)
+        start = offset + 8
+        end = start + length
+        if end + 4 > len(data):
+            return False
+        checksum, = struct.unpack_from(">I", data, end)
+        if binascii.crc32(data[offset + 4:end]) != checksum:
+            return False
+        if offset == 8:
+            if kind != b"IHDR" or length != 13:
+                return False
+            width, height = struct.unpack_from(">II", data, start)
+            if not (width and height):
+                return False
+        elif kind == b"IDAT" and length:
+            has_image_data = True
+        elif kind == b"IEND":
+            return length == 0 and end + 4 == len(data) and has_image_data
+        offset = end + 4
+    return False
 
 
 class MCP:
@@ -97,9 +136,9 @@ class MCP:
         if result.get("isError"):
             raise RuntimeError(text)
         if argv[:1] == ("view",) and "screenshot" in argv and not any(
-            item.get("type") == "image" and item.get("data") for item in content
+            _is_png_image(item) for item in content
         ):
-            raise RuntimeError("The screenshot response contained no image.")
+            raise RuntimeError("The screenshot response contained no valid PNG image.")
         return text
 
     def tools(self):

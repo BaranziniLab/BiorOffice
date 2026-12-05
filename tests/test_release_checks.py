@@ -1,11 +1,14 @@
 """Check release test harness behavior with fixtures and mocked MCP calls."""
 
+import base64
 import contextlib
 import io
 import queue
+import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -15,6 +18,16 @@ try:
     import functional_test
 finally:
     sys.path.pop(0)
+
+
+def _synthetic_png(width=1, height=1):
+    def chunk(kind, payload):
+        body = kind + payload
+        return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    pixels = zlib.compress(b"\x00\x10\x20\x30")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
 
 
 class ReleaseChecksTest(unittest.TestCase):
@@ -37,12 +50,25 @@ class ReleaseChecksTest(unittest.TestCase):
         self.assertTrue(functional_test.validate(mcp, "test.docx"))
         mcp.cli.assert_called_with("validate", "test.docx", "--json")
 
-    def test_screenshot_caption_without_an_image_cannot_pass(self):
+    def test_screenshot_requires_a_complete_png_image(self):
         mcp = functional_test.MCP.__new__(functional_test.MCP)
-        mcp._rpc = Mock(return_value={"result": {"content": [{"type": "text", "text": "Done"}]}})
-        with self.assertRaisesRegex(RuntimeError, "no image"):
-            mcp.cli("view", "test.pptx", "screenshot")
-        mcp._rpc.return_value["result"]["content"].append({"type": "image", "data": "AA=="})
+        content = [{"type": "text", "text": "Done"}]
+        mcp._rpc = Mock(return_value={"result": {"content": content}})
+        png = _synthetic_png()
+        image = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png).decode()}
+        for name, item in (
+            ("caption only", None),
+            ("wrong MIME type", {**image, "mimeType": "image/jpeg"}),
+            ("invalid base64", {**image, "data": "????"}),
+            ("one byte", {**image, "data": "AA=="}),
+            ("truncated PNG", {**image, "data": base64.b64encode(png[:-12]).decode()}),
+            ("empty dimensions", {**image, "data": base64.b64encode(_synthetic_png(width=0)).decode()}),
+        ):
+            with self.subTest(name=name):
+                content[1:] = [item] if item else []
+                with self.assertRaisesRegex(RuntimeError, "no valid PNG image"):
+                    mcp.cli("view", "test.pptx", "screenshot")
+        content[1:] = [image]
         self.assertEqual(mcp.cli("view", "test.pptx", "screenshot"), "Done")
 
     def test_examples_use_supplied_extension_and_skip_only_missing_backend(self):
