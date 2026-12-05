@@ -20,14 +20,19 @@ finally:
     sys.path.pop(0)
 
 
-def _synthetic_png(width=1, height=1):
+def _synthetic_png(*, width=1, height=1, depth=8, color=2, interlace=0,
+                   scanlines=b"\x00\x10\x20\x30", compressed=None, palette=None):
     def chunk(kind, payload):
         body = kind + payload
         return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body))
 
-    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    pixels = zlib.compress(b"\x00\x10\x20\x30")
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+    header = struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, interlace)
+    image = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+    if palette is not None:
+        image += chunk(b"PLTE", palette)
+    if compressed is None:
+        compressed = zlib.compress(scanlines)
+    return image + chunk(b"IDAT", compressed) + chunk(b"IEND", b"")
 
 
 class ReleaseChecksTest(unittest.TestCase):
@@ -70,6 +75,41 @@ class ReleaseChecksTest(unittest.TestCase):
                     mcp.cli("view", "test.pptx", "screenshot")
         content[1:] = [image]
         self.assertEqual(mcp.cli("view", "test.pptx", "screenshot"), "Done")
+
+    def test_screenshot_rejects_invalid_png_headers_and_scanlines(self):
+        mcp = functional_test.MCP.__new__(functional_test.MCP)
+        for name, png in (
+            ("invalid RGB depth", _synthetic_png(depth=4)),
+            ("invalid interlace", _synthetic_png(interlace=2)),
+            ("indexed image without palette", _synthetic_png(color=3, scanlines=b"\x00\x00")),
+            ("invalid zlib stream", _synthetic_png(compressed=b"inert bytes")),
+            ("truncated zlib stream", _synthetic_png(compressed=zlib.compress(b"\x00" * 4)[:-1])),
+            ("unexpected zlib suffix", _synthetic_png(compressed=zlib.compress(b"\x00" * 4) + b"\x00")),
+            ("short scanline", _synthetic_png(scanlines=b"\x00" * 3)),
+            ("long scanline", _synthetic_png(scanlines=b"\x00" * 5)),
+            ("invalid row filter", _synthetic_png(scanlines=b"\x05\x10\x20\x30")),
+            ("scanlines exceed release cap", _synthetic_png(width=8192, height=8192)),
+        ):
+            with self.subTest(name=name):
+                image = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png).decode()}
+                mcp._rpc = Mock(return_value={"result": {"content": [image]}})
+                with self.assertRaisesRegex(RuntimeError, "no valid PNG image"):
+                    mcp.cli("view", "test.pptx", "screenshot")
+
+    def test_screenshot_accepts_varied_png_layouts(self):
+        mcp = functional_test.MCP.__new__(functional_test.MCP)
+        for name, png in (
+            ("packed grayscale", _synthetic_png(depth=1, color=0, scanlines=b"\x00\x80")),
+            ("RGBA", _synthetic_png(color=6, scanlines=b"\x00\x10\x20\x30\xff")),
+            ("indexed", _synthetic_png(depth=1, color=3, scanlines=b"\x00\x80",
+                                       palette=b"\x00\x00\x00\xff\xff\xff")),
+            # For this 2 by 2 RGB image, three passes have one, one, and two pixels.
+            ("Adam7", _synthetic_png(width=2, height=2, interlace=1, scanlines=b"\x00" * 15)),
+        ):
+            with self.subTest(name=name):
+                image = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png).decode()}
+                mcp._rpc = Mock(return_value={"result": {"content": [image]}})
+                self.assertEqual(mcp.cli("view", "test.pptx", "screenshot"), "")
 
     def test_examples_use_supplied_extension_and_skip_only_missing_backend(self):
         with tempfile.TemporaryDirectory() as directory:

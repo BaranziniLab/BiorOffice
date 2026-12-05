@@ -31,24 +31,79 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 FAILURES = []
+
+# Bound both the PNG container and inflated scanlines in the release check.
+_MAX_SCREENSHOT_BYTES = 64 * 1024 * 1024
+_PNG_COLOR_FORMATS = {
+    0: (1, (1, 2, 4, 8, 16)),  # grayscale
+    2: (3, (8, 16)),           # RGB
+    3: (1, (1, 2, 4, 8)),      # indexed
+    4: (2, (8, 16)),           # grayscale with alpha
+    6: (4, (8, 16)),           # RGBA
+}
+_ADAM7_PASSES = (
+    (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+    (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+)
+
+
+def _valid_png_scanlines(compressed, width, height, bits_per_pixel, interlace):
+    passes = _ADAM7_PASSES if interlace else ((0, 0, 1, 1),)
+    layout = []
+    for left, top, step_x, step_y in passes:
+        if width <= left or height <= top:
+            continue
+        columns = (width - left + step_x - 1) // step_x
+        rows = (height - top + step_y - 1) // step_y
+        row_bytes = 1 + (columns * bits_per_pixel + 7) // 8
+        layout.append((row_bytes, rows))
+
+    expected = sum(row_bytes * rows for row_bytes, rows in layout)
+    if expected > _MAX_SCREENSHOT_BYTES:
+        return False
+    try:
+        stream = zlib.decompressobj()
+        data = stream.decompress(compressed, expected + 1)
+    except zlib.error:
+        return False
+    if len(data) != expected or not stream.eof or stream.unused_data or stream.unconsumed_tail:
+        return False
+
+    # Each scanline starts with a filter byte in the range 0 through 4.
+    scanlines = memoryview(data)
+    offset = 0
+    for row_bytes, rows in layout:
+        end = offset + row_bytes * rows
+        if any(filter_byte > 4 for filter_byte in scanlines[offset:end:row_bytes]):
+            return False
+        offset = end
+    return True
 
 
 def _is_png_image(item):
     if item.get("type") != "image" or item.get("mimeType") != "image/png":
         return False
-    try:
-        data = base64.b64decode(item.get("data"), validate=True)
-    except (TypeError, ValueError):
+    encoded = item.get("data")
+    if not isinstance(encoded, str) or len(encoded) > 4 * ((_MAX_SCREENSHOT_BYTES + 2) // 3):
         return False
-    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return False
+    if len(data) > _MAX_SCREENSHOT_BYTES or not data.startswith(b"\x89PNG\r\n\x1a\n"):
         return False
 
     # Walk complete chunks so a PNG cut off after a valid header fails too.
+    chunks = memoryview(data)
+    compressed = bytearray()
     offset = 8
-    has_image_data = False
+    previous_kind = None
+    has_palette = False
+    seen_idat = False
     while len(data) - offset >= 12:
         length, kind = struct.unpack_from(">I4s", data, offset)
         start = offset + 8
@@ -56,18 +111,36 @@ def _is_png_image(item):
         if end + 4 > len(data):
             return False
         checksum, = struct.unpack_from(">I", data, end)
-        if binascii.crc32(data[offset + 4:end]) != checksum:
+        if binascii.crc32(chunks[offset + 4:end]) != checksum:
             return False
         if offset == 8:
             if kind != b"IHDR" or length != 13:
                 return False
-            width, height = struct.unpack_from(">II", data, start)
-            if not (width and height):
+            width, height, depth, color, compression, filter_method, interlace = struct.unpack_from(
+                ">IIBBBBB", data, start
+            )
+            channels, allowed_depths = _PNG_COLOR_FORMATS.get(color, (0, ()))
+            if (not (0 < width < 2**31 and 0 < height < 2**31) or depth not in allowed_depths
+                    or compression != 0 or filter_method != 0 or interlace not in (0, 1)):
                 return False
-        elif kind == b"IDAT" and length:
-            has_image_data = True
+        elif kind == b"PLTE":
+            palette_limit = 1 << depth if color == 3 else 256
+            if (has_palette or seen_idat or color in (0, 4) or length % 3
+                    or not 1 <= length // 3 <= palette_limit):
+                return False
+            has_palette = True
+        elif kind == b"IDAT":
+            if seen_idat and previous_kind != b"IDAT":
+                return False
+            compressed.extend(chunks[start:end])
+            seen_idat = True
         elif kind == b"IEND":
-            return length == 0 and end + 4 == len(data) and has_image_data
+            return (length == 0 and end + 4 == len(data) and bool(compressed)
+                    and (color != 3 or has_palette)
+                    and _valid_png_scanlines(compressed, width, height, depth * channels, interlace))
+        elif kind[0] & 0x20 == 0:  # unknown critical chunk, including a second IHDR
+            return False
+        previous_kind = kind
         offset = end + 4
     return False
 
