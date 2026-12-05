@@ -68,6 +68,7 @@ jobs:
           BIOROFFICE_TEST_LIVE_ENGINE=1 python3 -I -B -m unittest discover -s tests -v
           cp -R extension "$scratch/build/"
           cp scripts/build_brxt.sh "$scratch/build/scripts/"
+          cp -R scripts/brxt "$scratch/build/scripts/"
           bash "$scratch/build/scripts/build_brxt.sh"
           candidate="$scratch/build/dist/bioroffice.brxt"
           shasum -a 256 "$candidate"

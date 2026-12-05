@@ -53,8 +53,9 @@ biorouter extension install ./bioroffice.brxt
 ```
 
 Biorouter unzips the bundle to `~/.config/biorouter/extensions/bioroffice/`,
-runs `uv sync`, and registers the stdio extension
-(`uv run --directory <dir> bioroffice`).
+syncs the packaged lock and registers the stdio entry point from the manifest.
+Bundles built with the locked BRXT project use
+`uv run --directory <dir> src/bioroffice_entry.py`.
 
 The source repository's tracked `dist/bioroffice.brxt` can still contain the
 previous release during source review. Release packaging replaces it with the
