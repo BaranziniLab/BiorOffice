@@ -5,12 +5,37 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_live:
+        description: Run the bundled OfficeCLI and retain synthetic viewer files
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    runs-on: macos-latest
+    timeout-minutes: 5
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      BIOROUTER_DISABLE_KEYRING: 'true'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 used by v1.1.4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Check the tracked bundle and first-party proxy
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          unzip -tq dist/bioroffice.brxt
+          /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' python3 -I -B tests/test_engine_text.py ProxyTest -v
+
+  verify-live:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.run_live }}
     runs-on: macos-latest
     timeout-minutes: 20
     env:
