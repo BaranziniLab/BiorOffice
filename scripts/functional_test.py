@@ -2,8 +2,8 @@
 """
 BiorOffice functional test.
 
-Drives the extension over MCP stdio exactly as BioRouter does
-(`uv run --directory <ext-dir> bioroffice`) and verifies the three core
+Drives the extension over MCP stdio using its manifest entry point
+and verifies the three core
 capabilities:
 
   1. PowerPoint — multi-slide deck with title, styled text shapes, a table
@@ -147,8 +147,9 @@ def _is_png_image(item):
 
 class MCP:
     def __init__(self, ext_dir):
+        manifest = json.loads((Path(ext_dir) / "manifest.json").read_text())
         self.p = subprocess.Popen(
-            ["uv", "run", "--directory", ext_dir, "bioroffice"],
+            ["uv", "run", "--directory", ext_dir, manifest["entry_point"]],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         self._id = 0

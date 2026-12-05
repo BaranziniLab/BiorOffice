@@ -17,7 +17,7 @@ Office installation required**.
 | [`extension/`](extension/) | The .brxt source: `manifest.json`, `pyproject.toml`, Python launcher (`src/bioroffice/`), bundled OfficeCLI binary (`bin/`), and 5 bundled skills (`skills/`) |
 | [`officecli/`](officecli/) | Vendored OfficeCLI source code (upstream `iOfficeAI/OfficeCLI` tag `v1.0.163`, commit `fecece3e`, Apache-2.0) |
 | [`dist/bioroffice.brxt`](dist/) | The tracked bundle, replaced during release packaging |
-| [`scripts/build_brxt.sh`](scripts/build_brxt.sh) | Builds `dist/bioroffice.brxt` (plus `bioroffice-<version>.brxt` and `SHA256SUMS`) from `extension/` |
+| [`scripts/build_brxt.sh`](scripts/build_brxt.sh) | Builds `dist/bioroffice.brxt` (plus `bioroffice-<version>.brxt` and `SHA256SUMS`) from `extension/` and the locked BRXT project in `scripts/brxt/` |
 | [`scripts/functional_test.py`](scripts/functional_test.py) | End-to-end MCP test: PPTX deck, rich DOCX, formula-heavy XLSX |
 | [`scripts/check_skill_examples.py`](scripts/check_skill_examples.py) | Runs JSON examples from all five bundled guides through the real MCP tool with synthetic files |
 | [`tests/`](tests/) | Offline launcher, download and MCP proxy tests, plus opt-in live engine checks |
@@ -27,7 +27,7 @@ Office installation required**.
 ## How it works
 
 ```
-BioRouter agent ──MCP (stdio)──► uv run --directory ~/.config/biorouter/extensions/bioroffice bioroffice
+Biorouter agent ──MCP (stdio)──► uv run --directory ~/.config/biorouter/extensions/bioroffice src/bioroffice_entry.py
                                    │  (Python launcher: pick platform binary, restore exec bit,
                                    │   verify SHA-256, auto-download if missing)
                                    └─ child → officecli mcp   (native MCP server, 1 tool: `officecli`)
@@ -103,6 +103,12 @@ biorouter extension install ./bioroffice.brxt
 ```
 
 ## Build & test
+
+The developer project still exposes the `bioroffice` console command. The BRXT
+uses the dependency-free project in `scripts/brxt/` and starts
+`src/bioroffice_entry.py`. When changing the release version, update the BRXT
+project version and regenerate its lock with
+`uv lock --directory scripts/brxt --offline --no-build`.
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -I -B -m unittest discover -s tests -v

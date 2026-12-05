@@ -3,6 +3,7 @@
 import base64
 import contextlib
 import io
+import json
 import queue
 import struct
 import sys
@@ -36,6 +37,20 @@ def _synthetic_png(*, width=1, height=1, depth=8, color=2, interlace=0,
 
 
 class ReleaseChecksTest(unittest.TestCase):
+    def test_functional_runner_uses_the_bundle_entry_point(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "manifest.json").write_text(
+                json.dumps({"entry_point": "src/bioroffice_entry.py"})
+            )
+            with patch.object(functional_test.subprocess, "Popen") as popen, \
+                 patch.object(functional_test.threading, "Thread"), \
+                 patch.object(functional_test.MCP, "_rpc", return_value={"result": {}}), \
+                 patch.object(functional_test.MCP, "_notify"):
+                functional_test.MCP(directory)
+            self.assertEqual(popen.call_args.args[0], [
+                "uv", "run", "--directory", directory, "src/bioroffice_entry.py",
+            ])
+
     def test_mcp_request_timeout_is_reported(self):
         mcp = functional_test.MCP.__new__(functional_test.MCP)
         mcp._id = 0

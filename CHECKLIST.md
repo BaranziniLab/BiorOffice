@@ -11,10 +11,10 @@ after bumping the pinned OfficeCLI engine.
 - [ ] `extension/manifest.json` parses as JSON and contains all required
       fields: `name`, `display_name`, `description`, `version`,
       `entry_point`, `repository`, `env_vars` (array, may be empty)
-- [ ] `manifest.json` `entry_point` (`bioroffice`) matches
-      `[project.scripts]` in `extension/pyproject.toml`
-- [ ] `manifest.json` `version` matches `pyproject.toml` and
-      `src/bioroffice/__init__.py`
+- [ ] `manifest.json` points to `src/bioroffice_entry.py` and the developer
+      project still exposes `bioroffice` in `[project.scripts]`.
+- [ ] `manifest.json` `version` matches both project files, the BRXT lock and
+      `src/bioroffice/__init__.py`.
 - [ ] Engine pin consistent: `RELEASE_TAG` and `SHA256SUMS` in
       `src/bioroffice/cli.py` match `extension/bin/SHA256SUMS`
 - [ ] Bundled binary checksum verifies:
@@ -31,9 +31,10 @@ after bumping the pinned OfficeCLI engine.
       `BIOROFFICE_TEST_LIVE_ENGINE=1` to check the bundled engine's tool
       description, skills, help, usage and errors.
 - [ ] `scripts/build_brxt.sh` succeeds and prints `BRXT structure OK`
-- [ ] The `.brxt` zip has `manifest.json`, `README.md`, `pyproject.toml` at
-      the archive **root** and a `src/` directory (BioRouter rejects it otherwise)
-- [ ] `.venv/`, `__pycache__/`, `uv.lock`, `.DS_Store` are **not** in the zip
+- [ ] The `.brxt` has `manifest.json`, `README.md`, `pyproject.toml` and
+      `uv.lock` at the archive root, plus a `src/` directory.
+- [ ] The BRXT project and lock come from `scripts/brxt/`. Local `.venv/`,
+      `__pycache__/` and `.DS_Store` files are absent.
 - [ ] `LICENSE`, `NOTICE` and `licenses/OfficeCLI/{LICENSE,NOTICE,THIRD-PARTY-NOTICES.txt}`
       **are** in the zip (`unzip -l dist/bioroffice.brxt`)
 - [ ] Bundle size is sane (~11–12 MB compressed)
@@ -43,10 +44,10 @@ after bumping the pinned OfficeCLI engine.
 - [ ] Extract the `.brxt` to a temp dir **without preserving file modes**
       (mimics BioRouter's AdmZip extraction): binary must arrive
       non-executable
-- [ ] `uv sync` completes cleanly in the extracted dir (< 120 s — BioRouter's
+- [ ] `uv sync --locked` completes cleanly in the extracted dir (< 120 s — BioRouter's
       install timeout)
 - [ ] Launch exactly as BioRouter does:
-      `uv run --directory <temp-dir> bioroffice`
+      `uv run --directory <temp-dir> src/bioroffice_entry.py`
   - [ ] After startup, verify that the extracted binary is executable on
         macOS or Linux. Run `test -x` with the path to the binary.
   - [ ] MCP `initialize` handshake returns serverInfo `officecli` at the
@@ -74,7 +75,7 @@ after bumping the pinned OfficeCLI engine.
       `manifest.json`, `bin/officecli-mac-arm64`, `.venv/`, and
       `skills/*/SKILL.md`
 - [ ] `config.yaml` gains a `bioroffice` stdio entry:
-      `cmd: uv`, `args: [run, --directory, …/extensions/bioroffice, bioroffice]`,
+      `cmd: uv`, `args: [run, --directory, …/extensions/bioroffice, src/bioroffice_entry.py]`,
       `enabled: true`
 - [ ] BiorOffice appears in the Extensions list, toggled on
 
