@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import os
+import stat
 import tempfile
 import unittest
 import urllib.request
@@ -95,6 +96,34 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(list(outside.iterdir()), [existing])
         self.assertEqual(existing.read_bytes(), ENGINE_BYTES)
 
+    def test_directory_target_is_skipped_for_next_candidate(self):
+        self.target.mkdir()
+        fallback = self.root / "fallback"
+        fetch = self.mock_download(ENGINE_BYTES)
+        with patch.object(cli, "candidate_dirs", return_value=[self.bin, fallback]):
+            self.assertEqual(cli.download_binary(NAME), fallback / NAME)
+        self.assertEqual((fallback / NAME).read_bytes(), ENGINE_BYTES)
+        self.assertEqual(list(self.bin.iterdir()), [self.target])
+        fetch.assert_called_once()
+
+    def test_publication_failure_tries_next_candidate_and_cleans_up(self):
+        fallback = self.root / "fallback"
+        fetch = self.mock_download(ENGINE_BYTES)
+        fetch.side_effect = [io.BytesIO(ENGINE_BYTES), io.BytesIO(ENGINE_BYTES)]
+        replace = Path.replace
+
+        def publish(source, target):
+            if target == self.target:
+                raise PermissionError("Fixture publication failure.")
+            return replace(source, target)
+
+        with patch.object(cli, "candidate_dirs", return_value=[self.bin, fallback]):
+            with patch.object(Path, "replace", new=publish):
+                self.assertEqual(cli.download_binary(NAME), fallback / NAME)
+        self.assertEqual((fallback / NAME).read_bytes(), ENGINE_BYTES)
+        self.assertEqual(list(self.bin.iterdir()), [])
+        self.assertEqual(fetch.call_count, 2)
+
     def test_candidate_dirs_do_not_depend_on_cwd(self):
         # Exercise the real function even though setUp mocks its lookup.
         with patch.object(cli, "candidate_dirs", self.candidate_dirs):
@@ -122,10 +151,41 @@ class LauncherTest(unittest.TestCase):
                     cli.main()
         self.assertEqual(exit_.exception.code, 1)
         self.assertNotIn("private-test-value", stderr.getvalue())
-        launch.assert_called_once_with([str(self.target), "mcp"], env={
-            "PATH": "/usr/bin", "HOME": str(self.root), "OFFICECLI_SKIP_UPDATE": "1",
+        self.assertEqual(launch.call_args.args, ([str(self.target), "mcp"],))
+        env = launch.call_args.kwargs["env"]
+        home = env.pop("HOME")
+        if os.name != "nt":
+            self.assertNotEqual(home, str(self.root))
+            self.assertFalse(Path(home).exists())  # removed after a startup error
+        self.assertEqual(env, {
+            "PATH": "/usr/bin", "OFFICECLI_SKIP_UPDATE": "1",
             "OFFICECLI_NO_AUTO_INSTALL": "1", "OFFICECLI_NO_AUTO_RESIDENT": "1",
         })
+
+    @unittest.skipIf(os.name == "nt", "Windows obtains the profile from the OS")
+    def test_child_home_does_not_inherit_account_logging_config(self):
+        config = self.root / ".officecli" / "config.json"
+        config.parent.mkdir()
+        account_settings = '{"log": true}'
+        config.write_text(account_settings)
+        cwd = Path.cwd()
+
+        def capture(_command, env):
+            child_home = Path(env["HOME"])
+            self.assertTrue(child_home.is_absolute())
+            self.assertTrue(child_home.is_dir())
+            self.assertEqual(stat.S_IMODE(child_home.stat().st_mode), 0o700)
+            self.assertFalse((child_home / ".officecli" / "config.json").exists())
+            self.assertNotIn("USERPROFILE", env)
+            self.assertEqual(Path.cwd(), cwd)
+            return 0
+
+        with patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root)}, clear=True):
+            with patch.object(cli, "resolve_binary", return_value=self.target):
+                with patch.object(cli, "run_proxy", side_effect=capture), self.assertRaises(SystemExit) as exit_:
+                    cli.main()
+        self.assertEqual(exit_.exception.code, 0)
+        self.assertEqual(config.read_text(), account_settings)
 
     def test_unsupported_architecture_does_not_fall_back_to_x64(self):
         with patch.object(cli.platform, "machine", return_value="riscv64"):

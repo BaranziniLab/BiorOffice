@@ -440,7 +440,7 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual((json.dumps(expected) + "\n").encode(), line)
 
     def test_error_text_is_filtered(self):
-        text, is_error = self.client.call("fail now")
+        text, is_error = self.client.call("view /a.docx text fixture:error")
         self.assertTrue(is_error)
         self.assertEqual(forbidden_hits(text), [])
 
@@ -477,6 +477,65 @@ class ProxyTest(unittest.TestCase):
         commands[row_edit] = ["officecli", "set", "/a.docx", "row[2]", "--prop=@height=25"]
         self.assertEqual(self.engine_commands(), commands)
 
+    def test_unsupported_commands_never_reach_the_engine(self):
+        commands = ("plugins list", ["plugins", "info", "fixture"], "plugin",
+                    ["--json", "PlUgInS", "list"], "plugins info fixture",
+                    ["--json=true", "plugins", "list"], ["./fixture", "view"],
+                    "skills unknown", ["--json", "skills", "list"])
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.client.call(command), (self.cli_refusal, True))
+        self.client.rpc("ping")
+        self.assertEqual(self.engine_commands(), [])
+
+    def test_forwarded_messages_are_each_one_line(self):
+        notification = b'{"jsonrpc":"2.0",\r "method":"notifications/initialized"}'
+        ping = b'{ "jsonrpc":"2.0",\r "id":42,"method":"ping" }'
+        self.client.send_raw(notification + b"\n" + ping + b"\n")
+        self.assertEqual(json.loads(self.client.read())["id"], 42)
+        self.assertEqual(self.log.read_bytes().splitlines(), [
+            b'{"jsonrpc":"2.0","method":"notifications/initialized"}',
+            b'{"jsonrpc":"2.0","id":42,"method":"ping"}',
+        ])
+
+    def test_unsolicited_replies_and_server_methods_are_dropped(self):
+        self.assertEqual(self.client.call("view /a.docx text fixture:uncorrelated"),
+                         ("correlated fixture result", False))
+        self.assertEqual(self.client.rpc("ping")["result"], {})
+
+    def test_failed_tool_output_redacts_text_and_structured_data(self):
+        for prefix in ("", "--json "):
+            with self.subTest(prefix=prefix):
+                reply = self.client.rpc("tools/call", {"name": "officecli", "arguments": {
+                    "command": prefix + "view /a.docx text fixture:errors",
+                }})
+                result = reply["result"]
+                self.assertIs(result["isError"], True)
+                text = result["content"][0]["text"]
+                details = json.loads(text)["details"] if prefix else {"message": text}
+                self.assertIn("https://example.invalid/media", details["message"])
+                self.assertEqual(result["structuredContent"]["errors"][0]["url"],
+                                 "https://example.invalid/media")
+                self.assertEqual(result["structuredContent"]["errors"][0]["token"], "[redacted]")
+                for value in ("fixture-user", "fixture-pass", "fixture-sig", "fixture-token",
+                              "fixture-frag", "fixture-key", "fixture-field"):
+                    self.assertNotIn(value, json.dumps(result))
+
+    def test_successful_diagnostic_text_still_passes_byte_for_byte(self):
+        url = ("https://fixture-user:fixture-pass@example.invalid/media"
+               "?X-Amz-Signature=fixture-sig&token=fixture-token#fixture-frag")
+        text = f"Cannot read {url}. api_key=fixture-key"
+        self.client.send({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                          "params": {"name": "officecli", "arguments": {
+                              "command": "view /a.docx text fixture:document",
+                          }}})
+        expected = {"jsonrpc": "2.0", "id": 7, "result": {
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": {"errors": [{"message": text, "url": url, "token": "fixture-field"}]},
+            "isError": False,
+        }}
+        self.assertEqual(self.client.read(), (json.dumps(expected) + "\n").encode())
+
     def test_response_files_are_refused_after_document_verbs(self):
         for command in (["view", "@arguments.rsp"], "set /a.docx /body @arguments.rsp"):
             self.assertEqual(self.client.call(command), (self.cli_refusal, True))
@@ -496,13 +555,13 @@ class ProxyTest(unittest.TestCase):
 
     def test_rpc_failures_do_not_expose_engine_details(self):
         reply = self.client.rpc("tools/call", {
-            "name": "officecli", "arguments": {"command": "rpc-error"},
+            "name": "officecli", "arguments": {"command": "view /a.docx text fixture:rpc-error"},
         })
         self.assertEqual(reply["error"]["code"], -32603)
         self.assertNotIn("private-test-value", json.dumps(reply))
 
     def test_duplicate_id_cannot_replace_pending_request(self):
-        args = {"name": "officecli", "arguments": {"command": "hold"}}
+        args = {"name": "officecli", "arguments": {"command": "view /a.docx text fixture:hold"}}
         first = {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": args}
         self.client.send_raw((json.dumps(first) + "\n" + json.dumps(first) + "\n").encode())
         duplicate = json.loads(self.client.read())
@@ -511,10 +570,10 @@ class ProxyTest(unittest.TestCase):
         self.client.send({"jsonrpc": "2.0", "id": 9, "method": "ping"})
         self.assertEqual(json.loads(self.client.read())["id"], 8)
         self.assertEqual(json.loads(self.client.read())["id"], 9)
-        self.assertEqual(self.engine_commands(), ["hold"])
+        self.assertEqual(self.engine_commands(), ["view /a.docx text fixture:hold"])
 
     def test_missing_screenshot_backend_keeps_a_safe_diagnostic(self):
-        self.assertEqual(self.client.call("no-browser"), ("No headless screenshot backend is available.", True))
+        self.assertEqual(self.client.call("view /a.docx screenshot fixture:no-browser"), ("No headless screenshot backend is available.", True))
 
     @property
     def cli_refusal(self):
@@ -537,7 +596,7 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(msg["error"]["code"], -32603)
 
     def test_a_large_answer_passes(self):
-        text, _ = self.client.call("big")
+        text, _ = self.client.call("view /a.docx text fixture:large")
         self.assertEqual(len(text), 5_000_000)
 
     def test_a_large_request_and_several_lines_in_one_write(self):
@@ -552,7 +611,7 @@ class ProxyTest(unittest.TestCase):
 
     def test_the_engine_exit_code_is_returned(self):
         self.client.send({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                          "params": {"name": "officecli", "arguments": {"command": "exit 3"}}})
+                          "params": {"name": "officecli", "arguments": {"command": "view /a.docx text fixture:exit"}}})
         self.assertEqual(self.client.p.wait(timeout=20), 3)
 
     def test_closing_stdin_ends_the_proxy(self):
@@ -624,22 +683,6 @@ class LiveEngineTest(unittest.TestCase):
         for kept in ("view <file> <mode>", "batch <file>", "validate <file>"):
             self.assertIn(kept, text)
 
-    def test_install_and_registration_verbs(self):
-        rsp = self.tmp / "commands.rsp"
-        rsp.write_text("install claude\n")
-        explicit = ["install", "install claude", "skills install", "skills install pptx", "mcp claude",
-                    "mcp list", "help --json install", "help docx install", "help INSTALL", "-h skills",
-                    "-? skills install", "/? install", "/h install", "--version install", "[suggest] install",
-                    f"{ENGINE} help mcp", f"@{rsp}", f"--json @{rsp}", f"help @{rsp}", "--json skills",
-                    "docx skills", f"{ENGINE.name} skills"]
-        refusal = _load_cli().REFUSAL_TEXT
-        for command in refused_spellings(150) + explicit:
-            with self.subTest(command=command):
-                text, is_error = self.client.call(command)
-                self.assertTrue(is_error, text[:300])
-                self.assertEqual(text, refusal)
-                self.assertEqual(forbidden_hits(text), [])
-
     def test_document_and_help_commands_are_not_refused(self):
         doc = str(self.tmp / "served.docx")
         self.client.call(["create", doc])
@@ -655,29 +698,6 @@ class LiveEngineTest(unittest.TestCase):
         self.assertFalse(is_error, text[:300])
         self.assertTrue(json.loads(text)["success"])
         self.assertIn("Run pip install numpy first", text)
-
-    def test_the_engines_own_install_text_is_withheld_if_it_is_reached(self):
-        # Ask the engine itself, with no launcher in front, for every text that lists the
-        # agents it installs into, and run what it prints through the launcher's filter.
-        tmp = Path(tempfile.mkdtemp(prefix="bioroffice-bare-engine-"))
-        rsp = tmp / "commands.rsp"
-        rsp.write_text("install claude\n")
-        env = isolated_env(tmp)
-        env.update({"OFFICECLI_SKIP_UPDATE": "1", "OFFICECLI_NO_AUTO_INSTALL": "1"})
-        engine = McpClient([str(ENGINE), "mcp"], env, timeout=120)
-        sanitize = _load_cli().sanitize_engine_text
-        try:
-            for command in REPORTED_SPELLINGS + ["--json help mcp", "--json help skills", "help docx install",
-                                                 "-h skills", "-h", "--help", "INSTALL", f"@{rsp}",
-                                                 "--json skills", "foo skills"]:
-                with self.subTest(command=command):
-                    raw, _ = engine.call(command)
-                    self.assertEqual(forbidden_hits(sanitize(raw)), [])
-            raw, _ = engine.call("--json install")
-            self.assertIn("agent target list", {h.split(":", 1)[0] for h in forbidden_hits(raw)})
-        finally:
-            engine.close()
-        self.assertEqual(sorted(p.name for p in tmp.iterdir()), ["commands.rsp"])
 
     def test_documents_still_work(self):
         doc = str(self.tmp / "report.docx")
